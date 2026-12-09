@@ -106,7 +106,7 @@ window.addEventListener("hashchange", router);
 
 // ================================================================== DỰ ÁN
 const STATUS_BADGE = {
-  running: (j) => `<span class="badge run"><span class="spin"></span>${esc(j.task?.step_label || "Đang chạy")}</span>`,
+  running: (j) => `<span class="badge run"><span class="spin"></span>${esc(j.task?.step_label || "Đang chạy")}${j.task?.percent != null ? ` · ${Math.round(j.task.percent)}%` : ""}</span>`,
   queued: () => `<span class="badge run">Đang chờ</span>`,
   done: (j) => j.review === "pending" ? `<span class="badge run">Chờ duyệt</span>`
     : j.review === "approved" ? `<span class="badge ok">Đã duyệt</span>`
@@ -431,9 +431,13 @@ async function viewProject(main, id) {
     const done = new Set(t?.done_steps || []);
     const nowPhase = t?.phase;
     const idx = PHASES.findIndex((p) => p.key === nowPhase);
+    const pct = Math.round(t?.percent || 0);
+    const eta = t?.eta != null ? (t.eta < 60 ? "còn dưới 1 phút" : `còn khoảng ${Math.round(t.eta / 60)} phút`) : "";
     box.innerHTML = `<section class="panel progress" aria-live="polite">
       <div class="progress-now"><b>${j.status === "queued" ? "Đang chờ video khác chạy xong" : esc(t?.step_label || "Đang bắt đầu")}…</b>
-        <span class="muted" id="elapsed" aria-label="Thời gian đã chạy">${t ? fmtTime(t.elapsed) : ""}</span></div>
+        <span class="muted"><span id="elapsed" aria-label="Thời gian đã chạy">${t ? fmtTime(t.elapsed) : ""}</span>${eta ? ` · ${eta}` : ""}</span></div>
+      <div class="pbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="Tiến độ">
+        <i style="width:${pct}%"></i><span>${pct}%</span></div>
       ${t?.detail ? `<p class="progress-detail">${esc(t.detail)}</p>` : ""}
       ${t?.idle >= 180 ? `<p class="progress-warn">Đã ${Math.floor(t.idle / 60)} phút không có tiến triển. Nếu lần đầu chạy thì có thể đang tải model, mạng chậm sẽ lâu.
         Mở tab Chi tiết kỹ thuật để xem dòng cuối, hoặc bấm Dừng rồi Chạy tiếp.</p>` : ""}
@@ -660,26 +664,89 @@ async function viewProject(main, id) {
     };
   }
 
-  // ---------------- chi tiết kỹ thuật
+  // ---------------- chi tiết kỹ thuật: nhật ký chia theo từng bước
+  const STEP_NAME = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò phụ đề Trung", "3": "Nhận lời thoại",
+    "3c": "Đo ngữ điệu", "3d": "Giọng mẫu", "3b": "Bảng tên riêng", "4": "Dịch", "6": "Đọc tiếng Việt",
+    "6b": "Kiểm tra đồng bộ", "5": "Phụ đề", "7": "Trộn âm", "8": "Xuất video", "9": "Tiêu đề, mô tả" };
+  const BAD = /✖|Traceback|Error|Exception|LỖI|lỗi|^\s*!|failed|not found/i;
+
+  function groupLog(lines) {
+    const runs = [];                          // mỗi lần chạy (dòng "=====") → các bước
+    let run = null, sec = null;
+    const strip = (l) => l.replace(/^\d\d:\d\d:\d\d /, "");
+    for (const raw of lines) {
+      const l = strip(raw), time = (raw.match(/^(\d\d:\d\d:\d\d) /) || [])[1];
+      if (l.startsWith("=====") || !run) {
+        const head = l.replace(/=+/g, "").trim();
+        const when = (head.match(/\d{4}-\d\d-\d\d (\d\d:\d\d)/) || [])[1] || "";
+        const what = head.includes("--rebuild") ? "làm lại giọng + video"
+          : (head.match(/--steps (\S+)/) || [])[1] ? `các bước: ${head.match(/--steps (\S+)/)[1].replaceAll(",", ", ")}`
+          : (head.match(/--until (\S+)/) || [])[1] ? `tới bước ${head.match(/--until (\S+)/)[1]}` : "toàn bộ";
+        run = { title: l.startsWith("=====") ? `lúc ${when} · ${what}` : "", info: [], secs: [] };
+        runs.push(run); sec = null;
+        if (l.startsWith("=====")) continue;
+      }
+      const m = l.match(/^\[(\w+)\]\s*(.*)/);
+      if (m && STEP_NAME[m[1]]) { sec = { tag: m[1], name: STEP_NAME[m[1]], head: m[2], lines: [], start: time, bad: false, ok: false, dur: "" }; run.secs.push(sec); continue; }
+      if (!sec) { run.info.push(l); continue; }
+      const ok = l.match(/^✓ \w+ xong \(([\d.]+)s\)/);
+      if (ok) { sec.ok = true; sec.dur = `${Math.round(+ok[1])}s`; continue; }
+      if (BAD.test(l)) sec.bad = true;
+      sec.lines.push((time ? time + "  " : "") + l);
+    }
+    return runs;
+  }
+
+  function renderLog(el_, lines, onlyBad) {
+    const runs = groupLog(lines);
+    if (!runs.length) { el_.innerHTML = `<p class="muted">Chưa có nhật ký.</p>`; return; }
+    el_.innerHTML = runs.slice(-3).reverse().map((r, ri) => `
+      <div class="logrun"><div class="logrun-head"><b>${ri === 0 ? "Lần chạy gần nhất" : "Lần chạy trước"}</b>
+        <span class="muted">${esc(r.title)}</span></div>
+        ${r.info.length ? `<pre class="log small">${esc(r.info.join("\n"))}</pre>` : ""}
+        ${r.secs.map((x, i) => {
+          const last = ri === 0 && i === r.secs.length - 1;
+          const st = x.bad && !x.ok ? "err" : x.ok ? (x.bad ? "warn" : "ok") : (last ? "run" : "");
+          const shown = onlyBad ? x.lines.filter((l) => BAD.test(l)) : x.lines;
+          if (onlyBad && !shown.length) return "";
+          return `<details class="logsec ${st}" ${st === "err" || (last && ri === 0) ? "open" : ""}>
+            <summary><i></i><b>${esc(x.name)}</b><span class="muted">${esc(x.head)}</span>
+              <span class="dur">${x.start ? x.start : ""}${x.dur ? " · " + x.dur : ""}</span></summary>
+            <pre class="log">${esc(shown.join("\n")) || "(không có dòng nào)"}</pre></details>`;
+        }).join("")}
+      </div>`).join("");
+  }
+
   function renderTech() {
     const box = $("#tab-tech", page);
     const o = S.job.options || {};
     const sync = S.job.sync;
+    const times = S.job.task?.step_times || S.job.step_times || {};
+    const slow = Object.entries(times).filter(([, v]) => v >= 1).sort((a, b) => b[1] - a[1]).slice(0, 4)
+      .map(([k, v]) => `${STEP_NAME[k] || k} ${fmtTime(v)}`).join(", ");
     box.innerHTML = `<div class="panel section">
         <h3>Thông số</h3>
         <p class="muted">Giọng: ${esc(TTS_NAME[o.tts] || o.tts || "—")}. Kiểu: ${o.mode === "dub" ? "lồng tiếng" : "thuyết minh"}.
           Phụ đề: ${o.burn_subs === false ? "không in" : "in vào video"}.
           ${sync ? `Đồng bộ: ${sync.ok}/${sync.parts} đoạn khớp.` : ""} Thư mục: jobs/${esc(id)}</p>
+        ${slow ? `<p class="muted">Bước lâu nhất: ${esc(slow)}</p>` : ""}
       </div>
-      <h3 style="margin:18px 0 8px">Nhật ký</h3>
-      <pre class="log" id="log">${S.logLines.length ? esc(S.logLines.join("\n")) : "Đang tải nhật ký…"}</pre>`;
-    const lg = $("#log", box); lg.scrollTop = lg.scrollHeight;
-    if (!S.logLines.length) {
-      api(`/jobs/${id}/log`).then((r) => {
-        lg.textContent = r.text || "Chưa có nhật ký. Nhật ký được ghi từ lần chạy tiếp theo.";
-        lg.scrollTop = lg.scrollHeight;
-      }).catch(() => (lg.textContent = "Không đọc được nhật ký."));
-    }
+      <div class="log-tools"><h3>Nhật ký theo từng bước</h3>
+        <label class="switch"><input type="checkbox" id="onlyBad">Chỉ hiện lỗi và cảnh báo</label>
+        <button class="btn" id="copyLog">Sao chép</button>
+        <a class="btn" href="/api/jobs/${id}/log/download">Tải file log</a></div>
+      <div id="logview"><p class="muted">Đang tải nhật ký…</p></div>`;
+    const view = $("#logview", box), only = $("#onlyBad", box);
+    let fileLines = [];
+    const draw = () => renderLog(view, fileLines, only.checked);
+    only.onchange = draw;
+    $("#copyLog", box).onclick = async () => {
+      const r = await api(`/jobs/${id}/log`);
+      try { await navigator.clipboard.writeText(r.text || ""); toast("Đã sao chép nhật ký"); } catch { toast("Không sao chép được, bấm Tải file log"); }
+    };
+    api(`/jobs/${id}/log`).then((r) => { fileLines = (r.text || "").split("\n").filter(Boolean); draw(); })
+      .catch(() => (view.innerHTML = `<p class="muted">Không đọc được nhật ký.</p>`));
+    S.redrawLog = () => api(`/jobs/${id}/log`).then((r) => { fileLines = (r.text || "").split("\n").filter(Boolean); draw(); });
   }
 
   // ---------------- tải & theo dõi
@@ -705,8 +772,10 @@ async function viewProject(main, id) {
       },
       onLog: (lines) => {
         S.logLines.push(...lines);
-        const lg = $("#log", page);
-        if (lg) { lg.textContent = S.logLines.join("\n"); lg.scrollTop = lg.scrollHeight; }
+        const tab = $("#tab-tech", page);
+        if (tab && !tab.hidden && S.redrawLog && Date.now() - (S.lastLogDraw || 0) > 2000) {
+          S.lastLogDraw = Date.now(); S.redrawLog();              // đọc lại run.log (có giờ) mỗi 2 giây
+        }
       },
       onEnd: async () => {
         watching = null;

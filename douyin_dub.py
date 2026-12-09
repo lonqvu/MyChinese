@@ -68,6 +68,19 @@ def sh(cmd: list[str]):
     subprocess.run(list(map(str, cmd)), check=True)
 
 
+_P = {"t": 0.0, "v": -1.0}
+
+
+def progress(frac: float):
+    """Báo tiến độ TRONG bước hiện tại (0..1) cho app → thanh %. Dòng "@@P" không hiện trong nhật ký."""
+    frac = max(0.0, min(1.0, float(frac)))
+    now = time.time()
+    if frac < 1 and now - _P["t"] < 0.7 and frac - _P["v"] < 0.05:
+        return
+    _P["t"], _P["v"] = now, frac
+    print(f"@@P {frac:.3f}", flush=True)
+
+
 def duration(path: Path) -> float:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -173,6 +186,7 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     ocr = fast_ocr(RapidOCR())
     found, H, W = [], 0, 0                     # (giây, chữ, x1, y1, x2, y2)
     for k, f in enumerate(frames):
+        progress(k / len(frames))
         # imdecode thay cho imread: imread trên Windows không đọc được đường dẫn có dấu / chữ Trung
         img = cv2.imdecode(np.fromfile(str(f), dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
@@ -484,10 +498,22 @@ def llm(prompt: str, kind: str = "main") -> str:
     light = os.getenv("LLM_LIGHT_PROVIDER", "")
     if kind == "light" and light and light != main:
         try:
-            return _call(light, prompt)
+            return _logged_call(light, prompt)
         except Exception as e:  # noqa: BLE001
             print(f"  ! AI phụ ({light}) lỗi: {e} — chuyển sang AI chính ({main})", flush=True)
-    return _call(main, prompt)
+    return _logged_call(main, prompt)
+
+
+def _logged_call(provider: str, prompt: str) -> str:
+    """Ghi nhật ký mỗi lần gọi AI: nhà cung cấp, độ dài, thời gian — để biết bước nào chậm / lỗi vì AI."""
+    t0 = time.time()
+    try:
+        out = _call(provider, prompt)
+    except Exception as e:
+        print(f"  · AI {provider}: LỖI sau {time.time() - t0:.0f}s — {type(e).__name__}: {str(e)[:300]}", flush=True)
+        raise
+    print(f"  · AI {provider}: gửi {len(prompt)} ký tự, nhận {len(out)} ký tự, {time.time() - t0:.0f}s", flush=True)
+    return out
 
 
 def parse_json_array(text: str) -> list:
@@ -589,7 +615,8 @@ def step_prosody(wd: Path, force=False, emotion=True):
         x = x.mean(axis=1)
     (wd / "tts").mkdir(exist_ok=True)
     feats = {}
-    for s in segs:
+    for n_, s in enumerate(segs):
+        progress(0.7 * n_ / max(len(segs), 1))
         clip = x[int(s["start"] * sr):int(s["end"] * sr)]
         f = analyze_audio(clip, sr)
         f["rate"] = len(HAN.findall(s["zh"])) / max(s["end"] - s["start"], 0.3)   # âm tiết / giây
@@ -732,6 +759,7 @@ Chỉ trả về JSON array: [{{"id": <id>, "parts": ["vế 1", "vế 2", ...]}}
 {json.dumps(_items(segs[i:i + batch], cps, prosody), ensure_ascii=False)}"""
         _collect(llm(prompt), by_id, out)
         print(f"  lượt 1 (dịch): {min(i + batch, len(segs))}/{len(segs)}")
+        progress(0.5 * min(i + batch, len(segs)) / len(segs))
     return out
 
 
@@ -748,6 +776,7 @@ Câu nào ổn thì giữ nguyên. Chỉ trả JSON array: [{{"id": <id>, "parts
 {json.dumps(_items(segs[i:i + batch], cps, parts=draft), ensure_ascii=False)}"""
         _collect(llm(prompt), by_id, out)
         print(f"  lượt 2 (soát): {min(i + batch, len(segs))}/{len(segs)}")
+        progress(0.5 + 0.4 * min(i + batch, len(segs)) / len(segs))
     return out
 
 
@@ -1242,15 +1271,25 @@ def tts_workers() -> int:
     return {"edge": 6, "eleven": 3, "vc": 3, "piper": 3}.get(TTS_ENGINE, 1)
 
 
-def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float) -> dict[int, dict]:
+def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, report: bool = True) -> dict[int, dict]:
     """Đọc nhiều vế cùng lúc (mỗi vế độc lập: chỉ cần mốc bắt đầu của vế sau)."""
     n = tts_workers()
     if n == 1 or len(ks) < 2:
-        return {k: tts_part(wd, rows, k, pros, total) for k in ks}
-    from concurrent.futures import ThreadPoolExecutor
+        out = {}
+        for k in ks:
+            out[k] = tts_part(wd, rows, k, pros, total)
+            if report:
+                progress(len(out) / len(ks))
+        return out
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    out = {}
     with ThreadPoolExecutor(n) as ex:
-        futs = {k: ex.submit(tts_part, wd, rows, k, pros, total) for k in ks}
-        return {k: f.result() for k, f in futs.items()}
+        futs = {ex.submit(tts_part, wd, rows, k, pros, total): k for k in ks}
+        for f in as_completed(futs):
+            out[futs[f]] = f.result()
+            if report:
+                progress(len(out) / len(ks))
+    return out
 
 
 def step_tts(wd: Path, force=False):
@@ -1337,6 +1376,7 @@ def step_sync(wd: Path, force=False):
             m["status"] = _sync_status(m)
         bad = [(k, m) for k, m in enumerate(manifest) if m["status"] != "ok"]
         history.append({"round": rnd, "bad": len(bad), "total": len(manifest)})
+        progress(rnd / (SYNC_ROUNDS + 0.5))
         print(f"  vòng {rnd}: {len(manifest) - len(bad)}/{len(manifest)} vế khớp"
               + (f" — sửa {len(bad)} vế ({sum(m['status'] == 'ngắn' for _, m in bad)} ngắn, "
                  f"{sum(m['status'] == 'dài' for _, m in bad)} dài)" if bad else ""))
@@ -1350,7 +1390,7 @@ def step_sync(wd: Path, force=False):
             _apply_text(segs, s["id"], j, text)
         write_json(wd / "segments.vi.json", segs)
         rows = list(iter_parts(segs))
-        for k, m in tts_parts(wd, rows, list(new), pros, total).items():
+        for k, m in tts_parts(wd, rows, list(new), pros, total, report=False).items():
             manifest[k] = m
         write_json(wd / "tts/manifest.json", manifest)
     for m in manifest:
@@ -1442,7 +1482,14 @@ def step_render(wd: Path, burn_subs: bool, force=False):
     # chạy trong thư mục job để filter subtitles đọc đường dẫn tương đối, tránh lỗi escape
     cmd = [c if not isinstance(c, Path) else c.relative_to(wd) for c in cmd]
     print("  $", " ".join(map(str, cmd))[:160])
-    subprocess.run(list(map(str, cmd)), check=True, cwd=wd)
+    total = duration(wd / "input.mp4") or 1
+    cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+    p = subprocess.Popen(list(map(str, cmd)), cwd=wd, stdout=subprocess.PIPE, text=True)
+    for line in p.stdout:                               # ffmpeg báo "out_time_us=..." → % đã xuất
+        if line.startswith("out_time_us=") and line.strip().split("=")[1].isdigit():
+            progress(int(line.strip().split("=")[1]) / 1e6 / total)
+    if p.wait() != 0:
+        raise subprocess.CalledProcessError(p.returncode, "ffmpeg (xuất video)")
 
 
 # ---------------------------------------------------------------- main
@@ -1480,6 +1527,27 @@ LỜI THOẠI:
     print(f"  → {pkg['title']}")
 
 
+def log_environment(a):
+    """Đầu mỗi lần chạy: ghi máy / phiên bản / cấu hình vào nhật ký (không ghi API key) để tra lỗi."""
+    import platform
+    info = [f"Python {platform.python_version()} · {platform.system()} {platform.release()}", f"Thiết bị: {DEVICE}"]
+    try:
+        import torch
+        info.append(f"torch {torch.__version__}" + (f" · GPU {torch.cuda.get_device_name(0)} "
+                    f"{torch.cuda.get_device_properties(0).total_memory / 2**30:.0f}GB" if torch.cuda.is_available() else ""))
+    except Exception:  # noqa: BLE001
+        info.append("torch: chưa cài")
+    try:
+        v = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0]
+        info.append(v.replace("ffmpeg version", "ffmpeg").split(" Copyright")[0])
+    except Exception:  # noqa: BLE001
+        info.append("ffmpeg: KHÔNG TÌM THẤY")
+    info.append(f"Giọng: {TTS_ENGINE} · AI chính: {os.getenv('LLM_PROVIDER', 'anthropic')}"
+                + (f" · AI phụ: {os.getenv('LLM_LIGHT_PROVIDER')}" if os.getenv("LLM_LIGHT_PROVIDER") else ""))
+    info.append(f"Tuỳ chọn: {' '.join(sys.argv[2:])}")
+    print("ℹ " + "\nℹ ".join(info), flush=True)
+
+
 STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate", "tts", "sync", "subtitle", "mix", "render", "package"]
 REBUILD = ["tts", "sync", "subtitle", "mix", "render"]     # chạy lại sau khi sửa tay segments.vi.json
 
@@ -1511,7 +1579,6 @@ def main():
     if TTS_ENGINE == "vc" and _seedvc_python() == sys.executable:      # không thấy venv của Seed-VC
         print("! Chưa cài Seed-VC (mục Thành phần) → tạm dùng giọng edge. Cài xong bấm Làm lại giọng + video.")
         TTS_ENGINE = "edge"
-    print(f"Giọng đọc: {TTS_ENGINE}")
 
     wd = Path(a.out)
     wd.mkdir(parents=True, exist_ok=True)
@@ -1533,9 +1600,31 @@ def main():
         "render":    lambda f: step_render(wd, a.burn_subs, f),
         "package":   lambda f: step_package(wd, f),
     }
+    log_environment(a)
+
+    def run_steps(names: list[str], force: bool) -> list:
+        """Chạy lần lượt; mỗi bước ghi ✓ + thời gian, lỗi thì ghi ✖ + traceback đầy đủ rồi dừng."""
+        print("@@PLAN " + ",".join(names), flush=True)
+        timings = []
+        for name in names:
+            t0 = time.time()
+            _P["v"] = -1.0
+            try:
+                run[name](force)
+            except KeyboardInterrupt:
+                raise
+            except BaseException as e:  # noqa: BLE001
+                import traceback
+                print(f"✖ LỖI ở bước {name} sau {time.time() - t0:.0f}s: {type(e).__name__}: {e}", flush=True)
+                print(traceback.format_exc().rstrip(), flush=True)
+                raise SystemExit(1)
+            timings.append((name, time.time() - t0))
+            print(f"✓ {name} xong ({time.time() - t0:.1f}s)", flush=True)
+        return timings
+
     if a.rebuild:
-        for name in REBUILD:
-            run[name](True)
+        timings = run_steps(REBUILD, True)
+        names = REBUILD
     else:
         if a.only:
             names = [a.only]
@@ -1546,17 +1635,13 @@ def main():
             names = [x for x in STEPS if x in a.steps.split(",")]          # luôn chạy theo đúng thứ tự
         else:
             names = STEPS[:STEPS.index(a.until) + 1] if a.until else STEPS
-        timings = []
-        for name in names:
-            t0 = time.time()
-            run[name](a.force)
-            timings.append((name, time.time() - t0))
-        slow = [f"{n} {t:.0f}s" for n, t in timings if t >= 1]
-        if slow:
-            print(f"⏱ Thời gian: {', '.join(slow)} — tổng {sum(t for _, t in timings):.0f}s")
-        if names[-1] not in ("render", "package"):
-            print(f"\n✅ Xong các bước: {', '.join(names)}")
-            return
+        timings = run_steps(names, a.force)
+    slow = [f"{n} {t:.0f}s" for n, t in timings if t >= 1]
+    if slow:
+        print(f"⏱ Thời gian: {', '.join(slow)} — tổng {sum(t for _, t in timings):.0f}s")
+    if names[-1] not in ("render", "package"):
+        print(f"\n✅ Xong các bước: {', '.join(names)}")
+        return
     print(f"\n✅ Xong: {wd / 'output.mp4'}")
 
 

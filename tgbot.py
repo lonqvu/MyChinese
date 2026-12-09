@@ -68,6 +68,8 @@ _pick: dict[str, set] = {}    # job id → các bước đang chọn trên bàn 
 
 # ------------------------------------------------------------------ gửi tin
 def _cfg():
+    if S is None:                            # bot chưa khởi động (chạy test / dòng lệnh)
+        return "", "", None, {}
     e = S.env_values()
     return e.get("TELEGRAM_BOT_TOKEN", ""), e.get("TELEGRAM_CHAT_ID", ""), (e.get("TELEGRAM_PROXY") or None), e
 
@@ -156,7 +158,10 @@ def job_card(d: Path) -> tuple[str, list]:
     lines = [f"<b>{esc(j['name'])}</b>", STATUS_VI.get(st, st)]
     t = j.get("task")
     if t and st == "running":
-        lines[-1] += f" — {esc(t.get('step_label') or '')} ({t['elapsed'] // 60}:{t['elapsed'] % 60:02d})"
+        pct = int(t.get("percent") or 0)
+        bar = "▓" * (pct // 10) + "░" * (10 - pct // 10)
+        eta = f", còn ~{max(1, round(t['eta'] / 60))} phút" if t.get("eta") else ""
+        lines[-1] += f" — {esc(t.get('step_label') or '')}\n{bar} {pct}% ({t['elapsed'] // 60}:{t['elapsed'] % 60:02d}{eta})"
         if t.get("detail"):
             lines.append(f"<i>{esc(t['detail'][:120])}</i>")
     paused = S.read_json(d / "state.json", {}).get("paused_at")

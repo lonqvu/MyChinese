@@ -52,6 +52,13 @@ STEP_LABEL = {"1": "Lấy video", "2": "Tách giọng khỏi nhạc nền", "2b"
               "6b": "Kiểm tra đồng bộ", "5": "Tạo phụ đề", "7": "Trộn âm thanh", "8": "Xuất video",
               "9": "Viết tiêu đề, mô tả"}
 STEP_PHASE = {s: p["key"] for p in PHASES for s in p["steps"]}
+NAME_TAG = {"ingest": "1", "separate": "2", "hardsub": "2b", "asr": "3", "prosody": "3c", "voices": "3d",
+            "terms": "3b", "translate": "4", "tts": "6", "sync": "6b", "subtitle": "5", "mix": "7",
+            "render": "8", "package": "9"}
+# thời gian tương đối mỗi bước (ước lượng trên máy có GPU) → quy ra % tổng
+WEIGHT = {"1": 6, "2": 14, "2b": 5, "3": 12, "3c": 4, "3d": 2, "3b": 5, "4": 16, "6": 14, "6b": 10,
+          "5": 1, "7": 2, "8": 8, "9": 3}
+GENERIC_PCT = re.compile(r"(?:^\[download\]\s+|\s)(\d{1,3}(?:\.\d)?)%")
 
 app = FastAPI(title="Douyin Dub")
 
@@ -109,6 +116,30 @@ GPU_LOCK = threading.Lock()          # mỗi lúc chỉ 1 video chạy để kh�
 TASKS: dict[str, "Task"] = {}
 
 
+def learned_weights() -> dict[str, float]:
+    """Thời gian trung vị mỗi bước (giây/phút video) qua các dự án đã chạy trên máy này.
+    Bước chưa có số liệu dùng ước lượng WEIGHT, quy theo cùng thang đo."""
+    import statistics
+    per: dict[str, list[float]] = {}
+    try:
+        dirs = sorted((d for d in JOBS.iterdir() if (d / "state.json").exists()),
+                      key=lambda d: d.stat().st_mtime, reverse=True)[:30]
+    except FileNotFoundError:
+        return dict(WEIGHT)
+    for d in dirs:
+        st = read_json(d / "state.json", {})
+        mins = max((st.get("duration") or 60) / 60, 0.2)
+        for tag, sec in (st.get("step_times") or {}).items():
+            if sec >= 1:
+                per.setdefault(tag, []).append(sec / mins)
+    learned = {t: statistics.median(v) for t, v in per.items() if v}
+    if not learned:
+        return dict(WEIGHT)
+    # quy đổi WEIGHT sang giây/phút theo tỉ lệ ở các bước đã có số liệu
+    k = statistics.median(learned[t] / WEIGHT[t] for t in learned if t in WEIGHT) if any(t in WEIGHT for t in learned) else 1
+    return {t: learned.get(t, WEIGHT[t] * k) for t in WEIGHT}
+
+
 class Task:
     def __init__(self, kind: str, title: str, job_id: str | None = None):
         self.id = uuid.uuid4().hex[:10]
@@ -124,6 +155,11 @@ class Task:
         self.detail = ""                     # dòng output gần nhất (tiến độ tải model, ...)
         self.last_out = time.time()          # lúc có output gần nhất → phát hiện treo
         self.partial = False                 # chỉ chạy 1 phần các bước
+        self.plan: list[str] = []            # các bước (tag) sẽ chạy lần này, từ dòng @@PLAN
+        self.sub = 0.0                       # tiến độ trong bước hiện tại (0..1)
+        self.step_started = None
+        self.step_times: dict[str, float] = {}
+        self.weights = learned_weights()     # tỉ trọng từng bước, học từ thời gian thật các lần trước
         TASKS[self.id] = self
 
     def log(self, line: str):
@@ -131,12 +167,31 @@ class Task:
         if len(self.lines) > 3000:
             self.lines = self.lines[-2000:]
 
+    def percent(self) -> float:
+        if self.status == "done":
+            return 100.0
+        w = self.weights
+        plan = self.plan or [t for t in w]
+        total = sum(w.get(t, 1) for t in plan) or 1
+        done = sum(w.get(t, 1) for t in plan if t in self.done_steps and t != self.step)
+        cur = w.get(self.step, 0) * self.sub if self.step in plan else 0
+        return round(min(99.0, 100 * (done + cur) / total), 1)
+
+    def eta(self) -> int | None:
+        """Ước lượng giây còn lại = thời gian đã chạy × phần còn lại / phần đã xong (khi đã được ≥ 8%)."""
+        p = self.percent()
+        if self.status != "running" or p < 8:
+            return None
+        el = time.time() - self.started
+        return int(el * (100 - p) / p)
+
     def state(self) -> dict:
         return {"id": self.id, "kind": self.kind, "title": self.title, "job_id": self.job_id, "status": self.status,
                 "step": self.step, "step_label": STEP_LABEL.get(self.step or "", ""),
                 "phase": STEP_PHASE.get(self.step or ""), "done_steps": self.done_steps,
                 "elapsed": round((self.ended or time.time()) - self.started), "error": self.error,
-                "lines": len(self.lines), "detail": self.detail,
+                "lines": len(self.lines), "detail": self.detail, "percent": self.percent(),
+                "eta": self.eta(), "step_times": {k: round(v) for k, v in self.step_times.items()},
                 "idle": round(time.time() - self.last_out) if self.status == "running" else 0}
 
 
@@ -153,6 +208,7 @@ def _kill(p):
 
 
 PROGRESS = re.compile(r"\d+%\|")
+NOISE = re.compile(r"Warning|warnings\.warn|^\s*(from|import) \w|\.py:\d+|^\s*[~^]+\s*$|Traceback|^\s+File \"")
 
 
 def run_pipeline(task: Task, args: list[str]):
@@ -174,18 +230,34 @@ def run_pipeline(task: Task, args: list[str]):
         logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(args[1:])}\n")
         for line in task.proc.stdout:
             line = line.rstrip()
-            logf.write(line + "\n")
-            logf.flush()
             task.last_out = time.time()
+            if line.startswith("@@P "):                     # tiến độ trong bước
+                try:
+                    task.sub = max(task.sub, float(line[4:]))
+                except ValueError:
+                    pass
+                continue
+            if line.startswith("@@PLAN "):
+                task.plan = [NAME_TAG[n] for n in line[7:].split(",") if n in NAME_TAG]
+                continue
+            logf.write(f"{time.strftime('%H:%M:%S')} {line}\n")   # nhật ký có giờ để biết bước nào chậm
+            logf.flush()
             if line.startswith(("  $ ", "$ ")) or not line.strip():
                 continue
             m = re.match(r"^\[(\w+)\]", line)
             if m and m.group(1) in STEP_LABEL:
                 if task.step and task.step not in task.done_steps:
                     task.done_steps.append(task.step)
-                task.step = m.group(1)
+                if task.step and task.step_started:
+                    task.step_times[task.step] = time.time() - task.step_started
+                task.step, task.step_started, task.sub = m.group(1), time.time(), 0.0
                 task.detail = ""
-            else:
+            elif PROGRESS.search(line) or line.startswith("[download]"):   # thanh tqdm / yt-dlp
+                g = GENERIC_PCT.search(line)
+                if g:
+                    task.sub = max(task.sub, min(0.95, float(g.group(1)) / 100))
+                task.detail = line.strip()[:160]          # vd "Downloading model 45%|████"
+            elif not NOISE.search(line):                   # cảnh báo thư viện không đưa lên dòng tiến độ
                 task.detail = line.strip()[:160]
             if PROGRESS.search(line) and task.lines and PROGRESS.search(task.lines[-1]):
                 task.lines[-1] = line            # thanh tiến độ (tqdm) → ghi đè thay vì thêm hàng nghìn dòng
@@ -194,6 +266,9 @@ def run_pipeline(task: Task, args: list[str]):
         task.proc.wait()
         logf.close()
         task.ended = time.time()
+        if task.step and task.step_started:
+            task.step_times[task.step] = task.ended - task.step_started
+        save_job_state(d, step_times={k: round(v, 1) for k, v in task.step_times.items()})
         if task.status == "stopped":
             save_job_state(d, status="stopped")
         elif task.proc.returncode == 0:
@@ -219,6 +294,13 @@ PORT = 7860
 
 
 def telegram_job(task: "Task", d: Path):
+    try:
+        _telegram_job(task, d)
+    except Exception as e:  # noqa: BLE001  — thông báo hỏng không được ảnh hưởng dự án
+        task.log(f"[telegram] không gửi được: {type(e).__name__}: {e}")
+
+
+def _telegram_job(task: "Task", d: Path):
     if task.partial and task.status == "done":
         return tgbot.paused(d, task)
     if task.status == "done" and (d / "output.mp4").exists():
@@ -252,6 +334,13 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
     for pat, msg in rules:
         if re.search(pat, text, re.I):
             return msg
+    need = {"input.mp4": "Lấy video", "vocals.wav": "Tách giọng", "segments.zh.json": "Nhận dạng lời thoại",
+            "segments.vi.json": "Dịch sang tiếng Việt", "manifest.json": "Đọc tiếng Việt", "vi.srt": "Tạo phụ đề",
+            "final.wav": "Trộn âm thanh", "prosody.json": "Đo ngữ điệu"}
+    m = re.search(r"No such file or directory: '[^']*?([\w.]+)'", text)
+    if m and m.group(1) in need:
+        return (f"Thiếu kết quả của bước “{need[m.group(1)]}” nên bước {STEP_LABEL.get(step or '', '').lower()} chưa chạy được. "
+                "Bấm Chạy tiếp để làm các bước còn thiếu.")
     m = re.search(r"No module named '?([\w\.]+)", text)
     if m:
         return f"Máy còn thiếu thành phần “{m.group(1)}”. Chạy install.bat để cài lại."
@@ -263,7 +352,7 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
     return f"Bước {where} gặp lỗi. Xem chi tiết lỗi bên dưới."
 
 
-def error_excerpt(lines: list[str], n: int = 14) -> str:
+def error_excerpt(lines: list[str], n: int = 30) -> str:
     """Vài dòng cuối có ích để người dùng xem / gửi đi (bỏ dòng lệnh ffmpeg dài)."""
     keep = [l for l in lines if l.strip() and not l.startswith(("  $ ", "$ "))]
     tb = next((i for i in range(len(keep) - 1, -1, -1) if keep[i].startswith("Traceback")), None)
@@ -324,6 +413,7 @@ def job_summary(d: Path) -> dict:
         "sync": {"ok": sync["ok"], "parts": sync["parts"], "review": len(sync["needs_review"])} if sync else None,
         "edited": st.get("edited", 0),
         "review": st.get("review"), "package": read_json(d / "package.json"),
+        "step_times": st.get("step_times", {}),
         "error_detail": st.get("error_detail", ""), "failed_step": st.get("failed_step"),
         "last_task": next((tk.id for tk in reversed(list(TASKS.values())) if tk.job_id == d.name), None),
     }
@@ -417,6 +507,12 @@ def rerun_job(job_id: str, body: dict | None = None):
     if active_task(job_id):
         raise HTTPException(409, "Dự án này đang chạy")
     body = body or {}
+    if body.get("mode") == "steps":                     # chạy đúng các bước chỉ định (giống /buoc trên Telegram)
+        steps = [x for x in body.get("steps", []) if x in NAME_TAG]
+        if not steps:
+            raise HTTPException(400, "Chưa chọn bước nào")
+        task = rerun(d, "custom", body.get("options", {}), extra=["--steps", ",".join(steps), "--force"])
+        return {"task": task.id}
     task = rerun(d, body.get("mode", "continue"), body.get("options", {}))
     return {"task": task.id}
 
@@ -455,14 +551,23 @@ def delete_job(job_id: str):
     return {"ok": True}
 
 
+@app.get("/api/jobs/{job_id}/log/download")
+def job_log_download(job_id: str):
+    f = job_dir(job_id) / "run.log"
+    if not f.exists():
+        raise HTTPException(404, "Chưa có nhật ký")
+    return FileResponse(f, filename=f"{job_id}-run.log", media_type="text/plain; charset=utf-8")
+
+
 @app.get("/api/jobs/{job_id}/log")
-def job_log(job_id: str, lines: int = 1500):
+def job_log(job_id: str, lines: int = 3000):
     d = job_dir(job_id)
     f = d / "run.log"
     if not f.exists():
         return {"text": ""}
     text = f.read_text(encoding="utf-8", errors="replace").splitlines()
-    return {"text": "\n".join(l for l in text[-lines:] if not l.startswith(("  $ ", "$ ")))}
+    cmd = re.compile(r"^(\d\d:\d\d:\d\d )?\s*\$ ")              # bỏ dòng lệnh nội bộ cho dễ đọc
+    return {"text": "\n".join(l for l in text[-lines:] if not cmd.match(l))}
 
 
 @app.get("/api/jobs/{job_id}/segments")
@@ -579,7 +684,7 @@ async def task_events(task_id: str, since: int = 0):
             if new:
                 i = len(t.lines)
                 yield f"event: log\ndata: {json.dumps(new, ensure_ascii=False)}\n\n"
-            key = (st["status"], st["step"], len(st["done_steps"]), st["detail"], st["idle"] // 60)
+            key = (st["status"], st["step"], len(st["done_steps"]), st["detail"], st["idle"] // 60, int(st["percent"]))
             if key != last:
                 last = key
                 yield f"event: state\ndata: {json.dumps(st, ensure_ascii=False)}\n\n"
