@@ -204,6 +204,7 @@ def install_claude_code():
     yield "Đăng nhập xong gõ /exit để thoát, quay lại đây bấm Kiểm tra trong Cài đặt."
 
 
+NET_BLOCKED = re.compile(r"unable to connect|timed out|ETIMEDOUT|ECONNRE|ENOTFOUND|getaddrinfo|network|supported-countries", re.I)
 NOT_LOGGED = re.compile(r"/login|not logged in|log ?in to|invalid api key|please run|oauth|credential", re.I)
 
 
@@ -212,7 +213,7 @@ def claude_code_ready(timeout: int | None = None) -> tuple[bool, str]:
     exe = claude_code_path()
     if not exe:
         return False, "Chưa cài Claude Code (mục Thành phần)"
-    env = dict(os.environ)
+    env = env_with_dotenv()                           # lấy cả HTTPS_PROXY trong .env (mạng chặn Anthropic)
     for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         env.pop(k, None)                              # có 2 biến này Claude Code sẽ bỏ qua gói Pro
     try:
@@ -230,6 +231,9 @@ def claude_code_ready(timeout: int | None = None) -> tuple[bool, str]:
     raw = (err or out or f"mã lỗi {r.returncode}").replace("\n", " ")[-300:]
     if re.search(r"git-?bash", raw, re.I):
         return False, "Claude Code trên Windows cần Git for Windows. Cài: winget install Git.Git, rồi mở lại app."
+    if NET_BLOCKED.search(raw):
+        return False, ("Máy không kết nối được tới Anthropic (mạng/nhà mạng chặn). Bật VPN (vd Cloudflare WARP 1.1.1.1) "
+                       "rồi bấm Kiểm tra lại, hoặc thêm HTTPS_PROXY=http://host:port vào .env. Chi tiết: " + raw)
     if NOT_LOGGED.search(raw):
         return False, f"Claude Code chưa đăng nhập gói Claude. Mở PowerShell gõ claude, gõ /login, chọn tài khoản Claude (Pro). Chi tiết: {raw}"
     return False, f"Claude Code báo lỗi: {raw}"
