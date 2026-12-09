@@ -64,6 +64,17 @@ GENERIC_PCT = re.compile(r"(?:^\[download\]\s+|\s)(\d{1,3}(?:\.\d)?)%")
 app = FastAPI(title="Douyin Dub")
 
 
+@app.middleware("http")
+async def no_stale_ui(request, call_next):
+    """Giao diện (html/js/css) luôn hỏi lại server → cập nhật app xong là trình duyệt thấy bản mới ngay,
+    không hiện giao diện cũ đã lưu. File không đổi thì server trả 304, vẫn nhanh."""
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 # ================================================================== tiện ích
 def env_values() -> dict:
     try:
