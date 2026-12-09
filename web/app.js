@@ -149,13 +149,20 @@ async function viewProjects(main) {
   </div>`);
   main.append(page);
 
-  if (st?.llm.checking) {                // luồng nền đang kiểm tra Claude Code → hỏi lại sau ít giây, không chặn trang
-    const again = setTimeout(async () => { await loadStatus(); if (location.hash === "#/" || !location.hash) router(); }, 4000);
-    onCleanup(() => clearTimeout(again));
-  } else if (st && !st.llm.ready) {
+  // Ô "Còn 1 bước trước khi dịch": chỉ cập nhật ĐÚNG ô này, không vẽ lại cả trang
+  // (vẽ lại trang sẽ đóng bảng tuỳ chọn khi bạn vừa chọn video).
+  function renderReady(st) {
+    const box = $("#ready", page);
+    if (!box) return;
+    if (!st || st.llm.ready) { box.innerHTML = ""; return; }
+    if (st.llm.checking) {
+      box.innerHTML = `<div class="notice"><p><span class="spin"></span> Đang kiểm tra kết nối AI dịch…</p></div>`;
+      return;
+    }
+    box.innerHTML = "";
     const n = el(`<div class="notice"><p><b>Còn 1 bước trước khi dịch:</b> <span id="readyHint">${esc(st.llm.hint)}</span></p>
       <button class="btn" id="recheck">Kiểm tra lại</button><a class="btn dark" href="#/settings">Mở Cài đặt</a></div>`);
-    $("#ready", page).append(n);
+    box.append(n);
     $("#recheck", n).onclick = async (e) => {
       e.target.disabled = true; e.target.textContent = "Đang kiểm tra…";
       try {
@@ -165,6 +172,14 @@ async function viewProjects(main) {
       } catch (err) { toast(err.message, true); }
       e.target.disabled = false; e.target.textContent = "Kiểm tra lại";
     };
+  }
+  renderReady(st);
+  if (st?.llm.checking) {                // luồng nền đang kiểm tra → hỏi lại mỗi 4 giây, chỉ cập nhật ô thông báo
+    const poll = setInterval(async () => {
+      const s2 = await loadStatus().catch(() => null);
+      if (s2 && !s2.llm.checking) { clearInterval(poll); renderReady(s2); }
+    }, 4000);
+    onCleanup(() => clearInterval(poll));
   }
 
   const drop = $("#drop", page);
