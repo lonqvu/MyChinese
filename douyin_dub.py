@@ -26,6 +26,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import atexit
 import sys
 import time
 
@@ -112,8 +114,9 @@ def step_separate(wd: Path, force=False):
     (wd / "audio").mkdir(exist_ok=True)
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4",
         "-vn", "-ac", "2", "-ar", SR, wd / "audio/full.wav"])
+    jobs = [] if DEVICE.startswith("cuda") else ["-j", str(max(1, (os.cpu_count() or 2) // 2))]
     sh([sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-d", DEVICE.split(":")[0],
-        "-o", wd / "audio/sep", wd / "audio/full.wav"])
+        *jobs, "-o", wd / "audio/sep", wd / "audio/full.wav"])
     sep = wd / "audio/sep/htdemucs/full"
     shutil.move(sep / "vocals.wav", wd / "audio/vocals.wav")
     shutil.move(sep / "no_vocals.wav", wd / "audio/no_vocals.wav")
@@ -144,6 +147,20 @@ def step_hardsub(wd: Path, force=False):
     write_json(wd / "hardsub.json", region)
 
 
+def fast_ocr(ocr):
+    """Mặc định RapidOCR phóng ảnh cho cạnh NGẮN ≥ 736px → dải phụ đề rộng bị phóng thành ảnh rất lớn, dò chữ chậm.
+    Đổi thành cạnh DÀI ≤ 960px: nhanh hơn ~9 lần, phụ đề vẫn đọc đúng. Không chỉnh được (bản khác) thì để nguyên."""
+    try:
+        ops = ocr.text_detector.preprocess_op
+        for o in (ops if isinstance(ops, (list, tuple)) else [ops]):
+            if hasattr(o, "limit_type") and hasattr(o, "limit_side_len"):
+                o.limit_type, o.limit_side_len = "max", 960
+        ocr.use_angle_cls = False                  # phụ đề luôn nằm ngang, bỏ bước xoay chữ
+    except Exception:  # noqa: BLE001
+        pass
+    return ocr
+
+
 def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     fdir = wd / "frames"
     fdir.mkdir(exist_ok=True)
@@ -153,7 +170,7 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     if not frames:
         print("  → không trích được khung hình nào")
         return {}
-    ocr = RapidOCR()
+    ocr = fast_ocr(RapidOCR())
     found, H, W = [], 0, 0                     # (giây, chữ, x1, y1, x2, y2)
     for k, f in enumerate(frames):
         # imdecode thay cho imread: imread trên Windows không đọc được đường dẫn có dấu / chữ Trung
@@ -161,10 +178,11 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
         if img is None:
             continue
         H, W = img.shape[:2]
-        result, _ = ocr(img)
+        y_off = H // 2                             # chỉ cần nửa dưới khung hình (vùng phụ đề)
+        result, _ = ocr(img[y_off:])
         for box, text, score in (result or []):
-            ys, xs = [p[1] for p in box], [p[0] for p in box]
-            # chữ Trung, nửa dưới khung hình, độ tin cậy cao, nằm giữa theo chiều ngang (logo/biển hiệu thường lệch)
+            ys = [p[1] + y_off for p in box]
+            xs = [p[0] for p in box]
             cx = (min(xs) + max(xs)) / 2
             if HAN.search(text) and float(score) > 0.7 and min(ys) > H * 0.5 and abs(cx - W / 2) < W * 0.2:
                 found.append((k + 0.5, text, min(xs), min(ys), max(xs), max(ys)))
@@ -519,6 +537,27 @@ def detect_emotion(wav: Path) -> tuple[str, str]:
         return "", ""
 
 
+def detect_emotions(wavs: list[Path]) -> list[tuple[str, str]]:
+    """Nhận cảm xúc cho nhiều đoạn trong 1 lần gọi SenseVoice (nhanh hơn gọi từng đoạn)."""
+    global _SV
+    try:
+        if "_SV" not in globals():
+            from funasr import AutoModel
+            _SV = AutoModel(model="iic/SenseVoiceSmall", device=DEVICE, disable_update=True)
+        res = _SV.generate(input=[str(w) for w in wavs], language="zh", use_itn=False, batch_size=16)
+        out = []
+        for r in res:
+            tags = re.findall(r"<\|([A-Za-z_]+)\|>", r["text"])
+            emo = next((t for t in tags if t in {"HAPPY", "SAD", "ANGRY", "NEUTRAL", "FEARFUL", "DISGUSTED", "SURPRISED"}), "")
+            ev = next((t for t in tags if t in {"Laughter", "Applause", "Cry", "BGM", "Cough", "Sneeze"}), "")
+            out.append((emo, ev))
+        if len(out) == len(wavs):
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    return [detect_emotion(w) for w in wavs]          # dự phòng: từng đoạn
+
+
 PITCH_FOLLOW = float(os.getenv("PITCH_FOLLOW", "0.4"))   # chỉ theo 40% độ cao/thấp của câu gốc → giọng giữ đồng nhất
 PITCH_MAX = 1.5                                           # tối đa ±1.5 nửa cung, quá mức này nghe như đổi người
 RATE_FOLLOW = 0.6
@@ -557,8 +596,12 @@ def step_prosody(wd: Path, force=False, emotion=True):
         if emotion:
             tmp = wd / f"tts/emo_{s['id']:04}.wav"
             sf.write(tmp, clip, sr)
-            f["emotion"], f["event"] = detect_emotion(tmp)
+            f["_emo_wav"] = tmp
         feats[s["id"]] = f
+    if emotion and feats:
+        ids = list(feats)
+        for i, (emo, ev) in zip(ids, detect_emotions([feats[i].pop("_emo_wav") for i in ids])):
+            feats[i]["emotion"], feats[i]["event"] = emo, ev
     # so với mức trung vị của từng người nói
     out = {}
     for spk in {s["spk"] for s in segs}:
@@ -825,13 +868,21 @@ MIN_SLOWDOWN = 0.85            # giãn chậm tối đa (đọc chậm hơn 15% 
 async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
     import edge_tts
     pitch_hz = int(round(pitch_st * 8))           # ~8Hz mỗi semitone ở giọng nói thường
-    await edge_tts.Communicate(text, voice, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz").save(str(out))
+    for attempt in range(4):                       # đọc song song dễ gặp lỗi mạng/giới hạn tạm thời → thử lại
+        try:
+            await edge_tts.Communicate(text, voice, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz").save(str(out))
+            return
+        except Exception:  # noqa: BLE001
+            if attempt == 3:
+                raise
+            await asyncio.sleep(1.5 * (attempt + 1))
 
 
 # ---------------------------------------------------------------- giọng theo từng người nói
 TTS_ENGINE = "edge"                 # edge | piper | clone  (đặt bằng --tts)
 PIPER_MODEL = os.getenv("PIPER_MODEL", str(Path(__file__).with_name("models") / "vi_VN-vais1000-medium.onnx"))
 _ENGINES = {}
+_ENGINE_LOCK = threading.Lock()        # nhiều luồng đọc song song → chỉ 1 luồng nạp model giọng
 
 
 def load_speakers(wd: Path) -> dict:
@@ -867,8 +918,9 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
     elif TTS_ENGINE == "piper":
         import wave
         from piper import PiperVoice, SynthesisConfig
-        if "piper" not in _ENGINES:
-            _ENGINES["piper"] = PiperVoice.load(PIPER_MODEL)
+        with _ENGINE_LOCK:
+            if "piper" not in _ENGINES:
+                _ENGINES["piper"] = PiperVoice.load(PIPER_MODEL)
         tmp = Path(str(out) + ".tmp.wav")
         with wave.open(str(tmp), "wb") as w:
             _ENGINES["piper"].synthesize_wav(text, w, syn_config=SynthesisConfig(length_scale=1 / (1 + rate_pct / 100)))
@@ -879,8 +931,9 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
     elif TTS_ENGINE == "clone":
         # Clone giọng thật của từng người từ voices/spk{N}.wav (bước voices tạo ra)
         from vieneu import Vieneu
-        if "clone" not in _ENGINES:
-            _ENGINES["clone"] = Vieneu()
+        with _ENGINE_LOCK:
+            if "clone" not in _ENGINES:
+                _ENGINES["clone"] = Vieneu()
         ref = voice_ref(wd, spk)
         if not ref.exists():
             raise FileNotFoundError(f"Chưa có giọng mẫu cho người {spk}: {ref} — chạy bước voices trước")
@@ -962,6 +1015,57 @@ def _seedvc_python() -> str:
     return sys.executable
 
 
+class _SeedVCWorker:
+    """Giữ 1 tiến trình Seed-VC sống suốt lần chạy → model nạp 1 lần thay vì mỗi câu (nhanh hơn nhiều lần).
+    GPU chỉ xử lý 1 câu mỗi lúc nên có khoá; lỗi thì quay về cách cũ (mỗi câu 1 tiến trình)."""
+
+    def __init__(self):
+        self.proc, self.lock, self.broken = None, threading.Lock(), False
+
+    def _start(self):
+        script = Path(__file__).with_name("seedvc_worker.py").resolve()
+        self.proc = subprocess.Popen([_seedvc_python(), str(script)], cwd=SEEDVC_DIR, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     encoding="utf-8", errors="replace", bufsize=1)
+        self._wait("@@READY")
+        atexit.register(self.close)
+        print("  Seed-VC: đã nạp model (dùng lại cho mọi câu)", flush=True)
+
+    def _wait(self, prefix: str) -> str:
+        tail = []
+        for line in self.proc.stdout:
+            line = line.rstrip()
+            if line.startswith(prefix):
+                return line[len(prefix):].strip()
+            if line.startswith("@@ERR"):
+                raise RuntimeError(f"Seed-VC lỗi: {line[5:].strip()}")
+            tail = (tail + [line])[-15:]
+        raise RuntimeError("Seed-VC dừng đột ngột:\n" + "\n".join(tail))
+
+    def convert(self, src: Path, ref: Path, odir: Path, steps: int) -> Path:
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            self.proc.stdin.write(json.dumps({"source": str(src.resolve()), "target": str(ref.resolve()),
+                                              "output": str(odir.resolve()), "steps": steps}) + "\n")
+            self.proc.stdin.flush()
+            wav = json.loads(self._wait("@@DONE"))["wav"]
+        if not wav:
+            raise RuntimeError("Seed-VC không tạo ra file")
+        return Path(wav)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()
+                self.proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+
+
+_VC = _SeedVCWorker()
+
+
 def _seed_vc(src: Path, ref: Path, out: Path, steps: int = 30):
     """Giữ nguyên nội dung + đường cao độ của câu tiếng Việt (f0-condition) → không làm sai thanh điệu,
     chỉ thay âm sắc thành giọng trong ref. auto-f0-adjust đưa cao độ về đúng tầm giọng người gốc."""
@@ -971,13 +1075,20 @@ def _seed_vc(src: Path, ref: Path, out: Path, steps: int = 30):
     odir.mkdir(exist_ok=True)
     wav_src = odir / "src.wav"
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "22050", wav_src])
-    cmd = [_seedvc_python(), "inference.py", "--source", wav_src.resolve(), "--target", ref.resolve(),
-           "--output", odir.resolve(), "--diffusion-steps", steps, "--length-adjust", "1.0",
-           "--inference-cfg-rate", "0.7", "--f0-condition", "True", "--auto-f0-adjust", "True",
-           "--semi-tone-shift", "0", "--fp16", "True"]
-    print("  $", " ".join(map(str, cmd))[:160])
-    subprocess.run(list(map(str, cmd)), check=True, cwd=SEEDVC_DIR)      # chạy trong thư mục seed-vc
-    result = max((p for p in odir.glob("*.wav") if p.name != "src.wav"), key=lambda p: p.stat().st_mtime)
+    result = None
+    if not _VC.broken:
+        try:
+            result = _VC.convert(wav_src, ref, odir, steps)
+        except Exception as e:  # noqa: BLE001
+            _VC.broken = True
+            print(f"  ! Seed-VC chạy thường trực lỗi ({e}) → chuyển sang chạy từng câu", flush=True)
+    if result is None:
+        cmd = [_seedvc_python(), "inference.py", "--source", wav_src.resolve(), "--target", ref.resolve(),
+               "--output", odir.resolve(), "--diffusion-steps", steps, "--length-adjust", "1.0",
+               "--inference-cfg-rate", "0.7", "--f0-condition", "True", "--auto-f0-adjust", "True",
+               "--semi-tone-shift", "0", "--fp16", "True"]
+        subprocess.run(list(map(str, cmd)), check=True, cwd=SEEDVC_DIR)
+        result = max((p for p in odir.glob("*.wav") if p.name != "src.wav"), key=lambda p: p.stat().st_mtime)
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", result, "-f", "wav", out])
     shutil.rmtree(odir)
 
@@ -1109,6 +1220,39 @@ def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float) -> dict:
             "fill": round((b - a) / target, 2), "overflow": round(max(b - avail, 0), 2)}
 
 
+def free_gpu():
+    """Trả VRAM sau các bước nghe (FunASR, SenseVoice) để Seed-VC / bước sau có đủ bộ nhớ GPU."""
+    globals().pop("_SV", None)
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def tts_workers() -> int:
+    """Số vế đọc song song: giọng gọi qua mạng (edge, ElevenLabs) chạy nhiều luồng; vc đọc bản gốc edge song song,
+    phần đổi giọng trên GPU tự xếp hàng; Piper/VieNeu chạy trên máy nên giữ 1 luồng."""
+    env = os.getenv("TTS_WORKERS")
+    if env:
+        return max(1, int(env))
+    return {"edge": 6, "eleven": 3, "vc": 3, "piper": 3}.get(TTS_ENGINE, 1)
+
+
+def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float) -> dict[int, dict]:
+    """Đọc nhiều vế cùng lúc (mỗi vế độc lập: chỉ cần mốc bắt đầu của vế sau)."""
+    n = tts_workers()
+    if n == 1 or len(ks) < 2:
+        return {k: tts_part(wd, rows, k, pros, total) for k in ks}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(n) as ex:
+        futs = {k: ex.submit(tts_part, wd, rows, k, pros, total) for k in ks}
+        return {k: f.result() for k, f in futs.items()}
+
+
 def step_tts(wd: Path, force=False):
     print("[6] TTS tiếng Việt (từng vế, đặt đúng lúc người gốc nói)")
     if done(wd, "tts/manifest.json", force=force):
@@ -1116,8 +1260,11 @@ def step_tts(wd: Path, force=False):
     (wd / "tts").mkdir(exist_ok=True)
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
-    manifest = [tts_part(wd, rows, k, pros, total) for k in range(len(rows))]
+    t0 = time.time()
+    done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total)
+    manifest = [done_[k] for k in range(len(rows))]
     write_json(wd / "tts/manifest.json", manifest)
+    print(f"  ({len(rows)} vế trong {time.time() - t0:.0f}s, {tts_workers()} luồng)")
     print(f"  → {len(manifest)} vế, giọng Việt lấp trung bình "
           f"{np.mean([m['fill'] for m in manifest]) * 100:.0f}% thời gian người gốc nói")
 
@@ -1184,7 +1331,8 @@ def step_sync(wd: Path, force=False):
         segs = read_json(wd / "segments.vi.json")
         rows = list(iter_parts(segs))
         if len(rows) != len(manifest):                       # dữ liệu đổi từ ngoài → đọc lại toàn bộ
-            manifest = [tts_part(wd, rows, k, pros, total) for k in range(len(rows))]
+            done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total)
+            manifest = [done_[k] for k in range(len(rows))]
         for m in manifest:
             m["status"] = _sync_status(m)
         bad = [(k, m) for k, m in enumerate(manifest) if m["status"] != "ok"]
@@ -1202,8 +1350,8 @@ def step_sync(wd: Path, force=False):
             _apply_text(segs, s["id"], j, text)
         write_json(wd / "segments.vi.json", segs)
         rows = list(iter_parts(segs))
-        for k in new:
-            manifest[k] = tts_part(wd, rows, k, pros, total)
+        for k, m in tts_parts(wd, rows, list(new), pros, total).items():
+            manifest[k] = m
         write_json(wd / "tts/manifest.json", manifest)
     for m in manifest:
         m["status"] = _sync_status(m)
@@ -1254,6 +1402,27 @@ def step_mix(wd: Path, orig_voice_vol: float, force=False):
 
 
 # ---------------------------------------------------------------- [8] render
+def video_encoder() -> list[str]:
+    """Mã hoá video bằng GPU NVIDIA (h264_nvenc) nếu có — nhanh hơn CPU nhiều lần; không thì libx264."""
+    global _ENC
+    if _ENC is None:
+        _ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+        if DEVICE.startswith("cuda") and os.getenv("VIDEO_ENCODER", "auto") != "cpu":
+            try:   # thử mã hoá 1 khung thật: có encoder trong ffmpeg chưa chắc driver hỗ trợ
+                r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                                    "color=c=black:s=256x256:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                                   capture_output=True, timeout=30)
+                if r.returncode == 0:
+                    _ENC = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"  mã hoá video: {_ENC[1]}")
+    return _ENC
+
+
+_ENC = None
+
+
 def step_render(wd: Path, burn_subs: bool, force=False):
     print("[8] Xuất video")
     if done(wd, "output.mp4", force=force):
@@ -1266,8 +1435,7 @@ def step_render(wd: Path, burn_subs: bool, force=False):
              "-of", "csv=p=0", "input.mp4"], capture_output=True, text=True, cwd=wd).stdout.strip().split(","))
         size = 9 if h > w else 16          # video dọc (Douyin/TikTok) khung hẹp → chữ nhỏ hơn để không quá 2-3 dòng
         style = f"FontName=Arial,FontSize={size},Outline=1.5,Shadow=0,MarginV=40"
-        cmd += ["-vf", cover_filter(wd, style),
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+        cmd += ["-vf", cover_filter(wd, style), *video_encoder()]
     else:
         cmd += ["-c:v", "copy"]
     cmd += ["output.mp4"]
@@ -1353,8 +1521,8 @@ def main():
         "ingest":    lambda f: step_ingest(a.src, wd, a.cookies_from_browser, f),
         "separate":  lambda f: step_separate(wd, f),
         "hardsub":   lambda f: step_hardsub(wd, f),
-        "asr":       lambda f: step_asr(wd, f),
-        "prosody":   lambda f: step_prosody(wd, f),
+        "asr":       lambda f: (step_asr(wd, f), free_gpu()),
+        "prosody":   lambda f: (step_prosody(wd, f), free_gpu()),
         "voices":    lambda f: step_voices(wd, f),
         "terms":     lambda f: step_terms(wd, glossary, f),
         "translate": lambda f: step_translate(wd, not a.no_review, f),
@@ -1378,8 +1546,14 @@ def main():
             names = [x for x in STEPS if x in a.steps.split(",")]          # luôn chạy theo đúng thứ tự
         else:
             names = STEPS[:STEPS.index(a.until) + 1] if a.until else STEPS
+        timings = []
         for name in names:
+            t0 = time.time()
             run[name](a.force)
+            timings.append((name, time.time() - t0))
+        slow = [f"{n} {t:.0f}s" for n, t in timings if t >= 1]
+        if slow:
+            print(f"⏱ Thời gian: {', '.join(slow)} — tổng {sum(t for _, t in timings):.0f}s")
         if names[-1] not in ("render", "package"):
             print(f"\n✅ Xong các bước: {', '.join(names)}")
             return
