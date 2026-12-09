@@ -817,6 +817,7 @@ async function viewSettings(main) {
           <input type="text" name="TELEGRAM_PROXY" value="${esc(s.TELEGRAM_PROXY || "")}" placeholder="Để trống nếu đã bật VPN"></label>
         <label class="switch"><input type="checkbox" id="tgVideo" ${s.TELEGRAM_SEND_VIDEO !== "0" ? "checked" : ""}>Gửi kèm video thành phẩm</label>
         <label class="switch"><input type="checkbox" id="tgOn" ${s.TELEGRAM_ENABLED !== "0" ? "checked" : ""}>Bật thông báo</label>
+        <label class="switch"><input type="checkbox" id="tgCmd" ${s.TELEGRAM_COMMANDS !== "0" ? "checked" : ""}>Nhận lệnh từ Telegram (gửi link/video, chọn bước, gõ /help trong bot)</label>
         <div class="form-foot"><button type="button" class="btn" id="tgConnect">Kết nối</button>
           <button type="button" class="btn" id="tgTest" ${s.TELEGRAM_CHAT_ID ? "" : "disabled"}>Gửi thử</button>
           <span class="muted" id="tgState">${s.TELEGRAM_CHAT_ID ? "Đã kết nối." : ""}</span></div>
@@ -877,6 +878,7 @@ async function viewSettings(main) {
     const body = Object.fromEntries(new FormData(f));
     body.TELEGRAM_SEND_VIDEO = $("#tgVideo", f).checked ? "1" : "0";
     body.TELEGRAM_ENABLED = $("#tgOn", f).checked ? "1" : "0";
+    body.TELEGRAM_COMMANDS = $("#tgCmd", f).checked ? "1" : "0";
     try {
       const r = await api("/settings", { method: "PUT", body });
       toast(r.llm.ready ? "Đã lưu cài đặt" : `Đã lưu. ${r.llm.hint}`, !r.llm.ready);

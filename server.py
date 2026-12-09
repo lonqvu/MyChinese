@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 import installer as ins
 import notify
+import tgbot
 
 HERE = Path(__file__).parent
 JOBS = HERE / "jobs"
@@ -120,6 +121,7 @@ class Task:
         self.error = ""
         self.detail = ""                     # dòng output gần nhất (tiến độ tải model, ...)
         self.last_out = time.time()          # lúc có output gần nhất → phát hiện treo
+        self.partial = False                 # chỉ chạy 1 phần các bước
         TASKS[self.id] = self
 
     def log(self, line: str):
@@ -154,6 +156,8 @@ PROGRESS = re.compile(r"\d+%\|")
 def run_pipeline(task: Task, args: list[str]):
     """Chạy douyin_dub.py trong luồng nền, cập nhật bước hiện tại theo các dòng '[N] ...'."""
     d = JOBS / task.job_id
+    task.partial = any(a in ("--until", "--only") for a in args) or (
+        "--steps" in args and not args[args.index("--steps") + 1].endswith("render"))
     with GPU_LOCK:
         if task.status == "stopped":
             return
@@ -195,7 +199,10 @@ def run_pipeline(task: Task, args: list[str]):
                 task.done_steps.append(task.step)
             task.status = "done"
             make_thumb(d)
-            save_job_state(d, status="done", finished=time.time(), error="", error_detail="")
+            if task.partial:                     # chạy 1 phần (vd dừng sau bản dịch) → để trạng thái "đã dừng", bấm Chạy tiếp
+                save_job_state(d, status="stopped", error="", error_detail="", paused_at=task.step)
+            else:
+                save_job_state(d, status="done", finished=time.time(), error="", error_detail="", paused_at=None)
         else:
             task.status = "failed"
             make_thumb(d)
@@ -210,6 +217,8 @@ PORT = 7860
 
 
 def telegram_job(task: "Task", d: Path):
+    if task.partial and task.status == "done":
+        return tgbot.paused(d, task)
     job = job_summary(d)
     job["status"] = task.status
     job["failed_step_label"] = STEP_LABEL.get(task.step or "", "") if task.status == "failed" else ""
@@ -341,9 +350,8 @@ async def create_job(file: UploadFile | None = File(None), url: str = Form(""), 
     if not file and not url.strip():
         raise HTTPException(400, "Chọn file video hoặc dán link")
     name = Path(file.filename).stem if file else re.sub(r"^https?://(www\.)?", "", url.strip())[:60]
-    job_id = f"{slug(name)}-{uuid.uuid4().hex[:4]}"
-    d = JOBS / job_id
-    d.mkdir()
+    d = new_job_dir(name)
+    job_id = d.name
     if file:
         src = d / ("source" + (Path(file.filename).suffix or ".mp4"))
         with open(src, "wb") as f:
@@ -352,15 +360,30 @@ async def create_job(file: UploadFile | None = File(None), url: str = Form(""), 
         src_str = str(src)
     else:
         src_str = url.strip()
+    task = start_new_job(d, name, src_str, o, is_file=bool(file))
+    return {"id": job_id, "task": task.id}
+
+
+def new_job_dir(name: str) -> Path:
+    d = JOBS / f"{slug(name)}-{uuid.uuid4().hex[:4]}"
+    d.mkdir(parents=True)
+    return d
+
+
+def start_new_job(d: Path, name: str, src_str: str, o: dict, is_file: bool, extra: list[str] = (),
+                  run: bool = True) -> "Task | None":
     gl = {k.strip(): v.strip() for line in (o.get("glossary") or "").splitlines() if "=" in line
           for k, v in [line.split("=", 1)]}
     if gl:
         write_json(d / "glossary.json", gl)
     write_json(d / "state.json", {"name": name, "created": time.time(), "source": src_str, "options": o,
-                                  "status": "queued", "duration": ffprobe_duration(Path(src_str)) if file else None})
-    task = Task("job", name, job_id)
-    start_thread(run_pipeline, task, build_args(src_str, d, o))
-    return {"id": job_id, "task": task.id}
+                                  "status": "queued" if run else "idle",
+                                  "duration": ffprobe_duration(Path(src_str)) if is_file else None})
+    if not run:
+        return None
+    task = Task("job", name, d.name)
+    start_thread(run_pipeline, task, build_args(src_str, d, o, extra))
+    return task
 
 
 @app.get("/api/jobs/{job_id}")
@@ -375,17 +398,23 @@ def rerun_job(job_id: str, body: dict | None = None):
     if active_task(job_id):
         raise HTTPException(409, "Dự án này đang chạy")
     body = body or {}
+    task = rerun(d, body.get("mode", "continue"), body.get("options", {}))
+    return {"task": task.id}
+
+
+def rerun(d: Path, mode: str = "continue", options: dict | None = None, extra: list[str] = ()) -> "Task":
+    """mode: continue | rebuild | voices | restart | custom (dùng `extra`, vd ['--steps', 'tts,sync', '--force'])."""
     st = read_json(d / "state.json", {})
-    o = {**st.get("options", {}), **body.get("options", {})}
+    o = {**st.get("options", {}), **(options or {})}
     save_job_state(d, options=o, error="")
     src = str(d / "input.mp4") if (d / "input.mp4").exists() else st.get("source", "")
-    mode = body.get("mode", "continue")
-    extra = {"rebuild": ["--rebuild"], "voices": ["--only", "voices", "--force"], "restart": ["--force"]}.get(mode, [])
-    task = Task("job", st.get("name", job_id), job_id)
+    extra = {"rebuild": ["--rebuild"], "voices": ["--only", "voices", "--force"],
+             "restart": ["--force"]}.get(mode, list(extra))
+    task = Task("job", st.get("name", d.name), d.name)
     start_thread(run_pipeline, task, build_args(src, d, o, extra))
     if mode == "rebuild":
         save_job_state(d, edited=0)
-    return {"task": task.id}
+    return task
 
 
 @app.post("/api/jobs/{job_id}/stop")
@@ -636,7 +665,7 @@ def install_addon(name: str, body: dict | None = None):
 # ================================================================== cài đặt
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-                "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED"]
+                "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -732,6 +761,7 @@ if __name__ == "__main__":
         if st and st.get("status") in ("running", "queued"):
             save_job_state(d, status="stopped")
     port = PORT = free_port()
+    tgbot.start(sys.modules[__name__])
     url = f"http://127.0.0.1:{port}"
     print(f"\n  Douyin Dub đang chạy: {url}\n  Đóng cửa sổ này để tắt.\n")
     if "--no-browser" not in sys.argv:

@@ -25,12 +25,12 @@ def _proxies(proxy: str | None):
     return {"http": proxy, "https": proxy} if proxy else None
 
 
-def call(token: str, method: str, proxy: str | None = None, files=None, timeout=20, **params):
+def call(token: str, method: str, proxy: str | None = None, files=None, http_timeout=20, **params):
     if not token:
         raise TelegramError("Chưa nhập token bot.")
     try:
         r = requests.post(API.format(token=token, method=method), data=params, files=files,
-                          proxies=_proxies(proxy), timeout=timeout)
+                          proxies=_proxies(proxy), timeout=http_timeout)
     except requests.exceptions.ProxyError:
         raise TelegramError("Không kết nối được proxy. Kiểm tra lại địa chỉ proxy.")
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
@@ -58,7 +58,12 @@ def get_me(token, proxy=None) -> dict:
 
 def find_chat_id(token, proxy=None) -> dict | None:
     """Lấy chat_id từ tin nhắn gần nhất người dùng gửi cho bot (sau khi bấm Start)."""
-    ups = call(token, "getUpdates", proxy, timeout=20)
+    try:
+        ups = call(token, "getUpdates", proxy, http_timeout=20)
+    except TelegramError as e:
+        if "Conflict" in str(e):      # bot nhận lệnh đang đọc tin → đã kết nối từ trước, giữ chat_id cũ
+            return None
+        raise
     for u in reversed(ups):
         msg = u.get("message") or u.get("my_chat_member") or {}
         chat = msg.get("chat")
@@ -76,7 +81,7 @@ def send_message(token, chat_id, text, proxy=None):
 def send_video(token, chat_id, path: Path, caption="", proxy=None):
     with open(path, "rb") as fh:
         return call(token, "sendVideo", proxy, files={"video": (path.name, fh, "video/mp4")},
-                    timeout=600, chat_id=chat_id, caption=caption[:1000], parse_mode="HTML",
+                    http_timeout=600, chat_id=chat_id, caption=caption[:1000], parse_mode="HTML",
                     supports_streaming="true")
 
 

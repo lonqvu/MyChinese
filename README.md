@@ -170,3 +170,24 @@ Cài đặt → Thông báo Telegram:
 
 Xong/lỗi đều có tin nhắn; video ≤ 50MB được gửi kèm.
 Mạng VNPT/Viettel đang chặn Telegram: bật VPN cho cả máy, hoặc điền proxy (`socks5://...` / `http://...`).
+
+### Điều khiển qua Telegram
+
+Kết nối xong (mục trên) là nhắn bot được luôn, chỉ đúng tài khoản đã bấm Start mới ra lệnh được:
+
+| Gửi | Bot làm gì |
+|---|---|
+| Link Douyin/Bilibili/YouTube | Tạo dự án, hỏi: **Làm tất cả** / **Dịch xong thì dừng để xem** / **Làm tới bước…** |
+| Video (≤ 20MB) | Như trên. Video lớn hơn thì gửi link hoặc thả vào giao diện web |
+| `/ds` | 10 dự án gần nhất |
+| `/xem 2` | Tình trạng dự án số 2, kèm nút Chạy tiếp / Chọn bước / Gửi video |
+| `/tiep 2` | Chạy tiếp phần còn dở |
+| `/buoc 2 dich doc xuat` | Chạy đúng các bước này (`doc-xuat` = từ Đọc tới Xuất, `all` = tất cả) |
+| `/buoc 2` | Bàn phím tick chọn bước |
+| `/sua 2 5 lời mới` | Sửa câu 5 của dự án 2 |
+| `/lamlai 2` | Làm lại giọng + video sau khi sửa lời (không dịch lại) |
+| `/dung 2`, `/video 2` | Dừng / gửi lại video |
+
+Bỏ số dự án = dự án mới nhất. Tên bước: `lay tach phude nghe ngudieu giong thuatngu dich doc dongbo srt tron xuat`.
+Dự án mới tạo từ Telegram dùng lại tuỳ chọn (giọng, thuyết minh/lồng tiếng…) của dự án gần nhất.
+App phải đang mở trên máy thì bot mới trả lời.

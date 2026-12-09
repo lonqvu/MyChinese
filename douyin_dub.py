@@ -1241,6 +1241,8 @@ def main():
     p.add_argument("--burn-subs", action="store_true", help="in cứng phụ đề Việt vào video")
     p.add_argument("--cookies-from-browser", help="vd: chrome — cần cho Douyin")
     p.add_argument("--only", choices=STEPS, help="chỉ chạy 1 bước (để test từng phần)")
+    p.add_argument("--steps", help="chạy các bước chỉ định, cách nhau dấu phẩy, vd: tts,sync,render")
+    p.add_argument("--until", choices=STEPS, help="chạy từ đầu tới bước này rồi dừng (vd: translate để xem bản dịch trước)")
     p.add_argument("--force", action="store_true", help="chạy lại kể cả khi đã có output")
     p.add_argument("--rebuild", action="store_true",
                    help="sau khi sửa tay segments.vi.json: làm lại phụ đề + TTS + mix + render")
@@ -1277,8 +1279,20 @@ def main():
         for name in REBUILD:
             run[name](True)
     else:
-        for name in ([a.only] if a.only else STEPS):
+        if a.only:
+            names = [a.only]
+        elif a.steps:
+            bad = [x for x in a.steps.split(",") if x not in STEPS]
+            if bad:
+                raise SystemExit(f"Bước không hợp lệ: {bad}. Các bước: {', '.join(STEPS)}")
+            names = [x for x in STEPS if x in a.steps.split(",")]          # luôn chạy theo đúng thứ tự
+        else:
+            names = STEPS[:STEPS.index(a.until) + 1] if a.until else STEPS
+        for name in names:
             run[name](a.force)
+        if names[-1] != "render":
+            print(f"\n✅ Xong các bước: {', '.join(names)}")
+            return
     print(f"\n✅ Xong: {wd / 'output.mp4'}")
 
 

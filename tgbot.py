@@ -1,0 +1,520 @@
+"""Điều khiển Douyin Dub qua Telegram: gửi link / video, chọn bước, xem tiến độ, nhận thành phẩm.
+
+Chỉ nhận lệnh từ đúng TELEGRAM_CHAT_ID (người đã bấm Start lúc kết nối) — bot chạy được lệnh trên máy bạn,
+nên người lạ nhắn vào sẽ bị từ chối.
+
+Lệnh:
+  (gửi link)            → tạo dự án, chọn: làm tất cả / dịch xong thì dừng / làm tới bước…
+  (gửi video ≤ 20MB)    → như trên (giới hạn tải file của Telegram Bot API)
+  /ds                   → 10 dự án gần nhất
+  /xem [số]             → tình trạng 1 dự án + nút thao tác
+  /tiep [số]            → chạy tiếp từ bước còn dở
+  /lamlai [số]          → làm lại giọng + video sau khi sửa lời (không dịch lại)
+  /buoc [số] dich doc xuat …   → chạy đúng các bước chỉ định
+  /sua [số] <câu> <lời mới>    → sửa 1 câu tiếng Việt
+  /dung [số]            → dừng
+  /video [số]           → gửi lại video thành phẩm
+[số] là số thứ tự trong /ds; bỏ trống = dự án gần nhất.
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import requests
+
+import notify
+
+# tên bước dễ gõ trên điện thoại → tên bước của pipeline
+STEP_ALIAS = {
+    "lay": "ingest", "tai": "ingest", "ingest": "ingest",
+    "tach": "separate", "separate": "separate",
+    "phude": "hardsub", "hardsub": "hardsub",
+    "nghe": "asr", "asr": "asr",
+    "ngudieu": "prosody", "prosody": "prosody",
+    "giong": "voices", "voices": "voices",
+    "thuatngu": "terms", "terms": "terms",
+    "dich": "translate", "translate": "translate",
+    "doc": "tts", "tts": "tts",
+    "dongbo": "sync", "sync": "sync",
+    "srt": "subtitle", "subtitle": "subtitle",
+    "tron": "mix", "mix": "mix",
+    "xuat": "render", "render": "render",
+}
+STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate",
+         "tts", "sync", "subtitle", "mix", "render"]
+STEP_VI = {"ingest": "Lấy video", "separate": "Tách giọng", "hardsub": "Dò phụ đề Trung", "asr": "Nghe lời thoại",
+           "prosody": "Đo ngữ điệu", "voices": "Giọng mẫu", "terms": "Bảng tên riêng", "translate": "Dịch",
+           "tts": "Đọc tiếng Việt", "sync": "Kiểm tra đồng bộ", "subtitle": "Phụ đề", "mix": "Trộn âm",
+           "render": "Xuất video"}
+STEP_SHORT = {v: k for k, v in STEP_ALIAS.items() if k != v}           # ingest → lay, ...
+STATUS_VI = {"queued": "⏳ chờ chạy", "running": "▶️ đang chạy", "done": "✅ xong", "failed": "❌ lỗi",
+             "stopped": "⏸ đã dừng", "idle": "⚪️ chưa chạy"}
+URL_RE = re.compile(r"https?://\S+")
+MAX_DOWNLOAD = 20 * 1024 * 1024
+
+S = None                      # module server (gắn lúc start)
+_listed: list[str] = []       # job id theo thứ tự lần /ds gần nhất
+_keys: dict[str, str] = {}    # khoá ngắn cho nút bấm (callback_data tối đa 64 byte) → job id
+_pick: dict[str, set] = {}    # job id → các bước đang chọn trên bàn phím
+
+
+# ------------------------------------------------------------------ gửi tin
+def _cfg():
+    e = S.env_values()
+    return e.get("TELEGRAM_BOT_TOKEN", ""), e.get("TELEGRAM_CHAT_ID", ""), (e.get("TELEGRAM_PROXY") or None), e
+
+
+def api(method, files=None, http_timeout=30, **params):
+    token, _, proxy, _ = _cfg()
+    for k, v in list(params.items()):
+        if isinstance(v, (dict, list)):
+            params[k] = json.dumps(v, ensure_ascii=False)
+    return notify.call(token, method, proxy, files=files, http_timeout=http_timeout, **params)
+
+
+def say(text, kb=None, chat=None):
+    _, chat_id, _, _ = _cfg()
+    p = dict(chat_id=chat or chat_id, text=text[:4000], parse_mode="HTML", disable_web_page_preview="true")
+    if kb:
+        p["reply_markup"] = {"inline_keyboard": kb}
+    try:
+        return api("sendMessage", **p)
+    except notify.TelegramError as e:
+        print(f"[telegram] {e}")
+
+
+def esc(s):
+    return notify._esc(s)
+
+
+def key(job_id: str) -> str:
+    for k, v in _keys.items():
+        if v == job_id:
+            return k
+    k = f"j{len(_keys) + 1}"
+    _keys[k] = job_id
+    return k
+
+
+def btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+# ------------------------------------------------------------------ tìm dự án
+def jobs_sorted() -> list[dict]:
+    if not S.JOBS.exists():
+        return []
+    js = [S.job_summary(d) for d in S.JOBS.iterdir() if d.is_dir() and (d / "state.json").exists()]
+    return sorted(js, key=lambda j: j["created"], reverse=True)
+
+
+def pick_job(arg: str | None) -> Path | None:
+    """'2' → dự án thứ 2 trong /ds; id đầy đủ; trống → dự án mới nhất."""
+    if arg and arg.isdigit() and _listed and 1 <= int(arg) <= len(_listed):
+        return S.JOBS / _listed[int(arg) - 1]
+    if arg and (S.JOBS / arg).is_dir():
+        return S.JOBS / arg
+    if arg and arg.isdigit():
+        js = jobs_sorted()
+        return S.JOBS / js[int(arg) - 1]["id"] if 1 <= int(arg) <= len(js) else None
+    js = jobs_sorted()
+    return S.JOBS / js[0]["id"] if js and not arg else None
+
+
+def parse_steps(words: list[str]) -> list[str] | None:
+    out = []
+    for w in words:
+        w = w.lower().strip(",")
+        if not w:
+            continue
+        if w in ("all", "tatca", "het"):
+            return STEPS[:]
+        if "-" in w:                           # dich-xuat = từ dịch tới xuất
+            a, b = (STEP_ALIAS.get(x) for x in w.split("-", 1))
+            if not a or not b:
+                return None
+            out += STEPS[STEPS.index(a):STEPS.index(b) + 1]
+        elif w in STEP_ALIAS:
+            out.append(STEP_ALIAS[w])
+        else:
+            return None
+    return [s for s in STEPS if s in out]
+
+
+# ------------------------------------------------------------------ hiển thị
+def job_card(d: Path) -> tuple[str, list]:
+    j = S.job_summary(d)
+    st = j["status"]
+    lines = [f"<b>{esc(j['name'])}</b>", STATUS_VI.get(st, st)]
+    t = j.get("task")
+    if t and st == "running":
+        lines[-1] += f" — {esc(t.get('step_label') or '')} ({t['elapsed'] // 60}:{t['elapsed'] % 60:02d})"
+        if t.get("detail"):
+            lines.append(f"<i>{esc(t['detail'][:120])}</i>")
+    paused = S.read_json(d / "state.json", {}).get("paused_at")
+    if st == "stopped" and paused:
+        lines[-1] += f" sau bước {esc(S.STEP_LABEL.get(paused, paused))}"
+    if j.get("sync"):
+        s = j["sync"]
+        lines.append(f"Đồng bộ {s['ok']}/{s['parts']}" + (f", {s['review']} vế nên xem lại" if s["review"] else ""))
+    if st == "failed" and j.get("error"):
+        lines.append(esc(j["error"]))
+    k = key(d.name)
+    if st in ("running", "queued"):
+        kb = [[btn("⏹ Dừng", f"stop:{k}"), btn("🔄 Cập nhật", f"view:{k}")]]
+    else:
+        kb = [[btn("▶️ Chạy tiếp", f"cont:{k}"), btn("🧩 Chọn bước", f"pick:{k}")],
+              [btn("🔁 Làm lại giọng + video", f"rebuild:{k}")]]
+        if j["has_output"]:
+            kb.append([btn("🎬 Gửi video", f"video:{k}"), btn("📝 Xem bản dịch", f"text:{k}")])
+        elif (d / "segments.vi.json").exists():
+            kb.append([btn("📝 Xem bản dịch", f"text:{k}")])
+    return "\n".join(lines), kb
+
+
+def pick_keyboard(d: Path) -> list:
+    k, sel = key(d.name), _pick.setdefault(d.name, set())
+    rows, row = [], []
+    for s in STEPS:
+        row.append(btn(("✅ " if s in sel else "▫️ ") + STEP_VI[s], f"t:{k}:{STEPS.index(s)}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("Từ Dịch → hết", f"preset:{k}:translate"), btn("Từ Đọc → hết", f"preset:{k}:tts")])
+    rows.append([btn(f"▶️ Chạy {len(sel)} bước", f"go:{k}"), btn("✖️ Huỷ", f"view:{k}")])
+    return rows
+
+
+def translation_text(d: Path, limit=3600) -> str:
+    segs = S.read_json(d / "segments.vi.json", []) or []
+    out, n = [], 0
+    for i, s in enumerate(segs, 1):
+        line = f"<b>{i}.</b> {esc(s.get('vi', ''))}\n<i>{esc(s['zh'])}</i>"
+        if n + len(line) > limit:
+            out.append(f"… còn {len(segs) - i + 1} câu, xem đủ trên giao diện web.")
+            break
+        out.append(line)
+        n += len(line)
+    return "\n".join(out) or "Chưa có bản dịch."
+
+
+# ------------------------------------------------------------------ thao tác
+OUTPUT = {"ingest": "input.mp4", "separate": "audio/vocals.wav", "asr": "segments.zh.json",
+          "translate": "segments.vi.json", "tts": "tts/manifest.json", "subtitle": "vi.srt", "mix": "audio/final.wav"}
+NEEDS = {"separate": ["ingest"], "hardsub": ["ingest"], "asr": ["separate"], "prosody": ["asr"], "voices": ["asr"],
+         "terms": ["asr"], "translate": ["asr"], "tts": ["translate"], "sync": ["tts"], "subtitle": ["translate"],
+         "mix": ["tts"], "render": ["mix", "subtitle"]}
+
+
+def missing_before(d: Path, steps: list[str]) -> list[str]:
+    """Các bước phải làm trước mà chưa có kết quả và cũng không nằm trong danh sách đang chọn."""
+    out = []
+    for st in steps:
+        for need in NEEDS.get(st, []):
+            if need not in steps and not (d / OUTPUT[need]).exists() and need not in out:
+                out.append(need)
+    return out
+
+
+def start_steps(d: Path, steps: list[str], announce: bool = True):
+    if S.active_task(d.name):
+        return say("Dự án này đang chạy. Dừng trước rồi chọn lại.")
+    miss = missing_before(d, steps)
+    if miss:
+        first = STEPS[min(STEPS.index(m) for m in miss)]
+        return say(f"Chưa chạy được: cần bước <b>{', '.join(STEP_VI[m] for m in miss)}</b> trước.\n"
+                   f"Gõ <code>/buoc {STEP_SHORT[first]}-{STEP_SHORT[steps[-1]]}</code> hoặc /tiep để chạy tiếp từ chỗ dở.")
+    _pick.pop(d.name, None)
+    S.rerun(d, "custom", extra=["--steps", ",".join(steps), "--force"])
+    if announce:
+        say(f"▶️ Chạy {len(steps)} bước: {', '.join(STEP_VI[s] for s in steps)}", [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
+
+
+def new_job_from(src: str, name: str, is_file: bool):
+    last = jobs_sorted()
+    o = dict(last[0]["options"]) if last else {}          # dùng lại tuỳ chọn của dự án gần nhất (giọng, chế độ…)
+    o.pop("glossary", None)
+    d = S.new_job_dir(name)
+    S.start_new_job(d, name, src, o, is_file=is_file, run=False)
+    k = key(d.name)
+    mode = "lồng tiếng" if o.get("mode") == "dub" else "thuyết minh"
+    say(f"Đã nhận: <b>{esc(name)}</b>\nTuỳ chọn: {mode}, giọng {esc(o.get('tts', 'edge'))}"
+        f"{', in phụ đề' if o.get('burn_subs', True) else ''}.\nLàm thế nào?",
+        [[btn("▶️ Làm tất cả", f"all:{k}")],
+         [btn("📝 Dịch xong thì dừng để xem", f"until:{k}:translate")],
+         [btn("🧩 Làm tới bước…", f"untilpick:{k}")]])
+
+
+def download_tg_file(file_id: str, dest: Path):
+    token, _, proxy, _ = _cfg()
+    info = api("getFile", file_id=file_id)
+    url = f"https://api.telegram.org/file/bot{token}/{info['file_path']}"
+    with requests.get(url, stream=True, timeout=600, proxies=notify._proxies(proxy)) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+
+
+def send_output(d: Path):
+    out = d / "output.mp4"
+    if not out.exists():
+        return say("Dự án này chưa có video thành phẩm.")
+    if out.stat().st_size > notify.MAX_VIDEO:
+        return say(f"Video {out.stat().st_size >> 20}MB, quá giới hạn 50MB của Telegram. Lấy trên máy: {esc(out)}")
+    token, chat, proxy, _ = _cfg()
+    say("Đang gửi video…")
+    notify.send_video(token, chat, out, f"🎬 {esc(S.job_summary(d)['name'])}", proxy)
+
+
+def paused(d: Path, task):
+    """Gọi khi 1 lần chạy từng phần xong (vd dừng sau bản dịch)."""
+    k = key(d.name)
+    head = f"⏸ <b>{esc(S.job_summary(d)['name'])}</b> xong tới bước {esc(S.STEP_LABEL.get(task.step, task.step))}."
+    kb = [[btn("▶️ Làm tiếp", f"cont:{k}"), btn("🧩 Chọn bước", f"pick:{k}")]]
+    if task.step == "4" and (d / "segments.vi.json").exists():
+        say(head + "\nBản dịch bên dưới. Sửa câu nào thì gõ: <code>/sua 3 lời mới</code>\n\n" + translation_text(d), kb)
+    else:
+        say(head, kb)
+
+
+# ------------------------------------------------------------------ xử lý tin nhắn
+HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
+• Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới
+• /ds — 10 dự án gần nhất
+• /xem 2 — tình trạng dự án số 2 (bỏ số = mới nhất)
+• /tiep 2 — chạy tiếp phần còn dở
+• /lamlai 2 — làm lại giọng + video sau khi sửa lời
+• /buoc 2 dich doc dongbo xuat — chạy đúng các bước này
+  (hoặc khoảng: <code>/buoc 2 doc-xuat</code>; <code>/buoc 2 all</code> = tất cả)
+• /sua 2 5 lời mới cho câu 5
+• /dung 2 · /video 2
+Tên bước: lay, tach, phude, nghe, ngudieu, giong, thuatngu, dich, doc, dongbo, srt, tron, xuat"""
+
+
+def on_message(m: dict):
+    text = (m.get("text") or m.get("caption") or "").strip()
+    vid = m.get("video") or (m.get("document") if str(m.get("document", {}).get("mime_type", "")).startswith("video") else None)
+    if vid:
+        if vid.get("file_size", 0) > MAX_DOWNLOAD:
+            return say("Video lớn hơn 20MB: Telegram không cho bot tải về. Gửi link, hoặc thả video vào giao diện web.")
+        name = Path(vid.get("file_name") or "telegram").stem or "telegram"
+        if text and not text.startswith("/"):
+            name = text[:60]
+        d = S.new_job_dir(name)
+        src = d / "source.mp4"
+        say("Đang tải video về máy…")
+        download_tg_file(vid["file_id"], src)
+        _start_from_existing_dir(d, name, str(src))
+        return
+    url = URL_RE.search(text)
+    if url and not text.startswith("/"):
+        name = re.sub(r"^https?://(www\.)?", "", url.group(0))[:60]
+        return new_job_from(url.group(0), name, is_file=False)
+    if not text.startswith("/"):
+        return say("Gửi link hoặc video để dịch, gõ /help để xem lệnh.")
+    cmd, *args = text.split()
+    cmd = cmd.split("@")[0].lower()
+    if cmd in ("/start", "/help"):
+        return say(HELP)
+    if cmd == "/ds":
+        js = jobs_sorted()[:10]
+        _listed[:] = [j["id"] for j in js]
+        if not js:
+            return say("Chưa có dự án nào. Gửi link hoặc video để bắt đầu.")
+        return say("\n".join(f"{i}. {STATUS_VI.get(j['status'], j['status'])} {esc(j['name'][:50])}"
+                             for i, j in enumerate(js, 1)) + "\n\n/xem số để xem chi tiết")
+    # các lệnh còn lại cần 1 dự án; số đầu tiên (nếu có) là số thứ tự dự án
+    arg = args[0] if args and (args[0].isdigit() or (S.JOBS / args[0]).is_dir()) else None
+    if arg:
+        args = args[1:]
+    d = pick_job(arg)
+    if not d or not d.exists():
+        return say("Không tìm thấy dự án. Gõ /ds để xem danh sách.")
+    if cmd == "/xem":
+        return say(*job_card(d))
+    if cmd == "/tiep":
+        return _run(d, "continue")
+    if cmd == "/lamlai":
+        return _run(d, "rebuild")
+    if cmd == "/dung":
+        S.stop_job(d.name)
+        return say("⏹ Đã dừng.")
+    if cmd == "/video":
+        return send_output(d)
+    if cmd == "/buoc":
+        if not args:
+            return say("Chọn bước:", pick_keyboard(d))
+        steps = parse_steps(args)
+        if not steps:
+            return say("Không hiểu tên bước. Gõ /help để xem tên các bước.")
+        return start_steps(d, steps)
+    if cmd == "/sua":
+        if len(args) < 2 or not args[0].isdigit():
+            return say("Cú pháp: <code>/sua [dự án] số_câu lời mới</code>, vd <code>/sua 5 Xin chào mọi người</code>")
+        segs = S.read_json(d / "segments.vi.json", []) or []
+        i = int(args[0])
+        if not 1 <= i <= len(segs):
+            return say(f"Dự án này có {len(segs)} câu.")
+        S.save_segments(d.name, {str(segs[i - 1]["id"]): " ".join(args[1:])})
+        return say(f"Đã sửa câu {i}. Sửa xong hết thì bấm:", [[btn("🔁 Làm lại giọng + video", f"rebuild:{key(d.name)}")]])
+    say("Không có lệnh này. Gõ /help.")
+
+
+def _start_from_existing_dir(d: Path, name: str, src: str):
+    last = [j for j in jobs_sorted() if j["id"] != d.name]
+    o = dict(last[0]["options"]) if last else {}
+    o.pop("glossary", None)
+    S.start_new_job(d, name, src, o, is_file=True, run=False)
+    k = key(d.name)
+    say(f"Đã nhận video: <b>{esc(name)}</b>. Làm thế nào?",
+        [[btn("▶️ Làm tất cả", f"all:{k}")],
+         [btn("📝 Dịch xong thì dừng để xem", f"until:{k}:translate")],
+         [btn("🧩 Làm tới bước…", f"untilpick:{k}")]])
+
+
+def _run(d: Path, mode: str):
+    if S.active_task(d.name):
+        return say("Dự án này đang chạy rồi.")
+    S.rerun(d, mode)
+    say({"continue": "▶️ Chạy tiếp", "rebuild": "🔁 Đang làm lại giọng + video"}[mode] + f": {esc(S.job_summary(d)['name'])}",
+        [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
+
+
+def on_callback(q: dict):
+    data = q.get("data", "")
+    try:
+        api("answerCallbackQuery", callback_query_id=q["id"])
+    except notify.TelegramError:
+        pass
+    parts = data.split(":")
+    job_id = _keys.get(parts[1]) if len(parts) > 1 else None
+    if not job_id or not (S.JOBS / job_id).is_dir():
+        return say("Nút này đã cũ (app vừa khởi động lại). Gõ /ds để mở lại dự án.")
+    d, act = S.JOBS / job_id, parts[0]
+    msg = q.get("message", {})
+
+    def edit(text, kb=None):
+        p = dict(chat_id=msg["chat"]["id"], message_id=msg["message_id"], text=text[:4000], parse_mode="HTML")
+        if kb is not None:
+            p["reply_markup"] = {"inline_keyboard": kb}
+        try:
+            api("editMessageText", **p)
+        except notify.TelegramError as e:
+            if "not modified" not in str(e):
+                say(text, kb)
+
+    if act == "all":
+        st = S.read_json(d / "state.json", {})
+        if S.active_task(job_id):
+            return
+        S.rerun(d, "continue")
+        return edit(f"▶️ Làm tất cả: <b>{esc(st.get('name', job_id))}</b>. Xong mình nhắn.", [[btn("🔄 Xem tiến độ", f"view:{parts[1]}")]])
+    if act == "until":
+        S.rerun(d, "custom", extra=["--until", parts[2]])
+        return edit(f"▶️ Làm tới bước {STEP_VI[parts[2]]} rồi dừng.", [[btn("🔄 Xem tiến độ", f"view:{parts[1]}")]])
+    if act == "untilpick":
+        rows = [[btn(STEP_VI[s], f"until:{parts[1]}:{s}") for s in STEPS[i:i + 2]] for i in range(0, len(STEPS), 2)]
+        return edit("Làm từ đầu tới bước nào?", rows)
+    if act == "view":
+        return edit(*job_card(d))
+    if act == "stop":
+        S.stop_job(job_id)
+        return edit("⏹ Đã dừng.", job_card(d)[1])
+    if act == "cont":
+        return _run(d, "continue")
+    if act == "rebuild":
+        return _run(d, "rebuild")
+    if act == "video":
+        return send_output(d)
+    if act == "text":
+        return say(translation_text(d))
+    if act == "pick":
+        _pick[job_id] = set()
+        return edit("Chọn các bước cần chạy (chạy lại kể cả bước đã xong):", pick_keyboard(d))
+    if act == "t":
+        sel = _pick.setdefault(job_id, set())
+        s = STEPS[int(parts[2])]
+        sel.symmetric_difference_update({s})
+        return edit("Chọn các bước cần chạy (chạy lại kể cả bước đã xong):", pick_keyboard(d))
+    if act == "preset":
+        _pick[job_id] = set(STEPS[STEPS.index(parts[2]):])
+        return edit("Chọn các bước cần chạy (chạy lại kể cả bước đã xong):", pick_keyboard(d))
+    if act == "go":
+        sel = _pick.get(job_id) or set()
+        if not sel:
+            return say("Chưa chọn bước nào.")
+        steps = [s for s in STEPS if s in sel]
+        if missing_before(d, steps):
+            return start_steps(d, steps)
+        edit(f"▶️ Chạy: {', '.join(STEP_VI[s] for s in steps)}", [[btn("🔄 Xem tiến độ", f"view:{parts[1]}")]])
+        return start_steps(d, steps, announce=False)
+
+
+# ------------------------------------------------------------------ vòng lặp nhận tin
+def _loop():
+    offset, warned, announced = None, set(), None
+    while True:
+        token, chat, proxy, e = _cfg()
+        if not token or not chat or e.get("TELEGRAM_COMMANDS", "1") == "0":
+            time.sleep(10)                      # chưa kết nối (lúc kết nối, trang Cài đặt cần tự đọc getUpdates)
+            continue
+        if announced != token:
+            try:
+                api("setMyCommands", commands=[
+                    {"command": "ds", "description": "Danh sách dự án"},
+                    {"command": "xem", "description": "Xem tình trạng dự án"},
+                    {"command": "tiep", "description": "Chạy tiếp"},
+                    {"command": "buoc", "description": "Chạy các bước chỉ định"},
+                    {"command": "lamlai", "description": "Làm lại giọng + video"},
+                    {"command": "video", "description": "Gửi video thành phẩm"},
+                    {"command": "dung", "description": "Dừng"},
+                    {"command": "help", "description": "Hướng dẫn"}])
+                announced = token
+            except notify.TelegramError as err:
+                print(f"[telegram] {err}")
+                time.sleep(30)
+                continue
+        try:
+            params = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
+            if offset:
+                params["offset"] = offset
+            ups = api("getUpdates", http_timeout=70, **params)
+        except notify.TelegramError as err:
+            print(f"[telegram] {err}")
+            time.sleep(30)
+            continue
+        except Exception as err:  # noqa: BLE001
+            print(f"[telegram] {type(err).__name__}: {err}")
+            time.sleep(15)
+            continue
+        for u in ups:
+            offset = u["update_id"] + 1
+            m = u.get("message") or (u.get("callback_query") or {}).get("message") or {}
+            from_chat = str(m.get("chat", {}).get("id", ""))
+            if from_chat != str(chat):
+                if from_chat and from_chat not in warned:   # người lạ: từ chối, chỉ báo 1 lần
+                    warned.add(from_chat)
+                    say("Bot này là của riêng một người, không nhận lệnh từ bạn.", chat=from_chat)
+                continue
+            try:
+                if "callback_query" in u:
+                    on_callback(u["callback_query"])
+                else:
+                    on_message(u["message"])
+            except Exception as err:  # noqa: BLE001
+                traceback.print_exc()
+                say(f"Lỗi khi xử lý lệnh: {esc(type(err).__name__)}: {esc(str(err)[:300])}")
+
+
+def start(server_module):
+    global S
+    S = server_module
+    threading.Thread(target=_loop, daemon=True, name="telegram-bot").start()
