@@ -191,3 +191,13 @@ Kết nối xong (mục trên) là nhắn bot được luôn, chỉ đúng tài 
 Bỏ số dự án = dự án mới nhất. Tên bước: `lay tach phude nghe ngudieu giong thuatngu dich doc dongbo srt tron xuat`.
 Dự án mới tạo từ Telegram dùng lại tuỳ chọn (giọng, thuyết minh/lồng tiếng…) của dự án gần nhất.
 App phải đang mở trên máy thì bot mới trả lời.
+
+### Chia việc cho 2 AI + duyệt trước khi đăng
+
+- **AI chính** (Claude Pro qua Claude Code): bảng tên riêng, dịch, soát, đồng bộ.
+- **AI phụ** (ChatGPT Go qua Codex CLI): viết tiêu đề, mô tả, hashtag (bước `[9]`). Cài ở Thành phần → Codex CLI,
+  rồi mở PowerShell gõ `codex login` một lần. AI phụ lỗi/hết hạn mức thì tự chuyển sang AI chính.
+- Video xong → **chờ duyệt**: bot gửi video + 3 tiêu đề + mô tả, nút ✅ Duyệt / 🗑 Bỏ / chọn tiêu đề / AI viết lại.
+  Sửa tay: `/tieude`, `/mota`. Danh sách chờ: `/cho`. Trên web có nút **Duyệt đăng**.
+- **Chưa duyệt thì không bao giờ đăng** (`publish.py` kiểm tra `review == "approved"`). Hiện duyệt xong video được
+  đóng gói vào `publish_queue/<ngày>_<dự án>/` (video, tiêu đề + mô tả, phụ đề); đăng tự động lên nền tảng sẽ thêm sau.

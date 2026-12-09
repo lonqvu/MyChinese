@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 import installer as ins
 import notify
 import tgbot
+import publish
 
 HERE = Path(__file__).parent
 JOBS = HERE / "jobs"
@@ -43,12 +44,13 @@ PHASES = [
     {"key": "listen", "name": "Nghe", "steps": ["3", "3c", "3d"]},
     {"key": "translate", "name": "Dịch", "steps": ["3b", "4"]},
     {"key": "voice", "name": "Lồng tiếng", "steps": ["6", "6b"]},
-    {"key": "export", "name": "Xuất video", "steps": ["5", "7", "8"]},
+    {"key": "export", "name": "Xuất video", "steps": ["5", "7", "8", "9"]},
 ]
 STEP_LABEL = {"1": "Lấy video", "2": "Tách giọng khỏi nhạc nền", "2b": "Dò phụ đề Trung in sẵn",
               "3": "Nhận dạng lời thoại", "3c": "Đo ngữ điệu", "3d": "Lấy giọng mẫu từng người",
               "3b": "Lập bảng tên riêng", "4": "Dịch sang tiếng Việt", "6": "Đọc tiếng Việt",
-              "6b": "Kiểm tra đồng bộ", "5": "Tạo phụ đề", "7": "Trộn âm thanh", "8": "Xuất video"}
+              "6b": "Kiểm tra đồng bộ", "5": "Tạo phụ đề", "7": "Trộn âm thanh", "8": "Xuất video",
+              "9": "Viết tiêu đề, mô tả"}
 STEP_PHASE = {s: p["key"] for p in PHASES for s in p["steps"]}
 
 app = FastAPI(title="Douyin Dub")
@@ -157,7 +159,7 @@ def run_pipeline(task: Task, args: list[str]):
     """Chạy douyin_dub.py trong luồng nền, cập nhật bước hiện tại theo các dòng '[N] ...'."""
     d = JOBS / task.job_id
     task.partial = any(a in ("--until", "--only") for a in args) or (
-        "--steps" in args and not args[args.index("--steps") + 1].endswith("render"))
+        "--steps" in args and not args[args.index("--steps") + 1].endswith(("render", "package")))
     with GPU_LOCK:
         if task.status == "stopped":
             return
@@ -219,6 +221,10 @@ PORT = 7860
 def telegram_job(task: "Task", d: Path):
     if task.partial and task.status == "done":
         return tgbot.paused(d, task)
+    if task.status == "done" and (d / "output.mp4").exists():
+        save_job_state(d, review="pending")             # video xong → chờ bạn duyệt rồi mới được đăng
+        if tgbot.ask_approval(d, task):
+            return
     job = job_summary(d)
     job["status"] = task.status
     job["failed_step_label"] = STEP_LABEL.get(task.step or "", "") if task.status == "failed" else ""
@@ -317,6 +323,7 @@ def job_summary(d: Path) -> dict:
         "speakers": len({s.get("spk", 0) for s in segs}) if segs else 0,
         "sync": {"ok": sync["ok"], "parts": sync["parts"], "review": len(sync["needs_review"])} if sync else None,
         "edited": st.get("edited", 0),
+        "review": st.get("review"), "package": read_json(d / "package.json"),
         "error_detail": st.get("error_detail", ""), "failed_step": st.get("failed_step"),
         "last_task": next((tk.id for tk in reversed(list(TASKS.values())) if tk.job_id == d.name), None),
     }
@@ -631,7 +638,7 @@ def status():
         "gpu": gpu_info(), "ffmpeg": bool(shutil.which("ffmpeg")), "llm": llm_state(e),
         "eleven": bool(e.get("ELEVENLABS_API_KEY")),
         "addons": {"seedvc": ins.seedvc_installed(), "vieneu": ins.vieneu_installed(),
-                   "claude_code": bool(ins.claude_code_path()),
+                   "claude_code": bool(ins.claude_code_path()), "codex": bool(ins.codex_path()),
                    "ollama": ok, "ollama_models": models},
         "running": [t.state() for t in TASKS.values() if t.status in ("queued", "running")],
     }
@@ -645,6 +652,7 @@ ADDONS = {
     "ollama_model": ("Tải model dịch", lambda b: ins.pull_ollama_model(b.get("model") or "qwen2.5:14b")),
     "ytdlp": ("Cập nhật trình tải video", lambda b: ins.update_ytdlp()),
     "claude_code": ("Cài Claude Code", lambda b: ins.install_claude_code()),
+    "codex": ("Cài Codex CLI (ChatGPT)", lambda b: ins.install_codex()),
     "check": ("Kiểm tra máy", lambda b: ins.check_env()),
 }
 
@@ -665,7 +673,8 @@ def install_addon(name: str, body: dict | None = None):
 # ================================================================== cài đặt
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-                "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS"]
+                "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -691,6 +700,25 @@ def put_settings(body: dict):
             e[k] = ""
     ENV_FILE.write_text("\n".join(f"{k}={v}" for k, v in e.items()) + "\n", encoding="utf-8")
     return {"ok": True, "llm": llm_state(e, fresh=True)}
+
+
+@app.post("/api/llm/light-check")
+def llm_light_check():
+    prov = env_values().get("LLM_LIGHT_PROVIDER", "")
+    if prov != "codex":
+        return {"ready": True, "hint": "Dùng chung AI chính."}
+    ok, hint = ins.codex_ready()
+    return {"ready": ok, "hint": hint}
+
+
+@app.post("/api/jobs/{job_id}/approve")
+def approve_job(job_id: str):
+    """Duyệt trên web (tương đương nút Duyệt trên Telegram)."""
+    d = job_dir(job_id)
+    if not (d / "output.mp4").exists():
+        raise HTTPException(400, "Chưa có video thành phẩm")
+    save_job_state(d, review="approved", approved_at=time.time())
+    return {"ok": True, "where": publish.publish(d, env_values())}
 
 
 @app.post("/api/llm/check")

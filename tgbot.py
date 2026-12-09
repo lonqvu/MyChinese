@@ -28,6 +28,7 @@ from pathlib import Path
 import requests
 
 import notify
+import publish
 
 # tên bước dễ gõ trên điện thoại → tên bước của pipeline
 STEP_ALIAS = {
@@ -44,14 +45,16 @@ STEP_ALIAS = {
     "srt": "subtitle", "subtitle": "subtitle",
     "tron": "mix", "mix": "mix",
     "xuat": "render", "render": "render",
+    "tieude": "package", "package": "package",
 }
 STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate",
-         "tts", "sync", "subtitle", "mix", "render"]
+         "tts", "sync", "subtitle", "mix", "render", "package"]
 STEP_VI = {"ingest": "Lấy video", "separate": "Tách giọng", "hardsub": "Dò phụ đề Trung", "asr": "Nghe lời thoại",
            "prosody": "Đo ngữ điệu", "voices": "Giọng mẫu", "terms": "Bảng tên riêng", "translate": "Dịch",
            "tts": "Đọc tiếng Việt", "sync": "Kiểm tra đồng bộ", "subtitle": "Phụ đề", "mix": "Trộn âm",
-           "render": "Xuất video"}
+           "render": "Xuất video", "package": "Tiêu đề, mô tả"}
 STEP_SHORT = {v: k for k, v in STEP_ALIAS.items() if k != v}           # ingest → lay, ...
+REVIEW_VI = {"pending": "🟡 chờ duyệt", "approved": "🟢 đã duyệt", "rejected": "⚫️ đã bỏ"}
 STATUS_VI = {"queued": "⏳ chờ chạy", "running": "▶️ đang chạy", "done": "✅ xong", "failed": "❌ lỗi",
              "stopped": "⏸ đã dừng", "idle": "⚪️ chưa chạy"}
 URL_RE = re.compile(r"https?://\S+")
@@ -164,6 +167,8 @@ def job_card(d: Path) -> tuple[str, list]:
         lines.append(f"Đồng bộ {s['ok']}/{s['parts']}" + (f", {s['review']} vế nên xem lại" if s["review"] else ""))
     if st == "failed" and j.get("error"):
         lines.append(esc(j["error"]))
+    if j.get("review") and st == "done":
+        lines.append(REVIEW_VI.get(j["review"], j["review"]))
     k = key(d.name)
     if st in ("running", "queued"):
         kb = [[btn("⏹ Dừng", f"stop:{k}"), btn("🔄 Cập nhật", f"view:{k}")]]
@@ -172,6 +177,8 @@ def job_card(d: Path) -> tuple[str, list]:
               [btn("🔁 Làm lại giọng + video", f"rebuild:{k}")]]
         if j["has_output"]:
             kb.append([btn("🎬 Gửi video", f"video:{k}"), btn("📝 Xem bản dịch", f"text:{k}")])
+            if j.get("review") == "pending":
+                kb.insert(0, [btn("✅ Duyệt đăng", f"approve:{k}"), btn("🗑 Bỏ", f"reject:{k}")])
         elif (d / "segments.vi.json").exists():
             kb.append([btn("📝 Xem bản dịch", f"text:{k}")])
     return "\n".join(lines), kb
@@ -210,7 +217,7 @@ OUTPUT = {"ingest": "input.mp4", "separate": "audio/vocals.wav", "asr": "segment
           "translate": "segments.vi.json", "tts": "tts/manifest.json", "subtitle": "vi.srt", "mix": "audio/final.wav"}
 NEEDS = {"separate": ["ingest"], "hardsub": ["ingest"], "asr": ["separate"], "prosody": ["asr"], "voices": ["asr"],
          "terms": ["asr"], "translate": ["asr"], "tts": ["translate"], "sync": ["tts"], "subtitle": ["translate"],
-         "mix": ["tts"], "render": ["mix", "subtitle"]}
+         "mix": ["tts"], "render": ["mix", "subtitle"], "package": ["translate"]}
 
 
 def missing_before(d: Path, steps: list[str]) -> list[str]:
@@ -285,6 +292,82 @@ def paused(d: Path, task):
         say(head, kb)
 
 
+# ------------------------------------------------------------------ duyệt trước khi đăng
+def package_text(d: Path) -> str:
+    pkg = S.read_json(d / "package.json", {}) or {}
+    name = S.read_json(d / "state.json", {}).get("name", d.name)
+    title = pkg.get("title") or name
+    out = [f"<b>Tiêu đề:</b> {esc(title)}"]
+    others = [t for t in pkg.get("titles", []) if t != title]
+    for i, t in enumerate(pkg.get("titles", []), 1):
+        if t in others:
+            out.append(f"  {i}. {esc(t)}")
+    out.append(f"\n<b>Mô tả:</b> {esc(pkg.get('description') or '(chưa có)')}")
+    if pkg.get("hashtags"):
+        out.append(esc(" ".join(pkg["hashtags"])))
+    return "\n".join(out)
+
+
+def approval_kb(d: Path) -> list:
+    k = key(d.name)
+    pkg = S.read_json(d / "package.json", {}) or {}
+    rows = [[btn("✅ Duyệt đăng", f"approve:{k}"), btn("🗑 Bỏ", f"reject:{k}")]]
+    titles = pkg.get("titles", [])
+    if len(titles) > 1:
+        rows.append([btn(f"Dùng tiêu đề {i}", f"pickt:{k}:{i - 1}") for i in range(1, len(titles) + 1)])
+    rows.append([btn("🔄 AI viết lại tiêu đề", f"regen:{k}"), btn("🔁 Làm lại giọng + video", f"rebuild:{k}")])
+    return rows
+
+
+def ask_approval(d: Path, task) -> bool:
+    """Gửi video + tiêu đề/mô tả + nút duyệt. Trả False nếu bot chưa bật (server sẽ gửi thông báo thường)."""
+    token, chat, proxy, e = _cfg()
+    if not token or not chat or e.get("TELEGRAM_ENABLED", "1") == "0":
+        return False
+    j = S.job_summary(d)
+    head = f"🟡 <b>Chờ duyệt:</b> {esc(j['name'])}"
+    if j.get("sync"):
+        sy = j["sync"]
+        head += f"\nĐồng bộ {sy['ok']}/{sy['parts']}" + (f", {sy['review']} vế nên xem lại" if sy["review"] else "")
+    body = head + "\n\n" + package_text(d) + "\n\nXem video rồi bấm Duyệt thì mới được đăng."
+    out = d / "output.mp4"
+    try:
+        if e.get("TELEGRAM_SEND_VIDEO", "1") == "1" and out.stat().st_size <= notify.MAX_VIDEO:
+            with open(out, "rb") as fh:
+                api("sendVideo", files={"video": (out.name, fh, "video/mp4")}, http_timeout=600, chat_id=chat,
+                    caption=body[:1000], parse_mode="HTML", supports_streaming="true",
+                    reply_markup={"inline_keyboard": approval_kb(d)})
+            if len(body) > 1000:
+                say(package_text(d))
+        else:
+            say(body + f"\n(Video {out.stat().st_size >> 20}MB, xem trên máy.)", approval_kb(d))
+        return True
+    except Exception as err:  # noqa: BLE001
+        print(f"[telegram] {err}")
+        return False
+
+
+def set_title(d: Path, title: str = None, desc: str = None):
+    f = d / "package.json"
+    pkg = S.read_json(f, {}) or {}
+    if title:
+        pkg["title"] = title.strip()
+    if desc:
+        pkg["description"] = desc.strip()
+    S.write_json(f, pkg)
+
+
+def approve(d: Path):
+    if S.read_json(d / "state.json", {}).get("review") == "approved":
+        return say("Video này đã duyệt rồi.")
+    S.save_job_state(d, review="approved", approved_at=time.time())
+    try:
+        where = publish.publish(d, S.env_values())
+        say(f"🟢 Đã duyệt: <b>{esc(S.job_summary(d)['name'])}</b>\n{esc(where)}")
+    except Exception as err:  # noqa: BLE001
+        say(f"Đã duyệt nhưng đăng lỗi: {esc(err)}")
+
+
 # ------------------------------------------------------------------ xử lý tin nhắn
 HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới
@@ -295,8 +378,11 @@ HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • /buoc 2 dich doc dongbo xuat — chạy đúng các bước này
   (hoặc khoảng: <code>/buoc 2 doc-xuat</code>; <code>/buoc 2 all</code> = tất cả)
 • /sua 2 5 lời mới cho câu 5
+• /cho — video đang chờ duyệt · /duyet 2 — duyệt đăng
+• /tieude 2 tiêu đề mới · /mota 2 mô tả mới
 • /dung 2 · /video 2
-Tên bước: lay, tach, phude, nghe, ngudieu, giong, thuatngu, dich, doc, dongbo, srt, tron, xuat"""
+Tên bước: lay, tach, phude, nghe, ngudieu, giong, thuatngu, dich, doc, dongbo, srt, tron, xuat, tieude
+Video làm xong sẽ <b>chờ bạn duyệt</b>, chưa duyệt thì không đăng."""
 
 
 def on_message(m: dict):
@@ -324,6 +410,13 @@ def on_message(m: dict):
     cmd = cmd.split("@")[0].lower()
     if cmd in ("/start", "/help"):
         return say(HELP)
+    if cmd == "/cho":
+        js = [j for j in jobs_sorted() if j.get("review") == "pending"]
+        if not js:
+            return say("Không có video nào chờ duyệt.")
+        _listed[:] = [j["id"] for j in js]
+        return say("Chờ duyệt:\n" + "\n".join(f"{i}. {esc(j['name'][:50])}" for i, j in enumerate(js, 1))
+                   + "\n\n/xem số để mở, /duyet số để duyệt")
     if cmd == "/ds":
         js = jobs_sorted()[:10]
         _listed[:] = [j["id"] for j in js]
@@ -340,6 +433,13 @@ def on_message(m: dict):
         return say("Không tìm thấy dự án. Gõ /ds để xem danh sách.")
     if cmd == "/xem":
         return say(*job_card(d))
+    if cmd == "/duyet":
+        return approve(d)
+    if cmd in ("/tieude", "/mota"):
+        if not args:
+            return say(f"Cú pháp: <code>{cmd} [dự án] nội dung mới</code>")
+        set_title(d, **({"title": " ".join(args)} if cmd == "/tieude" else {"desc": " ".join(args)}))
+        return say("Đã sửa.\n\n" + package_text(d), approval_kb(d))
     if cmd == "/tiep":
         return _run(d, "continue")
     if cmd == "/lamlai":
@@ -434,6 +534,17 @@ def on_callback(q: dict):
         return _run(d, "rebuild")
     if act == "video":
         return send_output(d)
+    if act == "approve":
+        return approve(d)
+    if act == "reject":
+        S.save_job_state(d, review="rejected")
+        return say(f"⚫️ Đã bỏ: {esc(S.job_summary(d)['name'])}. Không đăng.")
+    if act == "pickt":
+        pkg = S.read_json(d / "package.json", {}) or {}
+        set_title(d, title=pkg.get("titles", [""])[int(parts[2])])
+        return say("Đã đổi.\n\n" + package_text(d), approval_kb(d))
+    if act == "regen":
+        return start_steps(d, ["package"])
     if act == "text":
         return say(translation_text(d))
     if act == "pick":
@@ -469,6 +580,7 @@ def _loop():
         if announced != token:
             try:
                 api("setMyCommands", commands=[
+                    {"command": "cho", "description": "Video chờ duyệt"},
                     {"command": "ds", "description": "Danh sách dự án"},
                     {"command": "xem", "description": "Xem tình trạng dự án"},
                     {"command": "tiep", "description": "Chạy tiếp"},

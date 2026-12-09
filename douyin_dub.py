@@ -396,8 +396,45 @@ def _llm_claude_code(prompt: str) -> str:
     return out
 
 
-def llm(prompt: str) -> str:
-    provider = os.getenv("LLM_PROVIDER", "anthropic")
+def codex_cli() -> str | None:
+    """Lệnh `codex` (Codex CLI của OpenAI, đăng nhập bằng tài khoản ChatGPT — gói Go cũng dùng được)."""
+    found = shutil.which("codex") or shutil.which("codex.cmd")
+    if found:
+        return found
+    for cand in [Path(os.environ.get("APPDATA", "")) / "npm/codex.cmd", Path.home() / ".local/bin/codex"]:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _llm_codex(prompt: str) -> str:
+    """Gọi ChatGPT qua Codex CLI (`codex exec`), không cần API key. Chỉ đọc, không cho sửa file."""
+    exe = codex_cli()
+    if not exe:
+        raise RuntimeError("Chưa cài Codex CLI (mục Thành phần) — cần để dùng ChatGPT Go.")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        out_f = Path(tmp) / "out.txt"
+        cmd = [exe, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never",
+               "-o", str(out_f), "-"]
+        if os.getenv("CODEX_MODEL"):
+            cmd[2:2] = ["-m", os.environ["CODEX_MODEL"]]
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=600, cwd=tmp)
+        out = out_f.read_text(encoding="utf-8").strip() if out_f.exists() else ""
+    if r.returncode != 0 or not out:
+        msg = (r.stderr or r.stdout or "").strip()[-400:]
+        if re.search(r"login|not logged|unauthori[sz]ed|401", msg, re.I):
+            raise RuntimeError(f"Codex chưa đăng nhập ChatGPT. Mở PowerShell gõ: codex login. Chi tiết: {msg}")
+        if re.search(r"usage limit|rate limit|limit reached|429", msg, re.I):
+            raise RuntimeError("Hết hạn mức ChatGPT/Codex lúc này.")
+        raise RuntimeError(f"Codex lỗi: {msg}")
+    return out
+
+
+def _call(provider: str, prompt: str) -> str:
+    if provider == "codex":
+        return _llm_codex(prompt)
     if provider == "claude_code":
         return _llm_claude_code(prompt)
     if provider == "ollama":
@@ -419,6 +456,20 @@ def llm(prompt: str) -> str:
         model=os.getenv("LLM_MODEL", "claude-sonnet-5-5"), max_tokens=8000,
         messages=[{"role": "user", "content": prompt}])
     return r.content[0].text
+
+
+def llm(prompt: str, kind: str = "main") -> str:
+    """kind="main": việc quan trọng (thuật ngữ, dịch, soát, đồng bộ) → LLM_PROVIDER (vd Claude Pro).
+    kind="light": việc phụ (tiêu đề, mô tả, hashtag, chấm điểm) → LLM_LIGHT_PROVIDER (vd codex = ChatGPT Go),
+    lỗi hoặc hết hạn mức thì tự chuyển sang AI chính."""
+    main = os.getenv("LLM_PROVIDER", "anthropic")
+    light = os.getenv("LLM_LIGHT_PROVIDER", "")
+    if kind == "light" and light and light != main:
+        try:
+            return _call(light, prompt)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! AI phụ ({light}) lỗi: {e} — chuyển sang AI chính ({main})", flush=True)
+    return _call(main, prompt)
 
 
 def parse_json_array(text: str) -> list:
@@ -1227,7 +1278,41 @@ def step_render(wd: Path, burn_subs: bool, force=False):
 
 
 # ---------------------------------------------------------------- main
-STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate", "tts", "sync", "subtitle", "mix", "render"]
+# ---------------------------------------------------------------- [9] đóng gói (tiêu đề, mô tả, hashtag)
+def step_package(wd: Path, force=False):
+    """AI phụ (vd ChatGPT Go) viết tiêu đề / mô tả / hashtag tiếng Việt từ bản dịch → package.json."""
+    print("[9] Viết tiêu đề, mô tả, hashtag")
+    if done(wd, "package.json", force=force):
+        return
+    segs = read_json(wd / "segments.vi.json")
+    script = "\n".join(s.get("vi", "") for s in segs)[:6000]
+    st = read_json(wd / "state.json") if (wd / "state.json").exists() else {}
+    terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
+    prompt = f"""Bạn là người làm nội dung video ngắn tiếng Việt. Dưới đây là lời thoại (đã dịch sang tiếng Việt)
+của một video gốc tiếng Trung, tên gốc: {st.get("name", "")}
+Tên riêng đã dịch: {json.dumps(terms, ensure_ascii=False)}
+
+Viết:
+- "titles": 3 tiêu đề tiếng Việt khác nhau, mỗi tiêu đề ≤ 70 ký tự, gây tò mò nhưng đúng nội dung, không giật tít sai sự thật
+- "description": mô tả 2–4 câu, tự nhiên, có ghi "Nguồn: video gốc tiếng Trung, đã dịch và thuyết minh tiếng Việt"
+- "hashtags": 5–8 hashtag tiếng Việt không dấu cách, bắt đầu bằng #
+Chỉ trả về JSON object: {{"titles": [...], "description": "...", "hashtags": [...]}}
+
+LỜI THOẠI:
+{script}"""
+    try:
+        text = llm(prompt, kind="light")
+        pkg = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+    except Exception as e:  # noqa: BLE001  — bước phụ: hỏng thì vẫn giữ video, tiêu đề sửa tay lúc duyệt
+        print(f"  ! Không viết được tiêu đề/mô tả ({type(e).__name__}: {str(e)[:200]}). Sửa tay lúc duyệt.")
+        return
+    pkg["title"] = (pkg.get("titles") or [st.get("name", "")])[0]
+    pkg["hashtags"] = [h if h.startswith("#") else "#" + h for h in pkg.get("hashtags", [])]
+    write_json(wd / "package.json", pkg)
+    print(f"  → {pkg['title']}")
+
+
+STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate", "tts", "sync", "subtitle", "mix", "render", "package"]
 REBUILD = ["tts", "sync", "subtitle", "mix", "render"]     # chạy lại sau khi sửa tay segments.vi.json
 
 
@@ -1274,6 +1359,7 @@ def main():
         "sync":      lambda f: None if a.no_sync else step_sync(wd, f),
         "mix":       lambda f: step_mix(wd, a.orig_voice_vol, f),
         "render":    lambda f: step_render(wd, a.burn_subs, f),
+        "package":   lambda f: step_package(wd, f),
     }
     if a.rebuild:
         for name in REBUILD:
@@ -1290,7 +1376,7 @@ def main():
             names = STEPS[:STEPS.index(a.until) + 1] if a.until else STEPS
         for name in names:
             run[name](a.force)
-        if names[-1] != "render":
+        if names[-1] not in ("render", "package"):
             print(f"\n✅ Xong các bước: {', '.join(names)}")
             return
     print(f"\n✅ Xong: {wd / 'output.mp4'}")

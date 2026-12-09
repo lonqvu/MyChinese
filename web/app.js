@@ -108,7 +108,9 @@ window.addEventListener("hashchange", router);
 const STATUS_BADGE = {
   running: (j) => `<span class="badge run"><span class="spin"></span>${esc(j.task?.step_label || "Đang chạy")}</span>`,
   queued: () => `<span class="badge run">Đang chờ</span>`,
-  done: () => `<span class="badge ok">Xong</span>`,
+  done: (j) => j.review === "pending" ? `<span class="badge run">Chờ duyệt</span>`
+    : j.review === "approved" ? `<span class="badge ok">Đã duyệt</span>`
+    : j.review === "rejected" ? `<span class="badge">Đã bỏ</span>` : `<span class="badge ok">Xong</span>`,
   failed: () => `<span class="badge err">Lỗi</span>`,
   stopped: () => `<span class="badge">Đã dừng</span>`,
   idle: () => `<span class="badge">Chưa chạy</span>`,
@@ -366,7 +368,17 @@ async function viewProject(main, id) {
         toast("Đã dừng");
       };
     } else {
-      if (j.has_output) a.append(el(`<a class="btn primary" href="/api/jobs/${id}/download">${ICON.down}Tải video</a>`));
+      if (j.has_output && j.review === "pending") {
+        const ap = el(`<button class="btn primary">Duyệt đăng</button>`);
+        ap.onclick = async () => {
+          if (!confirm(`Duyệt video này để đăng?\n\nTiêu đề: ${j.package?.title || j.name}`)) return;
+          const r = await api(`/jobs/${id}/approve`, { method: "POST" });
+          toast(r.where || "Đã duyệt");
+          location.reload();
+        };
+        a.append(ap);
+      }
+      if (j.has_output) a.append(el(`<a class="btn ${j.review === "pending" ? "" : "primary"}" href="/api/jobs/${id}/download">${ICON.down}Tải video</a>`));
       const more = el(`<details class="menu"><summary class="btn">Khác</summary>
         <div class="panel menu-pop">
           <button class="btn ghost" data-act="restart">Chạy lại từ đầu</button>
@@ -735,6 +747,8 @@ async function viewAddons(main) {
       ${row("models", "Model nhận dạng và tách giọng", "Tải trước để lần dịch đầu tiên không phải chờ tải.", "Khoảng 2 GB", null).replace('data-install="models">Cài', 'data-install="models">Tải')}
       ${row("claude_code", "Claude Code", "Để dịch bằng gói Claude Pro hoặc Max của bạn, không cần API key. Cài xong cần đăng nhập 1 lần.",
         "Mở PowerShell, gõ claude để đăng nhập", a.claude_code)}
+      ${row("codex", "Codex CLI (ChatGPT)", "Dùng gói ChatGPT của bạn (kể cả Go) làm AI phụ: viết tiêu đề, mô tả, hashtag. Cài xong cần đăng nhập 1 lần.",
+        "Mở PowerShell, gõ codex login", a.codex)}
       ${row("seedvc", "Seed-VC", "Đổi giọng đọc thành giọng của chính người trong video. Chạy trên GPU, không tốn phí.", "Khoảng 5 GB, cần GPU từ 6 GB", a.seedvc)}
       ${row("vieneu", "VieNeu", "Clone giọng tiếng Việt từ giọng mẫu. Một lựa chọn khác cho giọng giống người gốc.", "Khoảng 1 GB", a.vieneu)}
       ${row("ollama", "Ollama", "Dịch bằng AI chạy ngay trên máy bạn, không cần API key, không tốn phí.",
@@ -802,6 +816,15 @@ async function viewSettings(main) {
           <input type="text" name="OLLAMA_MODEL" value="${esc(s.OLLAMA_MODEL || "qwen2.5:14b")}"></label></div>
         <label class="field" data-for="anthropic openai claude_code">Tên model<span class="help">Để trống để dùng model mặc định.</span>
           <input type="text" name="LLM_MODEL" value="${esc(s.LLM_MODEL || "")}"></label>
+      </section>
+      <section class="panel section"><h2>AI phụ</h2><p>Làm việc nhẹ: viết tiêu đề, mô tả, hashtag. Việc quan trọng (dịch, soát, đồng bộ) vẫn dùng AI chính ở trên.</p>
+        <div class="choice-grid">
+          <label class="choice"><input type="radio" name="LLM_LIGHT_PROVIDER" value="" ${!s.LLM_LIGHT_PROVIDER ? "checked" : ""}><b>Dùng AI chính</b><span>Không tách riêng</span></label>
+          <label class="choice"><input type="radio" name="LLM_LIGHT_PROVIDER" value="codex" ${s.LLM_LIGHT_PROVIDER === "codex" ? "checked" : ""}><b>ChatGPT (Go/Plus)</b><span>Qua Codex CLI, không cần API key</span></label>
+          <label class="choice"><input type="radio" name="LLM_LIGHT_PROVIDER" value="ollama" ${s.LLM_LIGHT_PROVIDER === "ollama" ? "checked" : ""}><b>Ollama</b><span>Chạy trên máy, miễn phí</span></label>
+        </div>
+        <p class="muted">AI phụ lỗi hoặc hết hạn mức thì app tự chuyển sang AI chính.</p>
+        <div class="form-foot"><button type="button" class="btn" id="lightCheck">Kiểm tra AI phụ</button><span class="muted" id="lightState"></span></div>
       </section>
       <section class="panel section"><h2>Giọng ElevenLabs</h2><p>Chỉ cần khi chọn giọng ElevenLabs.</p>
         ${keyField("ELEVENLABS_API_KEY", "API key ElevenLabs", "Lấy ở elevenlabs.io, mục Developers.")}
@@ -871,6 +894,15 @@ async function viewSettings(main) {
     const b = ev.currentTarget; b.disabled = true;
     try { const r = await api("/telegram/test", { method: "POST", body: {} }); tgOut(r.ok ? "Đã gửi. Xem Telegram nhé." : r.error, r.ok); }
     catch (err) { tgOut(err.message, false); }
+    b.disabled = false;
+  };
+  $("#lightCheck", f).onclick = async (ev) => {
+    const b = ev.currentTarget, o = $("#lightState", f); b.disabled = true; o.textContent = "Đang kiểm tra… (lưu cài đặt trước)";
+    try {
+      await api("/settings", { method: "PUT", body: { LLM_LIGHT_PROVIDER: $("input[name=LLM_LIGHT_PROVIDER]:checked", f).value } });
+      const r = await api("/llm/light-check", { method: "POST" });
+      o.textContent = r.ready ? "Sẵn sàng." : r.hint; o.style.color = r.ready ? "var(--ok)" : "var(--err)";
+    } catch (err) { o.textContent = err.message; o.style.color = "var(--err)"; }
     b.disabled = false;
   };
   f.onsubmit = async (e) => {

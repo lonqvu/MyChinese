@@ -217,3 +217,58 @@ def claude_code_ready() -> tuple[bool, str]:
     if NOT_LOGGED.search(raw):
         return False, f"Claude Code chưa đăng nhập gói Claude. Mở PowerShell gõ claude, gõ /login, chọn tài khoản Claude (Pro). Chi tiết: {raw}"
     return False, f"Claude Code báo lỗi: {raw}"
+
+
+# ------------------------------------------------------------------ Codex CLI (dùng gói ChatGPT, kể cả Go, thay API key)
+def codex_path():
+    found = shutil.which("codex") or shutil.which("codex.cmd")
+    if found:
+        return found
+    for cand in [Path(os.environ.get("APPDATA", "")) / "npm/codex.cmd", Path.home() / ".local/bin/codex"]:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def install_codex():
+    if codex_path():
+        yield "Codex CLI đã có sẵn."
+    else:
+        npm = shutil.which("npm") or shutil.which("npm.cmd")
+        if not npm and IS_WIN:
+            yield "Chưa có Node.js → cài Node.js LTS (cần cho Codex CLI)…"
+            yield from run_stream(["winget", "install", "-e", "--id", "OpenJS.NodeJS.LTS",
+                                   "--accept-source-agreements", "--accept-package-agreements"])
+            npm = shutil.which("npm.cmd") or str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "nodejs/npm.cmd")
+        if not npm:
+            yield "❌ Cần Node.js (https://nodejs.org) để cài Codex CLI. Cài xong mở lại app rồi bấm Cài lại."
+            return
+        yield from run_stream([npm, "install", "-g", "@openai/codex"])
+    yield ""
+    yield "BƯỚC CUỐI (làm 1 lần): mở PowerShell, gõ  codex login  rồi Enter,"
+    yield "chọn Sign in with ChatGPT, đăng nhập tài khoản ChatGPT (gói Go dùng được)."
+    yield "Xong quay lại Cài đặt bấm Kiểm tra ở mục AI phụ."
+
+
+def codex_ready() -> tuple[bool, str]:
+    exe = codex_path()
+    if not exe:
+        return False, "Chưa cài Codex CLI (mục Thành phần)"
+    import tempfile
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "o.txt"
+            r = subprocess.run([exe, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never",
+                                "-o", str(out), "-"], input="Reply with exactly: OK", capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=180, cwd=tmp)
+            txt = out.read_text(encoding="utf-8").strip() if out.exists() else ""
+    except subprocess.TimeoutExpired:
+        return False, "Codex không trả lời sau 3 phút. Mở PowerShell gõ codex xem có hỏi gì không."
+    except Exception as e:  # noqa: BLE001
+        return False, f"Không chạy được Codex ({exe}): {e}"
+    if r.returncode == 0 and txt:
+        return True, ""
+    raw = ((r.stderr or "") + (r.stdout or "")).replace("\n", " ")[-300:]
+    if re.search(r"login|not logged|unauthori[sz]ed|401", raw, re.I):
+        return False, f"Codex chưa đăng nhập. Mở PowerShell gõ: codex login. Chi tiết: {raw}"
+    return False, f"Codex báo lỗi: {raw}"
