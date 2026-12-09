@@ -1,0 +1,20 @@
+# torch / torchaudio cài riêng bằng setup (bản CUDA) — không để ở đây
+demucs>=4.1
+funasr>=1.2
+modelscope
+edge-tts
+piper-tts
+anthropic
+openai
+requests[socks]
+python-dotenv
+yt-dlp
+numpy
+soundfile
+praat-parselmouth
+rapidocr_onnxruntime
+opencv-python
+fastapi
+uvicorn
+python-multipart
+uv

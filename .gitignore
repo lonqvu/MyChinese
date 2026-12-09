@@ -1,0 +1,10 @@
+.env
+.venv/
+venv_seedvc/
+cache/
+jobs/
+compare/
+seed-vc/
+__pycache__/
+*.pyc
+*.log

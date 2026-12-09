@@ -1,0 +1,1286 @@
+"""
+douyin_dub.py — Video tiếng Trung → thuyết minh tiếng Việt (+ phụ đề)
+
+Luồng:
+  [1] lấy video (file mp4 hoặc URL qua yt-dlp)
+  [2] tách giọng / nhạc nền (Demucs)
+  [3] nhận dạng tiếng Trung + timestamp + người nói (FunASR Paraformer)
+  [3b] AI trích tên riêng / thuật ngữ / xưng hô → terms.json (sửa tay được)
+  [4] dịch 2 lượt bằng LLM: dịch nháp → soát lại cả đoạn → rút gọn câu quá dài
+  [5] xuất phụ đề vi.srt
+  [6] TTS tiếng Việt (edge-tts), co giãn cho khớp thời lượng
+  [7] trộn: nhạc nền + giọng Việt (+ giọng gốc nhỏ kiểu thuyết minh)
+  [8] ghép vào video (tuỳ chọn burn phụ đề)
+
+Mỗi bước ghi file vào thư mục job; chạy lại sẽ bỏ qua bước đã có output (dùng --force để chạy lại).
+
+Ví dụ:
+  python douyin_dub.py video.mp4 --out jobs/test01
+  python douyin_dub.py "https://www.douyin.com/video/xxx" --cookies-from-browser chrome --burn-subs
+"""
+import portable  # noqa: F401  (model + cache nằm trong thư mục app)
+import argparse
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+try:                                   # đọc key / cấu hình từ file .env (nếu có)
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).with_name(".env"))
+except ImportError:
+    pass
+
+
+def _device() -> str:
+    if os.getenv("DEVICE"):
+        return os.environ["DEVICE"]
+    try:
+        import torch
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        return "cpu"
+
+
+DEVICE = _device()
+SR = 44100
+VI_CHARS_PER_SEC = 14          # tốc độ đọc tiếng Việt ước lượng
+MAX_SPEEDUP = 1.35             # tăng tốc TTS tối đa mà vẫn nghe ổn
+VOICES = ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"]   # luân phiên theo người nói
+
+
+# ---------------------------------------------------------------- helpers
+def sh(cmd: list[str]):
+    print("  $", " ".join(map(str, cmd))[:160])
+    subprocess.run(list(map(str, cmd)), check=True)
+
+
+def duration(path: Path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True, check=True).stdout
+    return float(out.strip())
+
+
+def done(wd: Path, *files: str, force=False) -> bool:
+    ok = all((wd / f).exists() for f in files)
+    if ok and not force:
+        print(f"  (skip — đã có {', '.join(files)})")
+    return ok and not force
+
+
+def read_json(p):
+    return json.loads(Path(p).read_text(encoding="utf-8"))
+
+
+def write_json(p, data):
+    Path(p).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- [1] ingest
+def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False):
+    print("[1] Lấy video")
+    if done(wd, "input.mp4", force=force):
+        return
+    if re.match(r"https?://", src):
+        cmd = ["yt-dlp", "-f", "mp4/bestvideo+bestaudio/best", "--merge-output-format", "mp4",
+               "-o", wd / "input.mp4", src]
+        if cookies_browser:
+            cmd[1:1] = ["--cookies-from-browser", cookies_browser]
+        sh(cmd)
+    else:
+        shutil.copy(src, wd / "input.mp4")
+
+
+# ---------------------------------------------------------------- [2] separate
+def step_separate(wd: Path, force=False):
+    print("[2] Tách giọng / nhạc nền (Demucs)")
+    if done(wd, "audio/vocals.wav", "audio/no_vocals.wav", force=force):
+        return
+    (wd / "audio").mkdir(exist_ok=True)
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4",
+        "-vn", "-ac", "2", "-ar", SR, wd / "audio/full.wav"])
+    sh([sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-d", DEVICE.split(":")[0],
+        "-o", wd / "audio/sep", wd / "audio/full.wav"])
+    sep = wd / "audio/sep/htdemucs/full"
+    shutil.move(sep / "vocals.wav", wd / "audio/vocals.wav")
+    shutil.move(sep / "no_vocals.wav", wd / "audio/no_vocals.wav")
+
+
+# ---------------------------------------------------------------- [2b] hardsub
+HAN = re.compile(r"[一-鿿]")
+
+
+def step_hardsub(wd: Path, force=False):
+    """Dò phụ đề Trung in cứng bằng OCR → hardsub.json {x,y,w,h,W,H} hoặc {} nếu không có."""
+    print("[2b] Dò phụ đề Trung in cứng (OCR)")
+    if done(wd, "hardsub.json", force=force):
+        return
+    try:
+        import cv2
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as e:  # noqa: BLE001  — thiếu gói hoặc lỗi DLL onnxruntime trên Windows
+        print(f"  ! Bỏ qua dò phụ đề in cứng: không nạp được OCR ({type(e).__name__}: {e})")
+        write_json(wd / "hardsub.json", {})
+        return
+    try:
+        region = _detect_hardsub(wd, cv2, RapidOCR)
+    except Exception as e:  # noqa: BLE001  — bước phụ: lỗi thì bỏ qua, không làm hỏng cả video
+        print(f"  ! Không dò được phụ đề in cứng ({type(e).__name__}: {e}). Bỏ qua bước này, "
+              "phụ đề Việt vẫn được in nhưng không che phụ đề Trung.")
+        region = {}
+    write_json(wd / "hardsub.json", region)
+
+
+def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
+    fdir = wd / "frames"
+    fdir.mkdir(exist_ok=True)
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", "fps=1",
+        fdir / "%04d.jpg"])
+    frames = sorted(fdir.glob("*.jpg"))
+    if not frames:
+        print("  → không trích được khung hình nào")
+        return {}
+    ocr = RapidOCR()
+    found, H, W = [], 0, 0                     # (giây, chữ, x1, y1, x2, y2)
+    for k, f in enumerate(frames):
+        # imdecode thay cho imread: imread trên Windows không đọc được đường dẫn có dấu / chữ Trung
+        img = cv2.imdecode(np.fromfile(str(f), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+        H, W = img.shape[:2]
+        result, _ = ocr(img)
+        for box, text, score in (result or []):
+            ys, xs = [p[1] for p in box], [p[0] for p in box]
+            # chữ Trung, nửa dưới khung hình, độ tin cậy cao, nằm giữa theo chiều ngang (logo/biển hiệu thường lệch)
+            cx = (min(xs) + max(xs)) / 2
+            if HAN.search(text) and float(score) > 0.7 and min(ys) > H * 0.5 and abs(cx - W / 2) < W * 0.2:
+                found.append((k + 0.5, text, min(xs), min(ys), max(xs), max(ys)))
+    if not found:
+        print(f"  → không thấy phụ đề in cứng (0/{len(frames)} frame có chữ)")
+        return {}
+    # phụ đề nằm cố định ở 1 độ cao → lấy dải có nhiều frame nhất, bỏ chữ lạc chỗ khác (chữ trên túi, áo...)
+    cy = np.array([(f[3] + f[5]) / 2 for f in found])
+    hh = np.array([f[5] - f[3] for f in found])
+    bins = np.round(cy / (H * 0.02))
+    mode = np.bincount(bins.astype(int)).argmax()
+    near = np.abs(bins - mode) <= 1
+    keep = [f for f, ok in zip(found, np.abs(cy - np.median(cy[near])) < np.median(hh[near]) * 0.6) if ok]
+    frames_with_text = len({f[0] for f in keep})
+    if frames_with_text < len(frames) * 0.2:
+        print(f"  → không thấy phụ đề in cứng ({frames_with_text}/{len(frames)} frame có chữ)")
+        return {}
+    texts = []                                  # chữ phụ đề gốc theo thời gian → AI dịch dùng để sửa lỗi nghe nhầm
+    for t, text, *_ in sorted(keep):
+        if texts and texts[-1]["zh"] == text and t - texts[-1]["end"] <= 1.5:
+            texts[-1]["end"] = t + 0.5
+        else:
+            texts.append({"start": t - 0.5, "end": t + 0.5, "zh": text})
+    write_json(wd / "hardsub_text.json", texts)
+    b = np.array([f[2:] for f in keep])
+    pad = int(H * 0.015)
+    y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
+    y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
+    print(f"  → có phụ đề ở {frames_with_text}/{len(frames)} frame, vùng y={y1}..{y2} / {H}px, "
+          f"bỏ {len(found) - len(keep)} chữ nằm ngoài dòng phụ đề")
+    return {"x": 0, "y": y1, "w": W, "h": y2 - y1, "W": W, "H": H}
+
+
+def attach_ocr(wd: Path, segs: list) -> int:
+    """Gắn chữ phụ đề gốc (OCR) vào từng câu theo thời gian. Trả số câu có OCR."""
+    p = wd / "hardsub_text.json"
+    texts = read_json(p) if p.exists() else []
+    n = 0
+    for s in segs:
+        hit = [t["zh"] for t in texts if t["end"] > s["start"] - 0.3 and t["start"] < s["end"] + 0.3]
+        hit = list(dict.fromkeys(hit))
+        if hit:
+            s["ocr"] = " / ".join(hit)
+            n += 1
+    return n
+
+
+def cover_filter(wd: Path, style: str) -> str:
+    """Filter ffmpeg: nếu có hardsub thì làm mờ vùng đó + đặt phụ đề Việt vào giữa vùng; không thì chỉ burn phụ đề."""
+    r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
+    if not r:
+        return f"subtitles=vi.srt:force_style='{style}'"
+    x, y, w, h, H = r["x"], r["y"], r["w"], r["h"], r["H"]
+    margin_v = max(int((H - (y + h * 0.8)) / H * 288), 5)      # SRT dùng hệ toạ độ cao 288
+    style = re.sub(r"MarginV=\d+", f"MarginV={margin_v}", style)
+    spans = hardsub_spans(wd)
+    enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
+    return (f"split[a][b];[b]crop={w}:{h}:{x}:{y},boxblur=20:4,"
+            f"drawbox=0:0:{w}:{h}:color=black@0.45:t=fill[m];[a][m]overlay={x}:{y}{enable},"
+            f"subtitles=vi.srt:force_style='{style}'")
+
+
+def hardsub_spans(wd: Path, pad: float = 0.6, gap: float = 1.0) -> list[tuple[float, float]]:
+    """Các khoảng thời gian có chữ Trung trên màn hình (OCR 1 khung/giây → nới thêm `pad` giây mỗi bên,
+    khoảng trống < `gap` giây thì nối liền để vùng mờ không nhấp nháy). Trả [] = làm mờ suốt video."""
+    p = wd / "hardsub_text.json"
+    if not p.exists():
+        return []
+    out = []
+    for t in sorted(read_json(p), key=lambda t: t["start"]):
+        a, b = max(t["start"] - pad, 0), t["end"] + pad
+        if out and a - out[-1][1] < gap:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+# ---------------------------------------------------------------- [3] asr
+def step_asr(wd: Path, force=False):
+    print("[3] Nhận dạng tiếng Trung (FunASR)")
+    if done(wd, "segments.zh.json", force=force):
+        return
+    from funasr import AutoModel
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "audio/vocals.wav",
+        "-ac", "1", "-ar", "16000", wd / "audio/vocals_16k.wav"])
+    ms = Path(os.environ.get("MODELSCOPE_CACHE", Path.home() / ".cache/modelscope"))
+    if not list(ms.rglob("*paraformer*")):
+        print("  Lần đầu chạy: đang tải model nhận dạng (~1GB từ ModelScope). Mạng chậm có thể mất 10–30 phút.", flush=True)
+    else:
+        print("  Đang nạp model nhận dạng…", flush=True)
+    t0 = time.time()
+    model = AutoModel(model="paraformer-zh", vad_model="fsmn-vad", device=DEVICE, disable_update=True,
+                      punc_model="ct-punc", spk_model="cam++")
+    print(f"  Nạp model xong sau {time.time() - t0:.0f}s. Đang nhận dạng trên {DEVICE.upper()}"
+          + (" (CPU sẽ chậm hơn GPU nhiều lần)" if DEVICE == "cpu" else "") + "…", flush=True)
+    res = model.generate(input=str(wd / "audio/vocals_16k.wav"), batch_size_s=300)
+    info = res[0].get("sentence_info")
+    if not info:
+        raise RuntimeError("FunASR không trả sentence_info — kiểm tra lại phiên bản funasr / spk_model")
+    segs = []
+    for s in info:
+        text = s["text"].strip()
+        if not text:
+            continue
+        st, en = s["start"] / 1000, s["end"] / 1000
+        cts = chars_ts_from_funasr(text, s.get("timestamp") or [])
+        segs.append({"id": len(segs), "start": round(st, 3), "end": round(en, 3),
+                     "spk": int(s.get("spk", 0)), "zh": text,
+                     "clauses": split_clauses(cts, st, en) if cts else [whole_clause(text, st, en)]})
+    merged = merge_segments(segs)
+    write_json(wd / "segments.zh.json", merged)
+    n_cl = sum(len(s["clauses"]) for s in merged)
+    print(f"  → {len(segs)} đoạn, gộp còn {len(merged)} câu, {n_cl} vế")
+
+
+PUNCT = set("，。！？、；：,.!?;:…")
+
+
+def whole_clause(text, start, end):
+    return {"start": round(start, 3), "end": round(end, 3), "speech_end": round(end, 3), "zh": text}
+
+
+def chars_ts_from_funasr(text: str, ts_ms: list) -> list[tuple[str, float]]:
+    """Ghép từng chữ (không tính dấu câu) với mốc thời gian FunASR trả về. Lệch số lượng → []."""
+    chars = [c for c in text if c not in PUNCT and not c.isspace()]
+    if not ts_ms or len(chars) != len(ts_ms):
+        return []
+    out, k = [], 0
+    for c in text:
+        if c.isspace():
+            continue
+        if c in PUNCT:
+            out.append((c, out[-1][1] if out else ts_ms[0][0] / 1000))
+        else:
+            out.append((c, ts_ms[k][0] / 1000))
+            k += 1
+    return out
+
+
+def split_clauses(chars_ts: list[tuple[str, float]], seg_start: float, seg_end: float,
+                  min_dur: float = 1.0) -> list[dict]:
+    """Tách câu thành các vế theo dấu câu, mỗi vế có mốc bắt đầu thật (từ timestamp từng chữ).
+    Vế ngắn hơn min_dur được gộp vào vế bên cạnh để TTS không bị vụn."""
+    cl, cur, cur_st, last_t = [], "", None, seg_start
+    for ch, t in chars_ts:
+        if ch in PUNCT:
+            if cur:
+                cl.append({"start": cur_st, "speech_end": last_t + 0.25, "zh": cur + ch})
+                cur, cur_st = "", None
+            elif cl:
+                cl[-1]["zh"] += ch
+            continue
+        cur_st = t if cur_st is None else cur_st
+        cur, last_t = cur + ch, t
+    if cur:
+        cl.append({"start": cur_st, "speech_end": last_t + 0.25, "zh": cur})
+    if not cl:
+        return []
+    for i, c in enumerate(cl):
+        c["start"] = max(c["start"], seg_start)
+        c["end"] = cl[i + 1]["start"] if i + 1 < len(cl) else seg_end
+        c["speech_end"] = min(c["speech_end"], c["end"])
+    merged = []
+    for c in cl:
+        if merged and (c["end"] - c["start"] < min_dur or merged[-1]["end"] - merged[-1]["start"] < min_dur):
+            merged[-1]["zh"] += c["zh"]
+            merged[-1]["end"], merged[-1]["speech_end"] = c["end"], c["speech_end"]
+        else:
+            merged.append(dict(c))
+    return [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in c.items()} for c in merged]
+
+
+def merge_segments(segs, max_gap=0.8, short=2.0, max_dur=8.0):
+    """Gộp các mảnh ngắn bị ASR/VAD cắt giữa câu (vd '今年呢是。' + '武汉大学建校130周年。')."""
+    out = []
+    for s in segs:
+        s = dict(s, clauses=list(s.get("clauses") or [whole_clause(s["zh"], s["start"], s["end"])]))
+        prev = out[-1] if out else None
+        if (prev and s["spk"] == prev["spk"]
+                and s["start"] - prev["end"] <= max_gap
+                and (prev["end"] - prev["start"] < short or s["end"] - s["start"] < short)
+                and s["end"] - prev["start"] <= max_dur):
+            prev["zh"] = prev["zh"].rstrip("。.") + "，" + s["zh"]
+            prev["end"] = s["end"]
+            prev["clauses"][-1]["end"] = s["clauses"][0]["start"]
+            prev["clauses"] += s["clauses"]
+        else:
+            out.append(s)
+    for i, s in enumerate(out):
+        s["id"] = i
+    return out
+
+
+# ---------------------------------------------------------------- [4] translate
+def claude_cli() -> str | None:
+    """Đường dẫn lệnh `claude` (Claude Code) nếu đã cài."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    for cand in [Path.home() / ".local/bin/claude.exe", Path.home() / ".local/bin/claude"]:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _llm_claude_code(prompt: str) -> str:
+    """Dịch bằng gói Claude Pro/Max qua Claude Code (`claude -p`), không cần API key.
+    Tính vào hạn mức của gói (giới hạn theo 5 giờ và theo tuần)."""
+    exe = claude_cli()
+    if not exe:
+        raise RuntimeError("Chưa cài Claude Code. Cài ở mục Thành phần rồi đăng nhập bằng tài khoản Claude.")
+    env = dict(os.environ)
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        env.pop(k, None)                      # có các biến này thì Claude Code dùng API (tính tiền) thay vì gói Pro
+    cmd = [exe, "-p", "--output-format", "text"]
+    if os.getenv("LLM_MODEL"):
+        cmd += ["--model", os.environ["LLM_MODEL"]]
+    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", env=env, timeout=900)
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 or not out:
+        msg = (r.stderr or out or "").strip()[-400:]
+        if re.search(r"/login|not logged in|invalid api key|please run", msg, re.I):
+            raise RuntimeError(f"Claude Code chưa đăng nhập. Mở PowerShell, gõ: claude  rồi /login. Chi tiết: {msg}")
+        if re.search(r"usage limit|rate limit|limit reached", msg, re.I):
+            raise RuntimeError("Đã hết hạn mức của gói Claude trong lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp.")
+        raise RuntimeError(f"Claude Code lỗi: {msg}")
+    return out
+
+
+def llm(prompt: str) -> str:
+    provider = os.getenv("LLM_PROVIDER", "anthropic")
+    if provider == "claude_code":
+        return _llm_claude_code(prompt)
+    if provider == "ollama":
+        import requests
+        r = requests.post(os.getenv("OLLAMA_URL", "http://localhost:11434") + "/api/chat", timeout=600, json={
+            "model": os.getenv("OLLAMA_MODEL", "qwen2.5:14b"), "stream": False,
+            "options": {"temperature": 0.3, "num_ctx": 16384},
+            "messages": [{"role": "user", "content": prompt}]})
+        r.raise_for_status()
+        return r.json()["message"]["content"]
+    if provider == "openai":
+        from openai import OpenAI
+        r = OpenAI().chat.completions.create(
+            model=os.getenv("LLM_MODEL", "gpt-5.5"),
+            messages=[{"role": "user", "content": prompt}])
+        return r.choices[0].message.content
+    import anthropic
+    r = anthropic.Anthropic().messages.create(
+        model=os.getenv("LLM_MODEL", "claude-sonnet-5-5"), max_tokens=8000,
+        messages=[{"role": "user", "content": prompt}])
+    return r.content[0].text
+
+
+def parse_json_array(text: str) -> list:
+    m = re.search(r"\[.*\]", text, re.S)
+    if not m:
+        raise ValueError("LLM không trả JSON array:\n" + text[:500])
+    return json.loads(m.group(0))
+
+
+def max_chars(s: dict) -> int:
+    """(Giữ cho tương thích) giới hạn ký tự cho cả câu theo tốc độ mặc định."""
+    return max(6, int((s["end"] - s["start"]) * VI_CHARS_PER_SEC))
+
+
+# ---------------------------------------------------------------- [3c] prosody (ngữ điệu)
+def analyze_audio(x: np.ndarray, sr: int) -> dict:
+    """Âm lượng (dB), cao độ trung vị (Hz) và độ biến thiên cao độ (semitone) của 1 đoạn giọng."""
+    rms = float(np.sqrt(np.mean(x ** 2)) + 1e-9)
+    out = {"db": round(20 * np.log10(rms), 2), "f0": None, "f0_range": None}
+    try:
+        import parselmouth
+        f0 = parselmouth.Sound(x.astype(np.float64), sr).to_pitch(time_step=0.01, pitch_floor=65,
+                                                                  pitch_ceiling=500).selected_array["frequency"]
+        f0 = f0[f0 > 0]
+        if len(f0) > 10:
+            st = 12 * np.log2(f0 / np.median(f0))
+            out["f0"] = round(float(np.median(f0)), 1)
+            out["f0_range"] = round(float(np.percentile(st, 90) - np.percentile(st, 10)), 2)
+    except ImportError:
+        pass
+    return out
+
+
+def detect_emotion(wav: Path) -> tuple[str, str]:
+    """Nhãn cảm xúc + sự kiện âm thanh từ SenseVoice (FunASR). Trả ('', '') nếu không dùng được."""
+    global _SV
+    try:
+        if "_SV" not in globals():
+            from funasr import AutoModel
+            _SV = AutoModel(model="iic/SenseVoiceSmall", device=DEVICE, disable_update=True)
+        text = _SV.generate(input=str(wav), language="zh", use_itn=False)[0]["text"]
+        tags = re.findall(r"<\|([A-Za-z_]+)\|>", text)
+        emo = next((t for t in tags if t in {"HAPPY", "SAD", "ANGRY", "NEUTRAL", "FEARFUL", "DISGUSTED", "SURPRISED"}), "")
+        ev = next((t for t in tags if t in {"Laughter", "Applause", "Cry", "BGM", "Cough", "Sneeze"}), "")
+        return emo, ev
+    except Exception:
+        return "", ""
+
+
+PITCH_FOLLOW = float(os.getenv("PITCH_FOLLOW", "0.4"))   # chỉ theo 40% độ cao/thấp của câu gốc → giọng giữ đồng nhất
+PITCH_MAX = 1.5                                           # tối đa ±1.5 nửa cung, quá mức này nghe như đổi người
+RATE_FOLLOW = 0.6
+
+
+def _pitch_shift(f: dict, m_f0: float) -> float:
+    """Độ lệch cao độ của câu so với giọng thường của người đó, đã giảm nhẹ.
+    Bỏ qua khi phép đo không đáng tin: lẫn nhạc/tiếng cười, hoặc lệch quá xa (đo nhầm quãng 8)."""
+    if not f.get("f0") or not m_f0:
+        return 0.0
+    if f.get("event") and f["event"] not in ("Speech", ""):
+        return 0.0
+    ratio = f["f0"] / m_f0
+    if not 0.7 < ratio < 1.45:
+        return 0.0
+    return round(float(np.clip(12 * np.log2(ratio) * PITCH_FOLLOW, -PITCH_MAX, PITCH_MAX)), 1)
+
+
+def step_prosody(wd: Path, force=False, emotion=True):
+    """Đo ngữ điệu từng câu gốc so với mức trung bình của chính người nói đó → prosody.json.
+    Chỉ chuyển đặc trưng tổng thể (nhanh/chậm, to/nhỏ, cao/trầm, cảm xúc) — KHÔNG chép đường cao độ,
+    vì tiếng Trung và tiếng Việt đều có thanh điệu, chép contour sẽ làm sai dấu tiếng Việt."""
+    print("[3c] Phân tích ngữ điệu câu gốc")
+    if done(wd, "prosody.json", force=force):
+        return
+    segs = read_json(wd / "segments.zh.json")
+    x, sr = sf.read(wd / "audio/vocals.wav", dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    (wd / "tts").mkdir(exist_ok=True)
+    feats = {}
+    for s in segs:
+        clip = x[int(s["start"] * sr):int(s["end"] * sr)]
+        f = analyze_audio(clip, sr)
+        f["rate"] = len(HAN.findall(s["zh"])) / max(s["end"] - s["start"], 0.3)   # âm tiết / giây
+        if emotion:
+            tmp = wd / f"tts/emo_{s['id']:04}.wav"
+            sf.write(tmp, clip, sr)
+            f["emotion"], f["event"] = detect_emotion(tmp)
+        feats[s["id"]] = f
+    # so với mức trung vị của từng người nói
+    out = {}
+    for spk in {s["spk"] for s in segs}:
+        ids = [s["id"] for s in segs if s["spk"] == spk]
+        med = lambda k: float(np.median([feats[i][k] for i in ids if feats[i].get(k) is not None] or [0]))
+        m_rate, m_db, m_f0 = med("rate"), med("db"), med("f0")
+        for i in ids:
+            f = feats[i]
+            out[i] = {
+                "rate_pct": int(np.clip((f["rate"] / m_rate - 1) * 100 * RATE_FOLLOW, -10, 12)) if m_rate else 0,
+                "gain_db": round(float(np.clip(f["db"] - m_db, -4, 4)), 1),
+                "pitch_st": _pitch_shift(f, m_f0),
+                "emotion": f.get("emotion", ""), "event": f.get("event", ""),
+                "raw": f,
+            }
+    write_json(wd / "prosody.json", {str(k): v for k, v in sorted(out.items())})
+    emo = [v["emotion"] for v in out.values() if v["emotion"] and v["emotion"] != "NEUTRAL"]
+    print(f"  → {len(out)} câu; cảm xúc khác trung tính: {len(emo)} ({', '.join(sorted(set(emo))) or '-'})")
+
+
+def load_prosody(wd: Path) -> dict:
+    p = wd / "prosody.json"
+    return {int(k): v for k, v in read_json(p).items()} if p.exists() else {}
+
+
+# ---------------------------------------------------------------- [3b] terms
+def step_terms(wd: Path, user_glossary: dict, force=False):
+    """AI đọc toàn bộ transcript → bảng tên riêng / thuật ngữ / xưng hô. Sửa tay được ở terms.json."""
+    print("[3b] Trích thuật ngữ, tên riêng (glossary)")
+    if done(wd, "terms.json", force=force):
+        return
+    segs = read_json(wd / "segments.zh.json")
+    attach_ocr(wd, segs)
+    transcript = "\n".join(f"[spk{s['spk']}] {s['zh']}" + (f"   (phụ đề gốc: {s['ocr']})" if s.get("ocr") else "")
+                           for s in segs)[:30000]
+    prompt = f"""Đọc transcript video tiếng Trung dưới đây, trích ra:
+- Tên người, biệt danh, địa danh, tên tổ chức/sản phẩm
+- Thuật ngữ chuyên môn, từ lóng
+- Cách xưng hô giữa các nhân vật (师父, 哥, 老板...)
+Chốt 1 bản dịch tiếng Việt cố định cho mỗi mục (tên riêng thường để Hán Việt).
+Chỉ trả JSON array: [{{"zh": "...", "vi": "...", "note": "giải thích ngắn"}}]
+
+{transcript}"""
+    items = parse_json_array(llm(prompt))
+    terms = {t["zh"]: t["vi"] for t in items if t.get("zh") and t.get("vi")}
+    terms.update(user_glossary)                       # glossary bạn tự nhập luôn ưu tiên hơn
+    write_json(wd / "terms.json", terms)
+    print(f"  → {len(terms)} mục (sửa tay ở terms.json rồi chạy lại: --only translate --force)")
+
+
+# ---------------------------------------------------------------- [4] translate (2 lượt, theo từng vế)
+def calibrate_cps(wd: Path) -> float:
+    """Đo tốc độ đọc thật (ký tự/giây) của giọng TTS đang dùng → dùng để tính độ dài bản dịch cho vừa."""
+    p = wd / "tts_cps.json"
+    if p.exists():
+        return read_json(p)["cps"]
+    text = "Hôm nay chúng tôi rất vui được gặp lại tất cả các bạn ở đây, xin cảm ơn mọi người đã đến tham dự."
+    try:
+        (wd / "tts").mkdir(exist_ok=True)
+        tmp = wd / "tts/_calib.mp3"
+        spk0 = resolve_spk(wd, read_json(wd / "segments.zh.json")[0]["spk"])
+        synth(wd, text, spk0, tmp)
+        cps = round(len(text) / duration(tmp), 1)
+    except Exception as e:
+        print(f"  (không đo được tốc độ TTS: {e} — dùng mặc định {VI_CHARS_PER_SEC})")
+        cps = VI_CHARS_PER_SEC
+    write_json(p, {"cps": cps})
+    print(f"  tốc độ giọng TTS: {cps} ký tự/giây")
+    return cps
+
+
+def clause_len(c: dict, cps: float) -> list[int]:
+    """[min, max] số ký tự cho 1 vế: đọc lấp ~60-100% thời gian người gốc nói vế đó (phần thiếu do giãn tốc độ bù)."""
+    t = max(c["speech_end"] - c["start"], 0.4)
+    return [max(3, int(t * cps * 0.6)), max(6, int(t * cps * 1.0))]
+
+
+def seg_clauses(s: dict) -> list[dict]:
+    return s.get("clauses") or [whole_clause(s["zh"], s["start"], s["end"])]
+
+
+def _items(segs, cps, prosody=None, parts=None):
+    out = []
+    for s in segs:
+        cl = seg_clauses(s)
+        it = {"id": s["id"], "spk": s["spk"], "parts_zh": [c["zh"] for c in cl],
+              "parts_len": [clause_len(c, cps) for c in cl]}
+        if s.get("ocr"):
+            it["zh_ocr"] = s["ocr"]
+        emo = (prosody or {}).get(s["id"], {}).get("emotion")
+        if emo:
+            it["emotion"] = emo
+        if parts is not None:
+            it["parts_vi"] = parts.get(s["id"], [])
+        out.append(it)
+    return out
+
+
+def _collect(text: str, segs_by_id: dict, out: dict):
+    for t in parse_json_array(text):
+        sid, parts = int(t["id"]), [p.strip() for p in t.get("parts", []) if p and p.strip()]
+        if sid in segs_by_id and parts:
+            out[sid] = parts
+
+
+RULES = """- Mỗi câu gồm nhiều vế (parts_zh) — mỗi vế được người gốc nói ở một thời điểm riêng.
+  Trả "parts" có ĐÚNG SỐ PHẦN TỬ như parts_zh, vế thứ i dịch ý của vế thứ i (được đảo chút ít cho xuôi tiếng Việt),
+  ghép các vế lại phải thành câu tiếng Việt liền mạch.
+- Độ dài mỗi vế nằm trong khoảng parts_len[i] = [tối thiểu, tối đa] ký tự: đủ dài để đọc lấp thời gian người gốc nói,
+  không vượt tối đa. Ngắn quá thì diễn đạt đầy đủ hơn, dài quá thì rút gọn.
+- "zh_ocr" (nếu có) là phụ đề tiếng Trung in sẵn trên video, thường đúng chữ hơn parts_zh (nhận dạng giọng nói
+  hay nghe nhầm từ đồng âm). Hai bên khác nhau thì hiểu nghĩa theo zh_ocr, nhưng vẫn chia vế theo parts_zh."""
+
+
+def _translate_pass(segs, terms, cps, batch=30, prosody=None) -> dict[int, list[str]]:
+    """Lượt 1: dịch nháp theo lô, theo từng vế, có ngữ cảnh + cảm xúc."""
+    out, by_id = {}, {s["id"]: s for s in segs}
+    for i in range(0, len(segs), batch):
+        context = " ".join(s["zh"] for s in segs[max(0, i - 10):i])
+        prompt = f"""Bạn là biên dịch viên thuyết minh video Trung → Việt.
+- Văn nói tự nhiên, đúng ngữ cảnh, xưng hô phù hợp giữa các người nói (spk).
+- Nếu có "emotion" (HAPPY/ANGRY/SAD/SURPRISED...), thể hiện qua từ ngữ và dấu câu (!, ?, ...).
+{RULES}
+- Bắt buộc dùng bảng thuật ngữ: {json.dumps(terms, ensure_ascii=False)}
+- Ngữ cảnh trước đó: {context or "(không có)"}
+Chỉ trả về JSON array: [{{"id": <id>, "parts": ["vế 1", "vế 2", ...]}}]
+
+{json.dumps(_items(segs[i:i + batch], cps, prosody), ensure_ascii=False)}"""
+        _collect(llm(prompt), by_id, out)
+        print(f"  lượt 1 (dịch): {min(i + batch, len(segs))}/{len(segs)}")
+    return out
+
+
+def _review_pass(segs, draft, terms, cps, batch=30) -> dict[int, list[str]]:
+    """Lượt 2: đọc lại cả đoạn, sửa nghĩa / xưng hô / độ dài / độ tự nhiên, giữ số vế."""
+    out, by_id = dict(draft), {s["id"]: s for s in segs}
+    for i in range(0, len(segs), batch):
+        prompt = f"""Bạn là biên tập viên thuyết minh. Soát bản dịch Trung → Việt (parts_vi) như một đoạn hội thoại liền mạch.
+Sửa khi: sai nghĩa / bỏ sót ý / nghe như máy dịch; xưng hô không nhất quán giữa các spk;
+không đúng thuật ngữ {json.dumps(terms, ensure_ascii=False)}; độ dài vế ngoài khoảng parts_len.
+{RULES}
+Câu nào ổn thì giữ nguyên. Chỉ trả JSON array: [{{"id": <id>, "parts": [...]}}]
+
+{json.dumps(_items(segs[i:i + batch], cps, parts=draft), ensure_ascii=False)}"""
+        _collect(llm(prompt), by_id, out)
+        print(f"  lượt 2 (soát): {min(i + batch, len(segs))}/{len(segs)}")
+    return out
+
+
+def _fix_lengths(segs, final, cps) -> int:
+    """Vế nào dài quá tối đa thì gọi riêng 1 lần để rút gọn."""
+    bad = []
+    for s in segs:
+        for j, (c, p) in enumerate(zip(seg_clauses(s), final.get(s["id"], []))):
+            lo, hi = clause_len(c, cps)
+            if len(p) > hi * 1.15:
+                bad.append({"key": f"{s['id']}:{j}", "vi": p, "max": hi})
+    if not bad:
+        return 0
+    prompt = f"""Rút gọn từng vế tiếng Việt cho KHÔNG vượt "max" ký tự, giữ ý chính, văn nói tự nhiên.
+Chỉ trả JSON array: [{{"key": "...", "vi": "..."}}]
+{json.dumps(bad, ensure_ascii=False)}"""
+    for t in parse_json_array(llm(prompt)):
+        sid, j = map(int, t["key"].split(":"))
+        final[sid][j] = t["vi"].strip()
+    return len(bad)
+
+
+def _repair_counts(segs, final, terms, cps) -> int:
+    """Câu nào LLM trả số vế khác số vế gốc → hỏi lại riêng 1 lần (rồi mới đành gộp cả câu)."""
+    bad = [s for s in segs if len(final.get(s["id"], [])) != len(seg_clauses(s))]
+    if not bad:
+        return 0
+    prompt = f"""Các câu sau bị dịch sai số vế. Dịch lại: "parts" PHẢI có đúng {{len(parts_zh)}} phần tử,
+vế i dịch vế i của parts_zh, ghép lại thành câu tiếng Việt tự nhiên. Thuật ngữ: {json.dumps(terms, ensure_ascii=False)}
+{RULES}
+Chỉ trả JSON array: [{{"id": <id>, "parts": [...]}}]
+
+{json.dumps(_items(bad, cps, parts=final), ensure_ascii=False)}"""
+    _collect(llm(prompt), {s["id"]: s for s in bad}, final)
+    return len(bad)
+
+
+def _assemble(s: dict, parts: list[str]) -> dict:
+    """Gắn bản dịch vào câu. Nếu LLM trả sai số vế → gộp thành 1 vế cho cả câu (vẫn chạy được)."""
+    cl = seg_clauses(s)
+    if len(parts) != len(cl):
+        cl = [{"start": cl[0]["start"], "end": cl[-1]["end"], "speech_end": cl[-1]["speech_end"], "zh": s["zh"]}]
+        parts = [" ".join(parts)]
+    s["clauses"] = cl
+    return {"parts": parts, "text": " ".join(parts)}
+
+
+def step_translate(wd: Path, review: bool = True, force=False):
+    print("[4] Dịch sang tiếng Việt (theo từng vế)")
+    if done(wd, "segments.vi.json", force=force):
+        return
+    segs = read_json(wd / "segments.zh.json")
+    if attach_ocr(wd, segs):
+        print(f"  dùng phụ đề gốc trên video để đối chiếu ({sum('ocr' in s for s in segs)}/{len(segs)} câu)")
+    terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
+    cps = calibrate_cps(wd)
+    draft = _translate_pass(segs, terms, cps, prosody=load_prosody(wd))
+    final = _review_pass(segs, draft, terms, cps) if review else {k: list(v) for k, v in draft.items()}
+    n = _repair_counts(segs, final, terms, cps)
+    if n:
+        print(f"  hỏi lại {n} câu bị trả sai số vế")
+    n = _fix_lengths(segs, final, cps)
+    if n:
+        print(f"  rút gọn thêm {n} vế quá dài")
+    for s in segs:
+        d_ = _assemble(dict(s), draft.get(s["id"], []))
+        f_ = _assemble(s, final.get(s["id"], []))
+        s["vi_draft"], s["vi_parts"], s["vi"] = d_["text"], f_["parts"], f_["text"]
+    write_json(wd / "segments.vi.json", segs)
+    changed = sum(1 for s in segs if s["vi"] != s["vi_draft"])
+    print(f"  → {len(segs)} câu / {sum(len(s['vi_parts']) for s in segs)} vế, lượt soát đã sửa {changed} câu")
+
+
+def iter_parts(segs):
+    """Duyệt (câu, vế gốc, câu dịch của vế) theo thứ tự thời gian."""
+    for s in segs:
+        if not s.get("vi"):
+            continue
+        parts = s.get("vi_parts") or [s["vi"]]
+        if " ".join(parts) != s["vi"]:          # bạn đã sửa tay "vi" (không sửa vi_parts) → đọc cả câu 1 lần
+            parts = [s["vi"]]
+        cl = seg_clauses(s)
+        if len(cl) != len(parts):
+            cl = [whole_clause(s["zh"], s["start"], s["end"])]
+            parts = [s["vi"]]
+        for j, (c, p) in enumerate(zip(cl, parts)):
+            yield s, j, c, p
+
+
+# ---------------------------------------------------------------- [5] subtitle
+def srt_time(t: float) -> str:
+    ms = int(round(t * 1000))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+def step_subtitle(wd: Path, force=False):
+    """Phụ đề theo từng vế → dòng ngắn, hiện đúng lúc người gốc nói vế đó."""
+    print("[5] Xuất phụ đề vi.srt")
+    if done(wd, "vi.srt", force=force):
+        return
+    rows = list(iter_parts(read_json(wd / "segments.vi.json")))
+    lines = []
+    for n, (s, j, c, p) in enumerate(rows, 1):
+        end = max(c["end"], c["speech_end"])
+        if n < len(rows):
+            end = min(end, rows[n][2]["start"])
+        lines += [str(n), f"{srt_time(c['start'])} --> {srt_time(end)}", p, ""]
+    (wd / "vi.srt").write_text("\n".join(lines), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- [6] tts
+MIN_SLOWDOWN = 0.85            # giãn chậm tối đa (đọc chậm hơn 15% vẫn tự nhiên)
+
+
+async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
+    import edge_tts
+    pitch_hz = int(round(pitch_st * 8))           # ~8Hz mỗi semitone ở giọng nói thường
+    await edge_tts.Communicate(text, voice, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz").save(str(out))
+
+
+# ---------------------------------------------------------------- giọng theo từng người nói
+TTS_ENGINE = "edge"                 # edge | piper | clone  (đặt bằng --tts)
+PIPER_MODEL = os.getenv("PIPER_MODEL", str(Path(__file__).with_name("models") / "vi_VN-vais1000-medium.onnx"))
+_ENGINES = {}
+
+
+def load_speakers(wd: Path) -> dict:
+    """speakers.json (sửa tay được):
+       merge: gộp người bị tách nhầm, vd {"3": 1} → người 3 thực ra là người 1
+       voice: chỉ định file giọng mẫu riêng cho 1 người, vd {"0": "giong_thuyet_minh.wav"}
+       names: tên hiển thị cho dễ nhớ"""
+    p = wd / "speakers.json"
+    return read_json(p) if p.exists() else {"merge": {}, "voice": {}, "names": {}}
+
+
+def resolve_spk(wd: Path, spk: int) -> int:
+    merge = {int(k): int(v) for k, v in load_speakers(wd).get("merge", {}).items()}
+    seen = set()
+    while spk in merge and spk not in seen:
+        seen.add(spk)
+        spk = merge[spk]
+    return spk
+
+
+def voice_ref(wd: Path, spk: int) -> Path:
+    custom = load_speakers(wd).get("voice", {}).get(str(spk))
+    return Path(custom) if custom else wd / f"voices/spk{spk}.wav"
+
+
+def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
+    """Đọc 1 câu bằng giọng của người nói spk, theo engine đang chọn."""
+    spk = resolve_spk(wd, spk)
+    if TTS_ENGINE == "edge":
+        # edge-tts chỉ có 2 giọng Việt → người thứ 3+ phân biệt thêm bằng độ cao giọng
+        extra = [0, 0, 2, 2, -2, -2, 4, 4][spk % 8]
+        asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, pitch_st + extra))
+    elif TTS_ENGINE == "piper":
+        import wave
+        from piper import PiperVoice, SynthesisConfig
+        if "piper" not in _ENGINES:
+            _ENGINES["piper"] = PiperVoice.load(PIPER_MODEL)
+        tmp = Path(str(out) + ".tmp.wav")
+        with wave.open(str(tmp), "wb") as w:
+            _ENGINES["piper"].synthesize_wav(text, w, syn_config=SynthesisConfig(length_scale=1 / (1 + rate_pct / 100)))
+        shift = [0, -4, 3, -2, 5, -6, 2, -3][spk % 8] + pitch_st      # mỗi người 1 độ cao giọng khác
+        sh(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-af", f"rubberband=pitch={2 ** (shift / 12):.4f}",
+            "-f", "wav", out])
+        tmp.unlink()
+    elif TTS_ENGINE == "clone":
+        # Clone giọng thật của từng người từ voices/spk{N}.wav (bước voices tạo ra)
+        from vieneu import Vieneu
+        if "clone" not in _ENGINES:
+            _ENGINES["clone"] = Vieneu()
+        ref = voice_ref(wd, spk)
+        if not ref.exists():
+            raise FileNotFoundError(f"Chưa có giọng mẫu cho người {spk}: {ref} — chạy bước voices trước")
+        v = _ENGINES["clone"]
+        tmp = Path(str(out) + ".tmp.wav")
+        v.save(v.infer(text, ref_audio=str(ref)), str(tmp))
+        # giọng clone đã mang âm sắc người gốc → chỉ chỉnh thêm tốc độ theo prosody
+        f = f"atempo={1 + rate_pct / 100:.3f}" if rate_pct else "anull"
+        sh(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-af", f, "-f", "wav", out])
+        tmp.unlink()
+    elif TTS_ENGINE == "eleven":
+        _eleven_tts(wd, text, spk, out, rate_pct)
+    elif TTS_ENGINE == "vc":
+        # đọc bằng giọng TTS thường (giữ đúng thanh điệu tiếng Việt) → Seed-VC đổi âm sắc sang giọng người gốc
+        base = Path(str(out) + ".base.mp3")
+        asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], base, rate_pct, 0.0))
+        _seed_vc(base, voice_ref(wd, spk), out)
+        base.unlink()
+    else:
+        raise ValueError(f"TTS engine không hỗ trợ: {TTS_ENGINE}")
+
+
+# ---------------------------------------------------------------- ElevenLabs: clone giọng từng người
+ELEVEN_MODEL = os.getenv("ELEVEN_MODEL", "eleven_v3")      # eleven_multilingual_v2 KHÔNG hỗ trợ tiếng Việt
+
+
+def _eleven_voice_id(wd: Path, spk: int) -> str:
+    """Tạo (1 lần) bản clone giọng trên ElevenLabs từ voices/spk{N}.wav, lưu voice_id để dùng lại."""
+    import requests
+    p = wd / "voices/eleven_ids.json"
+    ids = read_json(p) if p.exists() else {}
+    if str(spk) in ids:
+        return ids[str(spk)]
+    ref = voice_ref(wd, spk)
+    if not ref.exists():
+        raise FileNotFoundError(f"Chưa có giọng mẫu cho người {spk}: {ref} — chạy bước voices trước")
+    name = load_speakers(wd).get("names", {}).get(str(spk), f"spk{spk}")
+    with open(ref, "rb") as f:
+        r = requests.post("https://api.elevenlabs.io/v1/voices/add",
+                          headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"]},
+                          data={"name": f"{wd.resolve().name}-{name}", "remove_background_noise": "true"},
+                          files=[("files", (ref.name, f, "audio/wav"))], timeout=120)
+    r.raise_for_status()
+    ids[str(spk)] = r.json()["voice_id"]
+    write_json(p, ids)
+    print(f"  ElevenLabs: đã clone giọng người {spk} → {ids[str(spk)]}")
+    return ids[str(spk)]
+
+
+def _eleven_tts(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0):
+    import requests
+    vid = _eleven_voice_id(wd, spk)
+    body = {"text": text, "model_id": ELEVEN_MODEL, "language_code": "vi"}
+    if rate_pct:
+        body["voice_settings"] = {"speed": round(min(max(1 + rate_pct / 100, 0.7), 1.2), 2)}
+    for attempt in range(3):
+        r = requests.post(f"https://api.elevenlabs.io/v1/text-to-speech/{vid}",
+                          headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"], "accept": "audio/mpeg"},
+                          json=body, timeout=120)
+        if r.status_code == 429:                      # quá giới hạn → chờ rồi thử lại
+            time.sleep(5 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        break
+    Path(out).write_bytes(r.content)
+
+
+# ---------------------------------------------------------------- Seed-VC: đổi âm sắc sang giọng người gốc
+SEEDVC_DIR = os.getenv("SEEDVC_DIR", str(Path(__file__).with_name("seed-vc")))
+
+
+def _seedvc_python() -> str:
+    """Python của venv riêng cho Seed-VC (setup tạo sẵn ở seed-vc/.venv)."""
+    if os.getenv("SEEDVC_PYTHON"):
+        return os.environ["SEEDVC_PYTHON"]
+    for cand in [Path(SEEDVC_DIR) / ".venv/Scripts/python.exe", Path(SEEDVC_DIR) / ".venv/bin/python"]:
+        if cand.exists():
+            return str(cand)
+    return sys.executable
+
+
+def _seed_vc(src: Path, ref: Path, out: Path, steps: int = 30):
+    """Giữ nguyên nội dung + đường cao độ của câu tiếng Việt (f0-condition) → không làm sai thanh điệu,
+    chỉ thay âm sắc thành giọng trong ref. auto-f0-adjust đưa cao độ về đúng tầm giọng người gốc."""
+    if not ref.exists():
+        raise FileNotFoundError(f"Chưa có giọng mẫu: {ref} — chạy bước voices trước")
+    odir = Path(str(out) + "_vc")
+    odir.mkdir(exist_ok=True)
+    wav_src = odir / "src.wav"
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "22050", wav_src])
+    cmd = [_seedvc_python(), "inference.py", "--source", wav_src.resolve(), "--target", ref.resolve(),
+           "--output", odir.resolve(), "--diffusion-steps", steps, "--length-adjust", "1.0",
+           "--inference-cfg-rate", "0.7", "--f0-condition", "True", "--auto-f0-adjust", "True",
+           "--semi-tone-shift", "0", "--fp16", "True"]
+    print("  $", " ".join(map(str, cmd))[:160])
+    subprocess.run(list(map(str, cmd)), check=True, cwd=SEEDVC_DIR)      # chạy trong thư mục seed-vc
+    result = max((p for p in odir.glob("*.wav") if p.name != "src.wav"), key=lambda p: p.stat().st_mtime)
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", result, "-f", "wav", out])
+    shutil.rmtree(odir)
+
+
+def step_voices(wd: Path, force=False, min_total=6.0, max_total=12.0):
+    """Mỗi người nói → 1 file giọng mẫu sạch (voices/spk{N}.wav, 6-12s), ghép từ những câu tốt nhất của chính họ:
+    đủ dài, to rõ, KHÔNG sát câu của người khác (tránh lẫn giọng). Kèm voices/spk{N}.txt (lời gốc của mẫu)."""
+    print("[3d] Tạo giọng mẫu cho từng người nói")
+    if done(wd, "voices/index.json", force=force):
+        return
+    segs = read_json(wd / "segments.zh.json")
+    x, sr = sf.read(wd / "audio/vocals.wav", dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    (wd / "voices").mkdir(exist_ok=True)
+    if not (wd / "speakers.json").exists():
+        write_json(wd / "speakers.json", {"merge": {}, "voice": {}, "names": {}})
+    index = {}
+    spks = sorted({resolve_spk(wd, s["spk"]) for s in segs})
+    for spk in spks:
+        mine = [s for s in segs if resolve_spk(wd, s["spk"]) == spk]
+        others = [s for s in segs if resolve_spk(wd, s["spk"]) != spk]
+        cands = []
+        for s in mine:
+            dur = s["end"] - s["start"]
+            gap = min([min(abs(s["start"] - o["end"]), abs(o["start"] - s["end"])) for o in others] or [9])
+            overlap = any(o["start"] < s["end"] and s["start"] < o["end"] for o in others)
+            if overlap or dur < 1.0:
+                continue
+            clip = x[int(s["start"] * sr):int(s["end"] * sr)]
+            loud = 20 * np.log10(np.sqrt(np.mean(clip ** 2)) + 1e-9)
+            # điểm: ưu tiên câu dài 2-8s, cách xa người khác, đủ to
+            score = min(dur, 8) - max(dur - 10, 0) + min(gap, 1.0) * 2 + (loud + 40) / 10
+            cands.append((score, s, clip))
+        cands.sort(key=lambda c: -c[0])
+        picked, total = [], 0.0
+        for score, s, clip in cands:
+            if total >= min_total:
+                break
+            clip = clip[: int((max_total - total) * sr)]
+            picked.append((s, clip))
+            total += len(clip) / sr
+        if not picked:
+            print(f"  người {spk}: ⚠ không có đoạn đủ sạch — sẽ dùng giọng mặc định")
+            index[spk] = {"ok": False, "seconds": 0}
+            continue
+        picked.sort(key=lambda p: p[0]["start"])
+        gap = np.zeros(int(0.25 * sr), np.float32)
+        ref = np.concatenate([np.concatenate([c, gap]) for _, c in picked])
+        sf.write(wd / f"voices/spk{spk}.wav", ref, sr)
+        (wd / f"voices/spk{spk}.txt").write_text("，".join(p[0]["zh"].rstrip("。") for p in picked) + "。", encoding="utf-8")
+        index[spk] = {"ok": total >= 3.0, "seconds": round(total, 1), "lines": len(mine),
+                      "clips": [[round(p[0]["start"], 2), round(p[0]["end"], 2)] for p in picked]}
+        flag = "" if total >= min_total else f"  ⚠ chỉ có {total:.1f}s (nên ≥{min_total:.0f}s)"
+        print(f"  người {spk}: {len(mine)} câu → giọng mẫu {total:.1f}s từ {len(picked)} đoạn{flag}")
+    write_json(wd / "voices/index.json", {str(k): v for k, v in index.items()})
+    print(f"  → {len(spks)} người nói. Nghe thử voices/spk*.wav; nhận nhầm thì sửa speakers.json (merge) rồi chạy lại.")
+
+
+def fit_to_slot(raw: Path, out: Path, avail: float, gain_db: float = 0.0, target: float | None = None) -> float:
+    """Khớp thời lượng 2 chiều: dài hơn chỗ trống → tăng tốc (≤1.35x);
+    ngắn hơn nhiều so với lúc người gốc nói → giãn chậm (≥0.85x). Chỉnh âm lượng theo câu gốc."""
+    d = duration(raw)
+    if avail > 0 and d > avail:
+        speed = min(d / avail, MAX_SPEEDUP)
+    elif target and d < 0.8 * target:
+        speed = max(d / (0.9 * target), MIN_SLOWDOWN)
+    else:
+        speed = 1.0
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-ac", "1", "-ar", SR,
+        "-filter:a", f"atempo={speed:.3f},volume={gain_db:.1f}dB", out])
+    return speed
+
+
+def speech_span(wav: Path) -> tuple[float, float]:
+    """Khoảng thực sự có tiếng nói trong file (bỏ lặng đầu/cuối)."""
+    x, sr = sf.read(wav, dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    n = int(0.01 * sr)
+    if len(x) < n:
+        return 0.0, 0.0
+    db = 20 * np.log10(np.sqrt(np.mean(x[: len(x) // n * n].reshape(-1, n) ** 2, axis=1)) + 1e-9)
+    idx = np.where(db > db.max() - 30)[0]
+    return (idx[0] * 0.01, (idx[-1] + 1) * 0.01) if len(idx) else (0.0, 0.0)
+
+
+_VOCALS = {}
+
+
+def real_speech_end(wd: Path, c: dict) -> float:
+    """Điểm người gốc thực sự ngừng nói trong vế (đo từ audio), vì hay kéo dài chữ cuối hơn mốc ASR."""
+    key = str(wd)
+    if key not in _VOCALS:
+        x, sr = sf.read(wd / "audio/vocals.wav", dtype="float32")
+        _VOCALS[key] = (x.mean(axis=1) if x.ndim > 1 else x, sr)
+    x, sr = _VOCALS[key]
+    a, b = int(c["start"] * sr), int(c["end"] * sr)
+    seg = x[a:b]
+    n = int(0.02 * sr)
+    if len(seg) < n * 3:
+        return c["speech_end"]
+    db = 20 * np.log10(np.sqrt(np.mean(seg[: len(seg) // n * n].reshape(-1, n) ** 2, axis=1)) + 1e-9)
+    idx = np.where(db > db.max() - 20)[0]
+    end = c["start"] + (idx[-1] + 1) * 0.02 if len(idx) else c["speech_end"]
+    # chỉ cho kéo dài tối đa 0.8s sau mốc chữ cuối (kéo âm cuối), tránh tính nhầm tiếng vỗ tay / ồn nền
+    return float(np.clip(end, c["speech_end"], min(c["end"], c["speech_end"] + 0.8)))
+
+
+def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float) -> dict:
+    """Đọc 1 vế, khớp thời lượng, trả thông tin đo được (dùng cho cả step_tts và step_sync)."""
+    s, j, c, text = rows[k]
+    c = dict(c, speech_end=real_speech_end(wd, c))
+    name = f"{s['id']:04}_{j}"
+    raw, wav = wd / f"tts/{name}.mp3", wd / f"tts/{name}.wav"
+    p = pros.get(s["id"], {})
+    synth(wd, text, s["spk"], raw, p.get("rate_pct", 0), p.get("pitch_st", 0.0))
+    nxt = rows[k + 1][2]["start"] if k + 1 < len(rows) else total
+    avail = max(nxt - c["start"] - 0.05, 0.3)
+    target = max(c["speech_end"] - c["start"], 0.3)
+    raw_dur = duration(raw)
+    speed = fit_to_slot(raw, wav, avail, p.get("gain_db", 0.0), target)
+    a, b = speech_span(wav)
+    return {"id": s["id"], "part": j, "start": c["start"], "wav": wav.name, "text": text,
+            "speed": round(speed, 2), "raw_dur": round(raw_dur, 2),
+            "raw_speech": round((b - a) * speed, 2),           # thời lượng có tiếng ở tốc độ gốc của TTS
+            "target": round(target, 2),
+            "avail": round(avail, 2), "speech": round(b - a, 2),
+            "fill": round((b - a) / target, 2), "overflow": round(max(b - avail, 0), 2)}
+
+
+def step_tts(wd: Path, force=False):
+    print("[6] TTS tiếng Việt (từng vế, đặt đúng lúc người gốc nói)")
+    if done(wd, "tts/manifest.json", force=force):
+        return
+    (wd / "tts").mkdir(exist_ok=True)
+    rows = list(iter_parts(read_json(wd / "segments.vi.json")))
+    total, pros = duration(wd / "input.mp4"), load_prosody(wd)
+    manifest = [tts_part(wd, rows, k, pros, total) for k in range(len(rows))]
+    write_json(wd / "tts/manifest.json", manifest)
+    print(f"  → {len(manifest)} vế, giọng Việt lấp trung bình "
+          f"{np.mean([m['fill'] for m in manifest]) * 100:.0f}% thời gian người gốc nói")
+
+
+# ---------------------------------------------------------------- [6b] sync (AI reviewer khớp thời gian)
+SYNC_MIN_FILL = 0.70           # giọng Việt phải lấp ≥70% thời gian người gốc nói vế đó
+SYNC_MAX_OVERFLOW = 0.20       # không được đè sang vế sau quá 0.2s
+SYNC_ROUNDS = 3
+
+
+def _sync_status(m: dict) -> str:
+    if m["overflow"] > SYNC_MAX_OVERFLOW:
+        return "dài"
+    if m["fill"] < SYNC_MIN_FILL:
+        return "ngắn"
+    return "ok"
+
+
+def _sync_rewrite(bad: list[dict], rows: list, terms: dict) -> dict[int, str]:
+    """AI reviewer: viết lại các vế lệch thời gian cho đúng số ký tự cần, giữ nghĩa, nối mạch với vế trước/sau."""
+    items = []
+    for k, m in bad:
+        s, j, c, text = rows[k]
+        # số ký tự cần: theo tốc độ đọc thật của chính vế này (raw), nhắm lấp ~90% thời gian gốc
+        cps = len(text) / max(m.get("raw_speech") or m["raw_dur"], 0.2)   # chỉ tính phần có tiếng
+        want = 0.9 * m["target"] if m["status"] == "ngắn" else min(0.9 * m["target"], m["avail"] * MAX_SPEEDUP * 0.95)
+        items.append({"key": k, "zh": c["zh"], "vi": text, "len_now": len(text),
+                      "len_target": max(3, int(want * cps)),
+                      "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
+                      "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})
+    prompt = f"""Bạn là biên tập viên lồng tiếng, chuyên khớp thời gian (lip-timing) cho thuyết minh Trung → Việt.
+Mỗi mục là 1 vế đọc chưa khớp thời gian với người nói gốc. Viết lại "vi" để độ dài ≈ len_target ký tự (±10%):
+- "DÀI HƠN": diễn đạt đầy đủ, tự nhiên hơn (thêm từ nối, chủ ngữ, từ đệm văn nói hợp ngữ cảnh). KHÔNG thêm thông tin mới.
+- "NGẮN HƠN": bỏ từ thừa, nói gọn hơn, giữ ý chính.
+- Phải nối mạch với vế trước ("truoc") và vế sau ("sau"); giữ nghĩa của câu gốc ("zh").
+- Giữ đúng thuật ngữ: {json.dumps(terms, ensure_ascii=False)}
+- Số viết bằng chữ nếu là giọng đọc (vd 3500 → ba nghìn rưỡi).
+Chỉ trả JSON array: [{{"key": <key>, "vi": "..."}}]
+
+{json.dumps(items, ensure_ascii=False)}"""
+    return {int(t["key"]): t["vi"].strip() for t in parse_json_array(llm(prompt)) if t.get("vi")}
+
+
+def _apply_text(segs: list, s_id: int, j: int, text: str):
+    s = next(x for x in segs if x["id"] == s_id)
+    parts = list(s.get("vi_parts") or [s["vi"]])
+    if " ".join(parts) != s["vi"] or len(parts) != len(seg_clauses(s)):
+        parts = [s["vi"]]
+    parts[j] = text
+    s["vi_parts"], s["vi"] = parts, " ".join(parts)
+
+
+def step_sync(wd: Path, force=False):
+    """Đo độ khớp từng vế → vế lệch thì AI reviewer viết lại → đọc lại → đo lại (tối đa SYNC_ROUNDS vòng).
+    Kết quả: sync_report.json; vế vẫn lệch được đánh dấu needs_review cho người xem."""
+    print("[6b] Kiểm tra & sửa đồng bộ (AI reviewer)")
+    if done(wd, "sync_report.json", force=force):
+        return
+    terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
+    total, pros = duration(wd / "input.mp4"), load_prosody(wd)
+    manifest = read_json(wd / "tts/manifest.json")
+    history = []
+    for rnd in range(1, SYNC_ROUNDS + 1):
+        segs = read_json(wd / "segments.vi.json")
+        rows = list(iter_parts(segs))
+        if len(rows) != len(manifest):                       # dữ liệu đổi từ ngoài → đọc lại toàn bộ
+            manifest = [tts_part(wd, rows, k, pros, total) for k in range(len(rows))]
+        for m in manifest:
+            m["status"] = _sync_status(m)
+        bad = [(k, m) for k, m in enumerate(manifest) if m["status"] != "ok"]
+        history.append({"round": rnd, "bad": len(bad), "total": len(manifest)})
+        print(f"  vòng {rnd}: {len(manifest) - len(bad)}/{len(manifest)} vế khớp"
+              + (f" — sửa {len(bad)} vế ({sum(m['status'] == 'ngắn' for _, m in bad)} ngắn, "
+                 f"{sum(m['status'] == 'dài' for _, m in bad)} dài)" if bad else ""))
+        if not bad:
+            break
+        if rnd == SYNC_ROUNDS:
+            break
+        new = _sync_rewrite(bad, rows, terms)
+        for k, text in new.items():
+            s, j, c, _ = rows[k]
+            _apply_text(segs, s["id"], j, text)
+        write_json(wd / "segments.vi.json", segs)
+        rows = list(iter_parts(segs))
+        for k in new:
+            manifest[k] = tts_part(wd, rows, k, pros, total)
+        write_json(wd / "tts/manifest.json", manifest)
+    for m in manifest:
+        m["status"] = _sync_status(m)
+    write_json(wd / "tts/manifest.json", manifest)
+    review = [{"id": m["id"], "part": m["part"], "start": m["start"], "text": m["text"],
+               "status": m["status"], "fill": m["fill"], "overflow": m["overflow"]}
+              for m in manifest if m["status"] != "ok"]
+    fills = np.array([m["fill"] for m in manifest])
+    report = {"rounds": history, "parts": len(manifest), "ok": len(manifest) - len(review),
+              "fill_mean": round(float(fills.mean()), 2), "needs_review": review}
+    write_json(wd / "sync_report.json", report)
+    print(f"  → khớp {report['ok']}/{report['parts']} vế, lấp trung bình {report['fill_mean'] * 100:.0f}%"
+          + (f"; {len(review)} vế cần người xem (sync_report.json → needs_review)" if review else ""))
+
+
+# ---------------------------------------------------------------- [7] mix
+def build_voice_track(wd: Path, total: float) -> Path:
+    track = np.zeros(int(total * SR) + SR, dtype=np.float32)
+    for m in read_json(wd / "tts/manifest.json"):
+        audio, _ = sf.read(wd / "tts" / m["wav"], dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        a = int(m["start"] * SR)
+        b = min(a + len(audio), len(track))
+        track[a:b] += audio[: b - a]
+    track = np.clip(track, -1.0, 1.0)
+    out = wd / "audio/voice_vi.wav"
+    sf.write(out, track, SR)
+    return out
+
+
+def step_mix(wd: Path, orig_voice_vol: float, force=False):
+    print("[7] Trộn audio")
+    if done(wd, "audio/final.wav", force=force):
+        return
+    voice = build_voice_track(wd, duration(wd / "input.mp4"))
+    inputs = ["-i", wd / "audio/no_vocals.wav", "-i", voice]
+    mix = "[0:a]volume=1.0[bg];[1:a]volume=1.6[vi];"
+    labels = "[bg][vi]"
+    if orig_voice_vol > 0:                       # kiểu thuyết minh: vẫn nghe tiếng gốc rất nhỏ
+        inputs += ["-i", wd / "audio/vocals.wav"]
+        mix += f"[2:a]volume={orig_voice_vol}[og];"
+        labels += "[og]"
+    n = labels.count("[")
+    mix += f"{labels}amix=inputs={n}:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5[out]"
+    sh(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", mix,
+        "-map", "[out]", "-ar", SR, wd / "audio/final.wav"])
+
+
+# ---------------------------------------------------------------- [8] render
+def step_render(wd: Path, burn_subs: bool, force=False):
+    print("[8] Xuất video")
+    if done(wd, "output.mp4", force=force):
+        return
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-i", wd / "audio/final.wav",
+           "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    if burn_subs:
+        w, h = map(int, subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+             "-of", "csv=p=0", "input.mp4"], capture_output=True, text=True, cwd=wd).stdout.strip().split(","))
+        size = 9 if h > w else 16          # video dọc (Douyin/TikTok) khung hẹp → chữ nhỏ hơn để không quá 2-3 dòng
+        style = f"FontName=Arial,FontSize={size},Outline=1.5,Shadow=0,MarginV=40"
+        cmd += ["-vf", cover_filter(wd, style),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+    else:
+        cmd += ["-c:v", "copy"]
+    cmd += ["output.mp4"]
+    # chạy trong thư mục job để filter subtitles đọc đường dẫn tương đối, tránh lỗi escape
+    cmd = [c if not isinstance(c, Path) else c.relative_to(wd) for c in cmd]
+    print("  $", " ".join(map(str, cmd))[:160])
+    subprocess.run(list(map(str, cmd)), check=True, cwd=wd)
+
+
+# ---------------------------------------------------------------- main
+STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate", "tts", "sync", "subtitle", "mix", "render"]
+REBUILD = ["tts", "sync", "subtitle", "mix", "render"]     # chạy lại sau khi sửa tay segments.vi.json
+
+
+def main():
+    p = argparse.ArgumentParser(description="Video tiếng Trung → thuyết minh tiếng Việt")
+    p.add_argument("src", help="file mp4 hoặc URL (Douyin/Bilibili/YouTube…)")
+    p.add_argument("--out", default="jobs/job01", help="thư mục job")
+    p.add_argument("--glossary", help="file JSON {\"师父\": \"sư phụ\", ...}")
+    p.add_argument("--orig-voice-vol", type=float, default=0.12,
+                   help="âm lượng giọng gốc (0 = bỏ hẳn, ~0.1-0.15 = kiểu thuyết minh)")
+    p.add_argument("--burn-subs", action="store_true", help="in cứng phụ đề Việt vào video")
+    p.add_argument("--cookies-from-browser", help="vd: chrome — cần cho Douyin")
+    p.add_argument("--only", choices=STEPS, help="chỉ chạy 1 bước (để test từng phần)")
+    p.add_argument("--force", action="store_true", help="chạy lại kể cả khi đã có output")
+    p.add_argument("--rebuild", action="store_true",
+                   help="sau khi sửa tay segments.vi.json: làm lại phụ đề + TTS + mix + render")
+    p.add_argument("--no-review", action="store_true", help="bỏ lượt soát bản dịch (rẻ hơn, kém hơn)")
+    p.add_argument("--no-sync", action="store_true", help="bỏ bước AI kiểm tra & sửa đồng bộ thời gian")
+    p.add_argument("--tts", choices=["edge", "piper", "clone", "eleven", "vc"], default="edge",
+                   help="edge: giọng Microsoft | piper: offline | clone: VieNeu clone giọng từng người | "
+                        "eleven: ElevenLabs clone giọng từng người (cần ELEVENLABS_API_KEY) | "
+                        "vc: TTS + Seed-VC đổi sang giọng người gốc (cần GPU)")
+    a = p.parse_args()
+    global TTS_ENGINE
+    TTS_ENGINE = a.tts
+
+    wd = Path(a.out)
+    wd.mkdir(parents=True, exist_ok=True)
+    glossary = read_json(Path(a.glossary)) if a.glossary else {}
+
+    run = {
+        "ingest":    lambda f: step_ingest(a.src, wd, a.cookies_from_browser, f),
+        "separate":  lambda f: step_separate(wd, f),
+        "hardsub":   lambda f: step_hardsub(wd, f),
+        "asr":       lambda f: step_asr(wd, f),
+        "prosody":   lambda f: step_prosody(wd, f),
+        "voices":    lambda f: step_voices(wd, f),
+        "terms":     lambda f: step_terms(wd, glossary, f),
+        "translate": lambda f: step_translate(wd, not a.no_review, f),
+        "subtitle":  lambda f: step_subtitle(wd, f),
+        "tts":       lambda f: step_tts(wd, f),
+        "sync":      lambda f: None if a.no_sync else step_sync(wd, f),
+        "mix":       lambda f: step_mix(wd, a.orig_voice_vol, f),
+        "render":    lambda f: step_render(wd, a.burn_subs, f),
+    }
+    if a.rebuild:
+        for name in REBUILD:
+            run[name](True)
+    else:
+        for name in ([a.only] if a.only else STEPS):
+            run[name](a.force)
+    print(f"\n✅ Xong: {wd / 'output.mp4'}")
+
+
+if __name__ == "__main__":
+    main()

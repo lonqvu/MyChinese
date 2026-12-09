@@ -1,0 +1,739 @@
+"""
+Douyin Dub — backend cho giao diện web (FastAPI). Mở bằng DouyinDub.bat / start.sh, hoặc: python server.py
+Pipeline vẫn là douyin_dub.py; server chỉ quản lý dự án, hàng đợi, tiến độ và các file.
+"""
+import portable  # noqa: F401  (model + cache nằm trong thư mục app)
+import asyncio
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+import installer as ins
+import notify
+
+HERE = Path(__file__).parent
+JOBS = HERE / "jobs"
+JOBS.mkdir(exist_ok=True)
+WEB = HERE / "web"
+ENV_FILE = HERE / ".env"
+IS_WIN = platform.system() == "Windows"
+
+# 13 bước kỹ thuật → 5 giai đoạn người dùng hiểu được
+PHASES = [
+    {"key": "prepare", "name": "Chuẩn bị", "steps": ["1", "2", "2b"]},
+    {"key": "listen", "name": "Nghe", "steps": ["3", "3c", "3d"]},
+    {"key": "translate", "name": "Dịch", "steps": ["3b", "4"]},
+    {"key": "voice", "name": "Lồng tiếng", "steps": ["6", "6b"]},
+    {"key": "export", "name": "Xuất video", "steps": ["5", "7", "8"]},
+]
+STEP_LABEL = {"1": "Lấy video", "2": "Tách giọng khỏi nhạc nền", "2b": "Dò phụ đề Trung in sẵn",
+              "3": "Nhận dạng lời thoại", "3c": "Đo ngữ điệu", "3d": "Lấy giọng mẫu từng người",
+              "3b": "Lập bảng tên riêng", "4": "Dịch sang tiếng Việt", "6": "Đọc tiếng Việt",
+              "6b": "Kiểm tra đồng bộ", "5": "Tạo phụ đề", "7": "Trộn âm thanh", "8": "Xuất video"}
+STEP_PHASE = {s: p["key"] for p in PHASES for s in p["steps"]}
+
+app = FastAPI(title="Douyin Dub")
+
+
+# ================================================================== tiện ích
+def env_values() -> dict:
+    try:
+        from dotenv import dotenv_values
+        return {k: (v or "") for k, v in dotenv_values(ENV_FILE).items()}
+    except Exception:
+        return {}
+
+
+def read_json(p: Path, default=None):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def write_json(p: Path, data):
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def slug(s: str) -> str:
+    s = re.sub(r"[^\w\-]+", "-", s, flags=re.UNICODE).strip("-").lower()
+    return (s or "video")[:40]
+
+
+def job_dir(job_id: str) -> Path:
+    d = (JOBS / job_id).resolve()
+    if d.parent != JOBS.resolve() or not d.exists():
+        raise HTTPException(404, "Không tìm thấy dự án")
+    return d
+
+
+def ffprobe_duration(p: Path) -> float | None:
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+        return round(float(out), 1)
+    except Exception:
+        return None
+
+
+def make_thumb(d: Path):
+    src = d / "input.mp4"
+    if src.exists() and not (d / "thumb.jpg").exists():
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", "1", "-i", str(src), "-frames:v", "1",
+                        "-vf", "scale=240:-2", str(d / "thumb.jpg")], timeout=60)
+
+
+# ================================================================== tác vụ chạy nền (pipeline + cài đặt)
+GPU_LOCK = threading.Lock()          # mỗi lúc chỉ 1 video chạy để không tranh VRAM
+TASKS: dict[str, "Task"] = {}
+
+
+class Task:
+    def __init__(self, kind: str, title: str, job_id: str | None = None):
+        self.id = uuid.uuid4().hex[:10]
+        self.kind, self.title, self.job_id = kind, title, job_id
+        self.lines: list[str] = []
+        self.status = "queued"               # queued | running | done | failed | stopped
+        self.step = None
+        self.done_steps: list[str] = []
+        self.proc = None
+        self.started = time.time()
+        self.ended = None
+        self.error = ""
+        self.detail = ""                     # dòng output gần nhất (tiến độ tải model, ...)
+        self.last_out = time.time()          # lúc có output gần nhất → phát hiện treo
+        TASKS[self.id] = self
+
+    def log(self, line: str):
+        self.lines.append(line)
+        if len(self.lines) > 3000:
+            self.lines = self.lines[-2000:]
+
+    def state(self) -> dict:
+        return {"id": self.id, "kind": self.kind, "title": self.title, "job_id": self.job_id, "status": self.status,
+                "step": self.step, "step_label": STEP_LABEL.get(self.step or "", ""),
+                "phase": STEP_PHASE.get(self.step or ""), "done_steps": self.done_steps,
+                "elapsed": round((self.ended or time.time()) - self.started), "error": self.error,
+                "lines": len(self.lines), "detail": self.detail,
+                "idle": round(time.time() - self.last_out) if self.status == "running" else 0}
+
+
+def _kill(p):
+    if p is None or p.poll() is not None:
+        return
+    if IS_WIN:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except Exception:
+            p.kill()
+
+
+PROGRESS = re.compile(r"\d+%\|")
+
+
+def run_pipeline(task: Task, args: list[str]):
+    """Chạy douyin_dub.py trong luồng nền, cập nhật bước hiện tại theo các dòng '[N] ...'."""
+    d = JOBS / task.job_id
+    with GPU_LOCK:
+        if task.status == "stopped":
+            return
+        task.status, task.started = "running", time.time()
+        save_job_state(d, status="running", task=task.id)
+        kw = dict(cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ins.env_with_dotenv(),
+                  text=True, encoding="utf-8", errors="replace", bufsize=1)
+        if not IS_WIN:
+            kw["start_new_session"] = True
+        task.proc = subprocess.Popen([sys.executable, str(HERE / "douyin_dub.py"), *args], **kw)
+        logf = open(d / "run.log", "a", encoding="utf-8")
+        logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(args[1:])}\n")
+        for line in task.proc.stdout:
+            line = line.rstrip()
+            logf.write(line + "\n")
+            logf.flush()
+            task.last_out = time.time()
+            if line.startswith(("  $ ", "$ ")) or not line.strip():
+                continue
+            m = re.match(r"^\[(\w+)\]", line)
+            if m and m.group(1) in STEP_LABEL:
+                if task.step and task.step not in task.done_steps:
+                    task.done_steps.append(task.step)
+                task.step = m.group(1)
+                task.detail = ""
+            else:
+                task.detail = line.strip()[:160]
+            if PROGRESS.search(line) and task.lines and PROGRESS.search(task.lines[-1]):
+                task.lines[-1] = line            # thanh tiến độ (tqdm) → ghi đè thay vì thêm hàng nghìn dòng
+            else:
+                task.log(line)
+        task.proc.wait()
+        logf.close()
+        task.ended = time.time()
+        if task.status == "stopped":
+            save_job_state(d, status="stopped")
+        elif task.proc.returncode == 0:
+            if task.step and task.step not in task.done_steps:
+                task.done_steps.append(task.step)
+            task.status = "done"
+            make_thumb(d)
+            save_job_state(d, status="done", finished=time.time(), error="", error_detail="")
+        else:
+            task.status = "failed"
+            make_thumb(d)
+            task.error = explain_error(task.lines, task.step)
+            save_job_state(d, status="failed", error=task.error, failed_step=task.step,
+                           error_detail=error_excerpt(task.lines))
+    if task.status in ("done", "failed"):
+        start_thread(telegram_job, task, d)
+
+
+PORT = 7860
+
+
+def telegram_job(task: "Task", d: Path):
+    job = job_summary(d)
+    job["status"] = task.status
+    job["failed_step_label"] = STEP_LABEL.get(task.step or "", "") if task.status == "failed" else ""
+    notify.notify_job(env_values(), job, d / "output.mp4", (task.ended or time.time()) - task.started,
+                      f"http://127.0.0.1:{PORT}/#/p/{d.name}", log=task.log)
+
+
+def explain_error(lines: list[str], step: str | None = None) -> str:
+    """Rút lỗi thô thành 1 câu hướng dẫn sửa."""
+    text = "\n".join(lines[-60:])
+    rules = [
+        (r"ANTHROPIC_API_KEY|authentication_error|401", "API key của Claude chưa đúng. Vào Cài đặt để kiểm tra."),
+        (r"OPENAI_API_KEY|Incorrect API key", "API key của OpenAI chưa đúng. Vào Cài đặt để kiểm tra."),
+        (r"ELEVENLABS|xi-api-key", "Không gọi được ElevenLabs. Kiểm tra API key trong Cài đặt."),
+        (r"CUDA out of memory|OutOfMemoryError", "GPU hết bộ nhớ. Đóng bớt ứng dụng dùng GPU rồi chạy lại."),
+        (r"Chưa có giọng mẫu", "Chưa có giọng mẫu cho một người nói. Mở dự án → Người nói để kiểm tra."),
+        (r"No such filter: 'subtitles'|subtitles", "ffmpeg trên máy không in được phụ đề. Cài lại ffmpeg bản đầy đủ."),
+        (r"yt_dlp|Unsupported URL|HTTP Error 4\d\d", "Không tải được video từ link. Thử bật lấy cookie trình duyệt, hoặc tải video về rồi thả file vào."),
+        (r"Connection refused.*11434|ollama", "Không kết nối được Ollama. Mở ứng dụng Ollama rồi chạy lại."),
+        (r"Claude Code chưa đăng nhập", "Claude Code chưa đăng nhập. Mở PowerShell, gõ claude rồi /login bằng tài khoản Claude."),
+        (r"hết hạn mức của gói Claude", "Đã hết hạn mức gói Claude lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp."),
+        (r"Chưa cài Claude Code", "Chưa cài Claude Code. Cài ở mục Thành phần."),
+        (r"seed-vc|inference\.py", "Seed-VC lỗi. Kiểm tra mục Thành phần, hoặc chọn giọng khác."),
+    ]
+    for pat, msg in rules:
+        if re.search(pat, text, re.I):
+            return msg
+    m = re.search(r"No module named '?([\w\.]+)", text)
+    if m:
+        return f"Máy còn thiếu thành phần “{m.group(1)}”. Chạy install.bat để cài lại."
+    where = STEP_LABEL.get(step or "", "xử lý").lower()
+    for line in reversed(lines[-80:]):
+        m = re.search(r"\b(\w*Error|\w*Exception)\b:\s*(.+)", line)
+        if m and "CalledProcessError" not in m.group(1):
+            return f"Bước {where} gặp lỗi: {m.group(2).strip()[:220]}"
+    return f"Bước {where} gặp lỗi. Xem chi tiết lỗi bên dưới."
+
+
+def error_excerpt(lines: list[str], n: int = 14) -> str:
+    """Vài dòng cuối có ích để người dùng xem / gửi đi (bỏ dòng lệnh ffmpeg dài)."""
+    keep = [l for l in lines if l.strip() and not l.startswith(("  $ ", "$ "))]
+    tb = next((i for i in range(len(keep) - 1, -1, -1) if keep[i].startswith("Traceback")), None)
+    part = keep[tb:] if tb is not None and len(keep) - tb <= 40 else keep[-n:]
+    return "\n".join(part[-40:])
+
+
+def run_generator(task: Task, gen):
+    task.status = "running"
+    try:
+        for line in gen:
+            task.log(str(line))
+            if task.status == "stopped":
+                break
+        if task.status != "stopped":
+            failed = any(l.startswith("❌") for l in task.lines[-3:])
+            task.status = "failed" if failed else "done"
+    except Exception as e:
+        task.log(f"❌ {type(e).__name__}: {e}")
+        task.status, task.error = "failed", str(e)
+    task.ended = time.time()
+
+
+def start_thread(fn, *a):
+    threading.Thread(target=fn, args=a, daemon=True).start()
+
+
+# ================================================================== dự án
+def save_job_state(d: Path, **kw):
+    st = read_json(d / "state.json", {})
+    st.update(kw)
+    write_json(d / "state.json", st)
+
+
+def active_task(job_id: str) -> Task | None:
+    for t in reversed(list(TASKS.values())):
+        if t.job_id == job_id and t.status in ("queued", "running"):
+            return t
+    return None
+
+
+def job_summary(d: Path) -> dict:
+    st = read_json(d / "state.json", {})
+    t = active_task(d.name)
+    sync = read_json(d / "sync_report.json")
+    if not sync and (d / "tts/manifest.json").exists():       # chưa chạy bước sync → tự đếm từ manifest
+        man = read_json(d / "tts/manifest.json", [])
+        bad = [m for m in man if m.get("fill", 1) < 0.7 or m.get("overflow", 0) > 0.2]
+        sync = {"ok": len(man) - len(bad), "parts": len(man), "needs_review": bad}
+    segs = read_json(d / "segments.vi.json") or read_json(d / "segments.zh.json") or []
+    return {
+        "id": d.name, "name": st.get("name", d.name), "created": st.get("created", d.stat().st_mtime),
+        "status": t.status if t else st.get("status", "idle"), "error": st.get("error", ""),
+        "task": t.state() if t else None, "options": st.get("options", {}),
+        "duration": st.get("duration"), "has_output": (d / "output.mp4").exists(),
+        "has_thumb": (d / "thumb.jpg").exists(), "lines": len(segs),
+        "speakers": len({s.get("spk", 0) for s in segs}) if segs else 0,
+        "sync": {"ok": sync["ok"], "parts": sync["parts"], "review": len(sync["needs_review"])} if sync else None,
+        "edited": st.get("edited", 0),
+        "error_detail": st.get("error_detail", ""), "failed_step": st.get("failed_step"),
+        "last_task": next((tk.id for tk in reversed(list(TASKS.values())) if tk.job_id == d.name), None),
+    }
+
+
+def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
+    args = [src, "--out", str(d), "--tts", o.get("tts", "edge"),
+            "--orig-voice-vol", str(0.0 if o.get("mode") == "dub" else o.get("orig_vol", 0.12))]
+    if o.get("burn_subs", True):
+        args.append("--burn-subs")
+    if not o.get("review", True):
+        args.append("--no-review")
+    if not o.get("sync", True):
+        args.append("--no-sync")
+    if o.get("cookies"):
+        args += ["--cookies-from-browser", o["cookies"]]
+    if (d / "glossary.json").exists():
+        args += ["--glossary", str(d / "glossary.json")]
+    return args + list(extra)
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    jobs = [job_summary(d) for d in JOBS.iterdir() if d.is_dir() and (d / "state.json").exists()]
+    return sorted(jobs, key=lambda j: j["created"], reverse=True)
+
+
+@app.post("/api/jobs")
+async def create_job(file: UploadFile | None = File(None), url: str = Form(""), options: str = Form("{}")):
+    o = json.loads(options or "{}")
+    if not file and not url.strip():
+        raise HTTPException(400, "Chọn file video hoặc dán link")
+    name = Path(file.filename).stem if file else re.sub(r"^https?://(www\.)?", "", url.strip())[:60]
+    job_id = f"{slug(name)}-{uuid.uuid4().hex[:4]}"
+    d = JOBS / job_id
+    d.mkdir()
+    if file:
+        src = d / ("source" + (Path(file.filename).suffix or ".mp4"))
+        with open(src, "wb") as f:
+            while chunk := await file.read(1 << 20):
+                f.write(chunk)
+        src_str = str(src)
+    else:
+        src_str = url.strip()
+    gl = {k.strip(): v.strip() for line in (o.get("glossary") or "").splitlines() if "=" in line
+          for k, v in [line.split("=", 1)]}
+    if gl:
+        write_json(d / "glossary.json", gl)
+    write_json(d / "state.json", {"name": name, "created": time.time(), "source": src_str, "options": o,
+                                  "status": "queued", "duration": ffprobe_duration(Path(src_str)) if file else None})
+    task = Task("job", name, job_id)
+    start_thread(run_pipeline, task, build_args(src_str, d, o))
+    return {"id": job_id, "task": task.id}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str):
+    return job_summary(job_dir(job_id))
+
+
+@app.post("/api/jobs/{job_id}/run")
+def rerun_job(job_id: str, body: dict | None = None):
+    """Chạy tiếp / chạy lại. mode: continue (bỏ qua bước đã xong) | rebuild (sau khi sửa lời) | voices."""
+    d = job_dir(job_id)
+    if active_task(job_id):
+        raise HTTPException(409, "Dự án này đang chạy")
+    body = body or {}
+    st = read_json(d / "state.json", {})
+    o = {**st.get("options", {}), **body.get("options", {})}
+    save_job_state(d, options=o, error="")
+    src = str(d / "input.mp4") if (d / "input.mp4").exists() else st.get("source", "")
+    mode = body.get("mode", "continue")
+    extra = {"rebuild": ["--rebuild"], "voices": ["--only", "voices", "--force"], "restart": ["--force"]}.get(mode, [])
+    task = Task("job", st.get("name", job_id), job_id)
+    start_thread(run_pipeline, task, build_args(src, d, o, extra))
+    if mode == "rebuild":
+        save_job_state(d, edited=0)
+    return {"task": task.id}
+
+
+@app.post("/api/jobs/{job_id}/stop")
+def stop_job(job_id: str):
+    t = active_task(job_id)
+    if t:
+        t.status = "stopped"
+        _kill(t.proc)
+        t.ended = time.time()
+    return {"ok": True}
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str):
+    d = job_dir(job_id)
+    if active_task(job_id):
+        raise HTTPException(409, "Dừng dự án trước khi xoá")
+    shutil.rmtree(d)
+    return {"ok": True}
+
+
+@app.get("/api/jobs/{job_id}/log")
+def job_log(job_id: str, lines: int = 1500):
+    d = job_dir(job_id)
+    f = d / "run.log"
+    if not f.exists():
+        return {"text": ""}
+    text = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    return {"text": "\n".join(l for l in text[-lines:] if not l.startswith(("  $ ", "$ ")))}
+
+
+@app.get("/api/jobs/{job_id}/segments")
+def get_segments(job_id: str):
+    d = job_dir(job_id)
+    segs = read_json(d / "segments.vi.json") or read_json(d / "segments.zh.json") or []
+    man = read_json(d / "tts/manifest.json", [])
+    by_seg: dict[int, list] = {}
+    for m in man:
+        by_seg.setdefault(m["id"], []).append(m)
+    names = (read_json(d / "speakers.json", {}) or {}).get("names", {})
+    out = []
+    for s in segs:
+        parts = by_seg.get(s["id"], [])
+        status = "none"
+        if parts:
+            sts = [p.get("status") or ("ok" if p.get("fill", 1) >= 0.7 and p.get("overflow", 0) <= 0.2 else "review")
+                   for p in parts]
+            status = "ok" if all(x == "ok" for x in sts) else "review"
+        out.append({"id": s["id"], "start": s["start"], "end": s["end"], "spk": s.get("spk", 0),
+                    "speaker": names.get(str(s.get("spk", 0)), ""), "zh": s["zh"], "vi": s.get("vi", ""),
+                    "draft": s.get("vi_draft", ""), "sync": status,
+                    "parts": [{"start": p["start"], "target": p.get("target"), "speech": p.get("speech"),
+                               "fill": p.get("fill"), "overflow": p.get("overflow"), "wav": p.get("wav"),
+                               "status": p.get("status")} for p in parts]})
+    return out
+
+
+@app.put("/api/jobs/{job_id}/segments")
+def save_segments(job_id: str, edits: dict):
+    """edits = {"<id>": "câu tiếng Việt mới", ...}"""
+    d = job_dir(job_id)
+    f = d / "segments.vi.json"
+    segs = read_json(f, [])
+    by_id = {str(s["id"]): s for s in segs}
+    n = 0
+    for k, vi in edits.items():
+        s = by_id.get(str(k))
+        vi = (vi or "").strip()
+        if s and vi and vi != s.get("vi"):
+            s["vi"] = vi
+            n += 1
+    write_json(f, segs)
+    st = read_json(d / "state.json", {})
+    save_job_state(d, edited=st.get("edited", 0) + n)
+    return {"saved": n}
+
+
+@app.get("/api/jobs/{job_id}/speakers")
+def get_speakers(job_id: str):
+    d = job_dir(job_id)
+    sp = read_json(d / "speakers.json", {"merge": {}, "voice": {}, "names": {}})
+    idx = read_json(d / "voices/index.json", {})
+    segs = read_json(d / "segments.zh.json", [])
+    counts: dict[int, int] = {}
+    for s in segs:
+        counts[s.get("spk", 0)] = counts.get(s.get("spk", 0), 0) + 1
+    return [{"spk": k, "name": sp.get("names", {}).get(str(k), ""), "lines": counts[k],
+             "merged_into": sp.get("merge", {}).get(str(k)),
+             "sample": (d / f"voices/spk{k}.wav").exists(), "seconds": (idx.get(str(k)) or {}).get("seconds")}
+            for k in sorted(counts)]
+
+
+@app.put("/api/jobs/{job_id}/speakers")
+def save_speakers(job_id: str, body: dict):
+    d = job_dir(job_id)
+    sp = read_json(d / "speakers.json", {"merge": {}, "voice": {}, "names": {}})
+    sp["names"] = {str(k): v for k, v in (body.get("names") or {}).items() if v}
+    sp["merge"] = {str(k): int(v) for k, v in (body.get("merge") or {}).items() if v is not None and str(v) != str(k)}
+    write_json(d / "speakers.json", sp)
+    return {"ok": True}
+
+
+ALLOWED = re.compile(r"^(input\.mp4|output\.mp4|thumb\.jpg|voices/spk\d+\.wav|tts/[\w\-]+\.wav)$")
+
+
+@app.get("/api/jobs/{job_id}/file/{path:path}")
+def job_file(job_id: str, path: str):
+    d = job_dir(job_id)
+    if not ALLOWED.match(path) or not (d / path).exists():
+        raise HTTPException(404)
+    return FileResponse(d / path)
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download(job_id: str):
+    d = job_dir(job_id)
+    if not (d / "output.mp4").exists():
+        raise HTTPException(404, "Chưa có video kết quả")
+    name = read_json(d / "state.json", {}).get("name", job_id)
+    return FileResponse(d / "output.mp4", filename=f"{slug(name)}-tieng-viet.mp4")
+
+
+# ================================================================== tiến độ trực tiếp (SSE)
+@app.get("/api/tasks/{task_id}")
+def task_state(task_id: str):
+    t = TASKS.get(task_id)
+    if not t:
+        raise HTTPException(404)
+    return t.state()
+
+
+@app.get("/api/tasks/{task_id}/events")
+async def task_events(task_id: str, since: int = 0):
+    t = TASKS.get(task_id)
+    if not t:
+        raise HTTPException(404)
+
+    async def gen():
+        i, last = since, None
+        while True:
+            st = t.state()
+            new = t.lines[i:]
+            if new:
+                i = len(t.lines)
+                yield f"event: log\ndata: {json.dumps(new, ensure_ascii=False)}\n\n"
+            key = (st["status"], st["step"], len(st["done_steps"]), st["detail"], st["idle"] // 60)
+            if key != last:
+                last = key
+                yield f"event: state\ndata: {json.dumps(st, ensure_ascii=False)}\n\n"
+            if st["status"] in ("done", "failed", "stopped") and i >= len(t.lines):
+                yield "event: end\ndata: {}\n\n"
+                return
+            await asyncio.sleep(0.4)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/tasks/{task_id}/stop")
+def stop_task(task_id: str):
+    t = TASKS.get(task_id)
+    if t:
+        t.status = "stopped"
+        _kill(t.proc)
+    return {"ok": True}
+
+
+# ================================================================== trạng thái máy + thành phần
+_GPU = {"checked": 0, "info": None}
+
+
+def gpu_info():
+    if time.time() - _GPU["checked"] < 600:
+        return _GPU["info"]
+    code = ("import json,torch\nif torch.cuda.is_available():\n p=torch.cuda.get_device_properties(0)\n"
+            " print(json.dumps({'name':p.name,'vram':round(p.total_memory/1024**3,1)}))\nelse:\n print('null')")
+    try:
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60).stdout.strip()
+        _GPU["info"] = json.loads(out.splitlines()[-1]) if out else None
+    except Exception:
+        _GPU["info"] = None
+    _GPU["checked"] = time.time()
+    return _GPU["info"]
+
+
+_CC = {"checked": 0, "state": (False, "")}
+
+
+def llm_state(e: dict, fresh: bool = False) -> dict:
+    prov = e.get("LLM_PROVIDER") or "anthropic"
+    if prov == "claude_code":
+        if not ins.claude_code_path():
+            return {"provider": prov, "ready": False, "hint": "Cài Claude Code ở mục Thành phần"}
+        ttl = 600 if _CC["state"][0] else 20                     # thành công nhớ 10 phút, lỗi chỉ nhớ 20 giây
+        if fresh or time.time() - _CC["checked"] > ttl:
+            _CC["state"], _CC["checked"] = ins.claude_code_ready(), time.time()
+        ok, hint = _CC["state"]
+        return {"provider": prov, "ready": ok, "hint": hint}
+    if prov == "ollama":
+        ok, models = ins.ollama_status()
+        want = e.get("OLLAMA_MODEL") or "qwen2.5:14b"
+        ready = ok and want in models
+        hint = "" if ready else ("Mở ứng dụng Ollama" if not ok else f"Tải model {want} ở mục Thành phần")
+        return {"provider": prov, "ready": ready, "hint": hint}
+    key = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}.get(prov, "")
+    ready = bool(e.get(key))
+    return {"provider": prov, "ready": ready, "hint": "" if ready else "Thêm API key trong Cài đặt"}
+
+
+@app.get("/api/status")
+def status():
+    e = env_values()
+    ok, models = ins.ollama_status()
+    return {
+        "gpu": gpu_info(), "ffmpeg": bool(shutil.which("ffmpeg")), "llm": llm_state(e),
+        "eleven": bool(e.get("ELEVENLABS_API_KEY")),
+        "addons": {"seedvc": ins.seedvc_installed(), "vieneu": ins.vieneu_installed(),
+                   "claude_code": bool(ins.claude_code_path()),
+                   "ollama": ok, "ollama_models": models},
+        "running": [t.state() for t in TASKS.values() if t.status in ("queued", "running")],
+    }
+
+
+ADDONS = {
+    "models": ("Tải sẵn model cơ bản", lambda b: ins.download_models()),
+    "seedvc": ("Cài Seed-VC", lambda b: ins.install_seedvc()),
+    "vieneu": ("Cài VieNeu", lambda b: ins.install_vieneu()),
+    "ollama": ("Cài Ollama", lambda b: ins.install_ollama()),
+    "ollama_model": ("Tải model dịch", lambda b: ins.pull_ollama_model(b.get("model") or "qwen2.5:14b")),
+    "ytdlp": ("Cập nhật trình tải video", lambda b: ins.update_ytdlp()),
+    "claude_code": ("Cài Claude Code", lambda b: ins.install_claude_code()),
+    "check": ("Kiểm tra máy", lambda b: ins.check_env()),
+}
+
+
+@app.post("/api/addons/{name}")
+def install_addon(name: str, body: dict | None = None):
+    if name not in ADDONS:
+        raise HTTPException(404)
+    running = [t for t in TASKS.values() if t.kind == "install" and t.title == ADDONS[name][0] and t.status == "running"]
+    if running:
+        return {"task": running[0].id}
+    title, fn = ADDONS[name]
+    task = Task("install", title)
+    start_thread(run_generator, task, fn(body or {}))
+    return {"task": task.id}
+
+
+# ================================================================== cài đặt
+SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
+                "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+                "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED"]
+SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
+
+
+@app.get("/api/settings")
+def get_settings():
+    e = env_values()
+    out = {}
+    for k in SETTING_KEYS:
+        v = e.get(k, "")
+        out[k] = {"set": bool(v), "hint": f"…{v[-4:]}" if v and len(v) > 8 else ""} if k in SECRET else v
+    return out
+
+
+@app.put("/api/settings")
+def put_settings(body: dict):
+    e = env_values()
+    for k in SETTING_KEYS:
+        if k in body and body[k] is not None:
+            if k in SECRET and body[k] == "":
+                continue                                    # để trống = giữ key cũ
+            e[k] = str(body[k]).strip()
+        if body.get(f"clear_{k}"):
+            e[k] = ""
+    ENV_FILE.write_text("\n".join(f"{k}={v}" for k, v in e.items()) + "\n", encoding="utf-8")
+    return {"ok": True, "llm": llm_state(e, fresh=True)}
+
+
+@app.post("/api/llm/check")
+def llm_check():
+    return llm_state(env_values(), fresh=True)
+
+
+# ================================================================== Telegram
+def _tg(body: dict):
+    e = env_values()
+    token = (body.get("token") or "").strip() or e.get("TELEGRAM_BOT_TOKEN", "")
+    proxy = (body.get("proxy") if body.get("proxy") is not None else e.get("TELEGRAM_PROXY", "")).strip() or None
+    return e, token, proxy
+
+
+def _save_env(e: dict):
+    ENV_FILE.write_text("\n".join(f"{k}={v}" for k, v in e.items()) + "\n", encoding="utf-8")
+
+
+@app.post("/api/telegram/connect")
+def tg_connect(body: dict):
+    """Kiểm tra token, lưu lại, rồi thử tìm chat_id (người dùng phải bấm Start với bot trước)."""
+    e, token, proxy = _tg(body)
+    try:
+        me = notify.get_me(token, proxy)
+        e["TELEGRAM_BOT_TOKEN"], e["TELEGRAM_PROXY"] = token, proxy or ""
+        chat = notify.find_chat_id(token, proxy)
+    except notify.TelegramError as err:
+        return {"ok": False, "error": str(err)}
+    if chat:
+        e["TELEGRAM_CHAT_ID"] = chat["chat_id"]
+    _save_env(e)
+    return {"ok": True, "bot": me.get("username"), "chat": chat or (
+        {"chat_id": e["TELEGRAM_CHAT_ID"], "name": ""} if e.get("TELEGRAM_CHAT_ID") else None)}
+
+
+@app.post("/api/telegram/test")
+def tg_test(body: dict = None):
+    e, token, proxy = _tg(body or {})
+    chat = e.get("TELEGRAM_CHAT_ID", "")
+    if not chat:
+        return {"ok": False, "error": "Chưa có người nhận. Mở bot trên Telegram, bấm Start rồi bấm Kết nối."}
+    try:
+        notify.send_message(token, chat, "🔔 Douyin Dub đã kết nối. Bạn sẽ nhận tin ở đây khi video xử lý xong hoặc lỗi.", proxy)
+    except notify.TelegramError as err:
+        return {"ok": False, "error": str(err)}
+    return {"ok": True}
+
+
+# ================================================================== web
+app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
+
+
+def free_port(start=7860) -> int:
+    for port in range(start, start + 50):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return start
+
+
+if __name__ == "__main__":
+    import uvicorn
+    if not ENV_FILE.exists() and (HERE / ".env.example").exists():
+        shutil.copy(HERE / ".env.example", ENV_FILE)
+    for d in JOBS.iterdir():                     # dự án đang "chạy" khi tắt app → đánh dấu đã dừng
+        st = read_json(d / "state.json")
+        if st and st.get("status") in ("running", "queued"):
+            save_job_state(d, status="stopped")
+    port = PORT = free_port()
+    url = f"http://127.0.0.1:{port}"
+    print(f"\n  Douyin Dub đang chạy: {url}\n  Đóng cửa sổ này để tắt.\n")
+    if "--no-browser" not in sys.argv:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

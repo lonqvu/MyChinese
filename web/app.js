@@ -1,0 +1,893 @@
+/* Douyin Dub — frontend (không framework, không build). */
+"use strict";
+
+// ------------------------------------------------------------------ tiện ích
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const el = (html) => { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+const SPK = ["#5B7BD5", "#C2577A", "#2F948A", "#8C6BD1", "#C97F2E", "#5E8F3E", "#B0574A", "#3F86B5"];
+const spkColor = (i) => SPK[i % SPK.length];
+const fmtTime = (s) => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const ago = (ts) => {
+  const d = (Date.now() / 1000 - ts);
+  if (d < 60) return "vừa xong";
+  if (d < 3600) return `${Math.floor(d / 60)} phút trước`;
+  if (d < 86400) return `${Math.floor(d / 3600)} giờ trước`;
+  return new Date(ts * 1000).toLocaleDateString("vi-VN");
+};
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* bỏ qua */ } },
+};
+const ICON = {
+  play: '<svg viewBox="0 0 12 12"><path d="M3 1.5v9l7.5-4.5z"/></svg>',
+  stop: '<svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1"/></svg>',
+  down: '<svg viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>',
+  film: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+};
+
+async function api(path, opts = {}) {
+  const isForm = opts.body instanceof FormData;
+  const r = await fetch("/api" + path, {
+    method: opts.method || (opts.body ? "POST" : "GET"),
+    headers: opts.body && !isForm ? { "Content-Type": "application/json" } : {},
+    body: opts.body && !isForm ? JSON.stringify(opts.body) : opts.body,
+  });
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { msg = (await r.json()).detail || msg; } catch { /* không phải JSON */ }
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+function toast(msg, isErr = false) {
+  const t = el(`<div class="toast${isErr ? " err" : ""}">${esc(msg)}</div>`);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), isErr ? 6000 : 3000);
+}
+
+// Dọn timer / kết nối khi đổi trang
+let cleanups = [];
+const onCleanup = (fn) => cleanups.push(fn);
+function runCleanups() { cleanups.forEach((f) => { try { f(); } catch { /* bỏ qua */ } }); cleanups = []; }
+
+function follow(taskId, { onState, onLog, onEnd, since = 0 } = {}) {
+  const es = new EventSource(`/api/tasks/${taskId}/events?since=${since}`);
+  es.addEventListener("state", (e) => onState && onState(JSON.parse(e.data)));
+  es.addEventListener("log", (e) => onLog && onLog(JSON.parse(e.data)));
+  es.addEventListener("end", () => { es.close(); onEnd && onEnd(); });
+  es.onerror = () => { /* trình duyệt tự kết nối lại */ };
+  onCleanup(() => es.close());
+  return es;
+}
+
+// ------------------------------------------------------------------ trạng thái máy (thanh trái)
+let STATUS = null;
+async function loadStatus() {
+  try { STATUS = await api("/status"); } catch { return STATUS; }
+  const g = STATUS.gpu;
+  const llmName = { anthropic: "Claude API", openai: "GPT", ollama: "Ollama", claude_code: "Claude Pro" }[STATUS.llm.provider] || STATUS.llm.provider;
+  const run = STATUS.running.filter((t) => t.kind === "job").length;
+  $("#machine").innerHTML = `
+    <div class="row"><span class="dot ${g ? "ok" : "warn"}"></span>${g ? `${esc(g.name)} · ${g.vram} GB` : "Không thấy GPU, sẽ chạy CPU"}</div>
+    <div class="row"><span class="dot ${STATUS.llm.ready ? "ok" : "err"}"></span>Dịch bằng ${esc(llmName)}${STATUS.llm.ready ? "" : ": chưa sẵn sàng"}</div>
+    ${run ? `<div class="row"><span class="dot warn"></span>${run} video đang chạy</div>` : ""}`;
+  return STATUS;
+}
+
+// ------------------------------------------------------------------ điều hướng
+const routes = [
+  [/^#?\/?$/, viewProjects, "projects"],
+  [/^#\/p\/([\w\-]+)$/, viewProject, "projects"],
+  [/^#\/addons$/, viewAddons, "addons"],
+  [/^#\/settings$/, viewSettings, "settings"],
+];
+async function router() {
+  runCleanups();
+  closeSheet();
+  const hash = location.hash || "#/";
+  for (const [re, fn, nav] of routes) {
+    const m = hash.match(re);
+    if (m) {
+      $$(".nav").forEach((a) => a.removeAttribute("aria-current"));
+      $$(".nav").forEach((a) => { if (a.dataset.route === nav) a.setAttribute("aria-current", "page"); });
+      const main = $("#main");
+      main.innerHTML = "";
+      await fn(main, ...m.slice(1));
+      return;
+    }
+  }
+  location.hash = "#/";
+}
+window.addEventListener("hashchange", router);
+
+// ================================================================== DỰ ÁN
+const STATUS_BADGE = {
+  running: (j) => `<span class="badge run"><span class="spin"></span>${esc(j.task?.step_label || "Đang chạy")}</span>`,
+  queued: () => `<span class="badge run">Đang chờ</span>`,
+  done: () => `<span class="badge ok">Xong</span>`,
+  failed: () => `<span class="badge err">Lỗi</span>`,
+  stopped: () => `<span class="badge">Đã dừng</span>`,
+  idle: () => `<span class="badge">Chưa chạy</span>`,
+};
+
+async function viewProjects(main) {
+  document.title = "Dự án · Douyin Dub";
+  const st = STATUS || await loadStatus();
+  const page = el(`<div class="page">
+    <div class="page-head"><h1>Dự án</h1></div>
+    <div id="ready"></div>
+    <section class="drop" id="drop" aria-label="Thêm video">
+      <div>
+        <h2>Thả video tiếng Trung vào đây</h2>
+        <p class="muted">MP4, MOV hoặc MKV. Mỗi video thành một dự án, mở lại để sửa bất cứ lúc nào.</p>
+      </div>
+      <div><input type="file" id="pick" accept="video/*" hidden><button class="btn dark" id="pickBtn">Chọn video</button></div>
+      <form class="or" id="urlForm">
+        <span>hoặc</span>
+        <input type="url" id="url" placeholder="Dán link Douyin, Bilibili hoặc YouTube" aria-label="Link video">
+        <button class="btn" type="submit">Dùng link này</button>
+      </form>
+    </section>
+    <div id="jobs"></div>
+  </div>`);
+  main.append(page);
+
+  if (st && !st.llm.ready) {
+    const n = el(`<div class="notice"><p><b>Còn 1 bước trước khi dịch:</b> <span id="readyHint">${esc(st.llm.hint)}</span></p>
+      <button class="btn" id="recheck">Kiểm tra lại</button><a class="btn dark" href="#/settings">Mở Cài đặt</a></div>`);
+    $("#ready", page).append(n);
+    $("#recheck", n).onclick = async (e) => {
+      e.target.disabled = true; e.target.textContent = "Đang kiểm tra…";
+      try {
+        const r = await api("/llm/check", { method: "POST" });
+        if (r.ready) { n.remove(); toast("Đã kết nối, sẵn sàng dịch"); loadStatus(); }
+        else $("#readyHint", n).textContent = r.hint;
+      } catch (err) { toast(err.message, true); }
+      e.target.disabled = false; e.target.textContent = "Kiểm tra lại";
+    };
+  }
+
+  const drop = $("#drop", page);
+  const pick = $("#pick", page);
+  $("#pickBtn", page).onclick = () => pick.click();
+  pick.onchange = () => pick.files[0] && openNewSheet({ file: pick.files[0] });
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (e) => {
+    const f = [...e.dataTransfer.files].find((x) => x.type.startsWith("video/") || /\.(mp4|mov|mkv|webm|flv)$/i.test(x.name));
+    f ? openNewSheet({ file: f }) : toast("Chỉ nhận file video (mp4, mov, mkv…)", true);
+  });
+  $("#urlForm", page).onsubmit = (e) => {
+    e.preventDefault();
+    const u = $("#url", page).value.trim();
+    if (!/^https?:\/\//.test(u)) return toast("Link phải bắt đầu bằng http:// hoặc https://", true);
+    openNewSheet({ url: u });
+  };
+
+  async function renderJobs() {
+    let jobs = [];
+    try { jobs = await api("/jobs"); } catch (e) { return toast(e.message, true); }
+    const box = $("#jobs", page);
+    if (!jobs.length) {
+      box.innerHTML = `<div class="empty">Chưa có dự án nào. Video bạn dịch sẽ hiện ở đây.</div>`;
+      return false;
+    }
+    box.innerHTML = `<div class="list-head"><span></span><span>Video</span><span>Trạng thái</span><span>Đồng bộ</span><span>Cập nhật</span></div>
+      <div class="job-rows">${jobs.map((j) => `
+      <a class="job-row" href="#/p/${j.id}">
+        ${j.has_thumb ? `<img class="thumb" src="/api/jobs/${j.id}/file/thumb.jpg" alt="">` : `<span class="thumb"></span>`}
+        <span class="job-title"><span class="job-name">${esc(j.name)}</span>
+          <span class="job-meta">${[j.duration ? fmtTime(j.duration) : "", j.lines ? `${j.lines} câu` : "", j.speakers > 1 ? `${j.speakers} người nói` : ""].filter(Boolean).join(", ") || "&nbsp;"}</span></span>
+        <span class="job-status">${(STATUS_BADGE[j.status] || STATUS_BADGE.idle)(j)}
+          ${j.status === "failed" && j.error ? `<span class="job-err" title="${esc(j.error)}">${esc(j.error)}</span>` : ""}</span>
+        <span class="job-meta">${j.sync ? (j.sync.review ? `${j.sync.review} chỗ cần xem` : "Khớp hết") : "—"}</span>
+        <span class="job-meta">${ago(j.created)}</span>
+      </a>`).join("")}</div>`;
+    return jobs.some((j) => j.status === "running" || j.status === "queued");
+  }
+  const busy = await renderJobs();
+  const timer = setInterval(async () => { if (await renderJobs() === false) {} }, busy ? 2500 : 8000);
+  onCleanup(() => clearInterval(timer));
+}
+
+// ------------------------------------------------------------------ bảng tuỳ chọn khi thêm video
+function closeSheet() { $$(".scrim, .sheet").forEach((n) => n.remove()); }
+
+function openNewSheet({ file, url }) {
+  const st = STATUS || {};
+  const last = store.get("dd-options", {});
+  const o = { tts: "edge", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
+  const seed = st.addons?.seedvc, eleven = st.eleven, vieneu = st.addons?.vieneu;
+  if ((o.tts === "vc" && !seed) || (o.tts === "eleven" && !eleven) || (o.tts === "clone" && !vieneu)) o.tts = "edge";
+  const llmReady = st.llm?.ready;
+
+  const voice = (v, title, desc, ok = true, need = "") => `
+    <label class="choice"><input type="radio" name="tts" value="${v}" ${o.tts === v ? "checked" : ""} ${ok ? "" : "disabled"}>
+      <b>${title}</b><span>${desc}</span>${ok ? "" : `<span class="need">${need}</span>`}</label>`;
+
+  const scrim = el(`<div class="scrim"></div>`);
+  const sheet = el(`<form class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <div class="sheet-head">
+      <div><h2 id="sheetTitle">Dịch video này</h2><p class="muted">Có thể đổi giọng và sửa lời sau khi dịch xong.</p></div>
+      <button type="button" class="btn icon ghost" data-close aria-label="Đóng">${ICON.x}</button>
+    </div>
+    <div class="sheet-body">
+      <div class="file-chip">${ICON.film}<div><b>${esc(file ? file.name : url)}</b>
+        <span class="muted">${file ? `${(file.size / 1048576).toFixed(1)} MB` : "Tải từ link khi bắt đầu"}</span></div></div>
+
+      <div class="group"><h3>Giọng đọc tiếng Việt</h3>
+        <div class="choice-grid">
+          ${voice("edge", "Giọng có sẵn", "Microsoft, nhanh, miễn phí")}
+          ${voice("vc", "Giống người gốc", "Seed-VC, chạy trên GPU của bạn", seed, "Cần cài trong Thành phần")}
+          ${voice("eleven", "Giống người gốc (ElevenLabs)", "Tự nhiên nhất, trả phí theo ký tự", eleven, "Cần API key trong Cài đặt")}
+        </div>
+        <details class="more"><summary>Giọng khác</summary>
+          <div class="choice-grid" style="margin-top:10px">
+            ${voice("clone", "Clone VieNeu", "Clone giọng, chạy trên GPU", vieneu, "Cần cài trong Thành phần")}
+            ${voice("piper", "Piper", "Chạy offline, giọng máy hơn")}
+          </div></details>
+      </div>
+
+      <div class="group"><h3>Kiểu âm thanh</h3>
+        <div class="segmented" role="radiogroup" aria-label="Kiểu âm thanh">
+          <label><input type="radio" name="mode" value="narrate" ${o.mode !== "dub" ? "checked" : ""}>Thuyết minh</label>
+          <label><input type="radio" name="mode" value="dub" ${o.mode === "dub" ? "checked" : ""}>Lồng tiếng</label>
+        </div>
+        <p class="muted" id="modeHelp"></p>
+      </div>
+
+      <label class="switch"><input type="checkbox" name="burn_subs" ${o.burn_subs ? "checked" : ""}>In phụ đề tiếng Việt vào video</label>
+
+      <details class="more"><summary>Nâng cao</summary>
+        <div class="group" style="margin-top:12px">
+          <label class="switch"><input type="checkbox" name="review" ${o.review ? "checked" : ""}>Cho AI soát lại bản dịch (chậm hơn, tự nhiên hơn)</label>
+          <label class="switch"><input type="checkbox" name="sync" ${o.sync ? "checked" : ""}>Tự sửa câu đọc lệch thời gian</label>
+          <label class="field" id="volField">Âm lượng giọng gốc khi thuyết minh: <output id="volOut">${Math.round(o.orig_vol * 100)}%</output>
+            <input type="range" name="orig_vol" min="0" max="0.4" step="0.02" value="${o.orig_vol}"></label>
+          ${url ? `<label class="field">Lấy đăng nhập từ trình duyệt<span class="help">Douyin thường cần. Chọn trình duyệt bạn đã đăng nhập Douyin.</span>
+            <select name="cookies"><option value="">Không dùng</option><option value="chrome">Chrome</option><option value="edge">Edge</option><option value="firefox">Firefox</option></select></label>` : ""}
+          <label class="field">Tên riêng và xưng hô<span class="help">Mỗi dòng một cặp, ví dụ: 师父 = sư phụ</span>
+            <textarea name="glossary" rows="3" placeholder="师父 = sư phụ&#10;小李 = Tiểu Lý"></textarea></label>
+        </div>
+      </details>
+    </div>
+    <div class="sheet-foot">
+      ${llmReady ? "" : `<span class="muted" style="margin-right:auto">Thêm API key trong Cài đặt trước khi dịch</span>`}
+      <button type="button" class="btn" data-close>Huỷ</button>
+      <button type="submit" class="btn primary" ${llmReady ? "" : "disabled"}>Bắt đầu dịch</button>
+    </div>
+  </form>`);
+  document.body.append(scrim, sheet);
+  const close = () => { closeSheet(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  scrim.onclick = close;
+  $$("[data-close]", sheet).forEach((b) => (b.onclick = close));
+  $("input[name=tts]:checked", sheet)?.focus();
+
+  const modeHelp = () => {
+    const dub = $("input[name=mode]:checked", sheet).value === "dub";
+    $("#modeHelp", sheet).textContent = dub ? "Bỏ hẳn giọng gốc, chỉ còn giọng Việt và nhạc nền." : "Giữ giọng gốc rất nhỏ phía sau giọng Việt, như phim thuyết minh.";
+    $("#volField", sheet).hidden = dub;
+  };
+  $$("input[name=mode]", sheet).forEach((r) => (r.onchange = modeHelp));
+  modeHelp();
+  $("input[name=orig_vol]", sheet).oninput = (e) => ($("#volOut", sheet).textContent = `${Math.round(e.target.value * 100)}%`);
+
+  sheet.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(sheet);
+    const opts = {
+      tts: f.get("tts"), mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
+      sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
+    };
+    store.set("dd-options", { ...opts, glossary: "", cookies: "" });
+    const body = new FormData();
+    if (file) body.append("file", file);
+    if (url) body.append("url", url);
+    body.append("options", JSON.stringify(opts));
+    const btn = $("button[type=submit]", sheet);
+    btn.disabled = true; btn.textContent = file ? "Đang tải video lên…" : "Đang tạo dự án…";
+    try {
+      const r = await api("/jobs", { body });
+      close();
+      location.hash = `#/p/${r.id}`;
+    } catch (err) {
+      btn.disabled = false; btn.textContent = "Bắt đầu dịch";
+      toast(err.message, true);
+    }
+  };
+}
+
+// ================================================================== 1 DỰ ÁN
+const PHASES = [
+  { key: "prepare", name: "Chuẩn bị", steps: ["1", "2", "2b"] },
+  { key: "listen", name: "Nghe", steps: ["3", "3c", "3d"] },
+  { key: "translate", name: "Dịch", steps: ["3b", "4"] },
+  { key: "voice", name: "Lồng tiếng", steps: ["6", "6b"] },
+  { key: "export", name: "Xuất video", steps: ["5", "7", "8"] },
+];
+const TTS_NAME = { edge: "Giọng có sẵn", vc: "Giống người gốc (Seed-VC)", eleven: "ElevenLabs", clone: "VieNeu", piper: "Piper" };
+
+async function viewProject(main, id) {
+  let job;
+  try { job = await api(`/jobs/${id}`); } catch (e) {
+    main.innerHTML = `<div class="page"><div class="empty">Không tìm thấy dự án này. <a href="#/">Về danh sách dự án</a></div></div>`;
+    return;
+  }
+  document.title = `${job.name} · Douyin Dub`;
+  const page = el(`<div class="page">
+    <div class="crumbs"><a href="#/">Dự án</a></div>
+    <div class="page-head"><div><h1>${esc(job.name)}</h1>
+      <p class="muted" id="sub"></p></div><div class="head-actions" id="actions"></div></div>
+    <div id="progress"></div>
+    <div class="work">
+      <div class="player" id="player"></div>
+      <div>
+        <div class="tabs" role="tablist">
+          <button class="tab" role="tab" data-tab="lines" aria-selected="true">Lời thoại<span class="count" id="nLines"></span></button>
+          <button class="tab" role="tab" data-tab="speakers" aria-selected="false">Người nói<span class="count" id="nSpk"></span></button>
+          <button class="tab" role="tab" data-tab="tech" aria-selected="false">Chi tiết kỹ thuật</button>
+        </div>
+        <div id="tab-lines" role="tabpanel"></div>
+        <div id="tab-speakers" role="tabpanel" hidden></div>
+        <div id="tab-tech" role="tabpanel" hidden></div>
+      </div>
+    </div>
+  </div>`);
+  main.append(page);
+  $$(".tab", page).forEach((t) => (t.onclick = () => {
+    $$(".tab", page).forEach((x) => x.setAttribute("aria-selected", x === t));
+    ["lines", "speakers", "tech"].forEach((k) => ($(`#tab-${k}`, page).hidden = k !== t.dataset.tab));
+    if (t.dataset.tab === "speakers") renderSpeakers();
+    if (t.dataset.tab === "tech") renderTech();
+  }));
+
+  const S = { job, segs: [], edits: {}, video: null, view: job.has_output ? "vi" : "orig", follow: true, logLines: [] };
+
+  // ---------------- đầu trang
+  function renderHead() {
+    const j = S.job;
+    const o = j.options || {};
+    $("#sub", page).textContent = [j.duration ? fmtTime(j.duration) : "", TTS_NAME[o.tts] || "", o.mode === "dub" ? "Lồng tiếng" : "Thuyết minh"]
+      .filter(Boolean).join(", ");
+    const running = j.status === "running" || j.status === "queued";
+    const a = $("#actions", page);
+    a.innerHTML = "";
+    if (running) {
+      a.append(el(`<button class="btn" id="stop">${ICON.stop.replace("viewBox", 'fill="currentColor" viewBox')}Dừng</button>`));
+      $("#stop", a).onclick = async () => {
+        if (!confirm("Dừng dự án này? Các bước đã xong được giữ lại, bấm Chạy tiếp để làm nốt.")) return;
+        await api(`/jobs/${id}/stop`, { method: "POST" });
+        toast("Đã dừng");
+      };
+    } else {
+      if (j.has_output) a.append(el(`<a class="btn primary" href="/api/jobs/${id}/download">${ICON.down}Tải video</a>`));
+      const more = el(`<details class="menu"><summary class="btn">Khác</summary>
+        <div class="panel menu-pop">
+          <button class="btn ghost" data-act="restart">Chạy lại từ đầu</button>
+          <button class="btn ghost danger" data-act="delete">Xoá dự án</button>
+        </div></details>`);
+      const outside = (e) => { if (!more.contains(e.target)) more.open = false; };
+      document.addEventListener("click", outside);
+      onCleanup(() => document.removeEventListener("click", outside));
+      $("[data-act=restart]", more).onclick = () => runMode("restart", "Chạy lại từ đầu? Bản dịch và các chỉnh sửa hiện tại sẽ bị thay.");
+      $("[data-act=delete]", more).onclick = async () => {
+        if (!confirm(`Xoá dự án “${j.name}”? Không khôi phục được.`)) return;
+        await api(`/jobs/${id}`, { method: "DELETE" });
+        toast("Đã xoá dự án");
+        location.hash = "#/";
+      };
+      a.append(more);
+    }
+  }
+
+  async function runMode(mode, ask) {
+    if (ask && !confirm(ask)) return;
+    try {
+      await api(`/jobs/${id}/run`, { body: { mode } });
+      window.scrollTo({ top: 0 });
+      await reloadJob();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  // ---------------- tiến độ
+  function renderProgress() {
+    const j = S.job, t = j.task, box = $("#progress", page);
+    if (j.status === "done" || j.status === "idle") { box.innerHTML = ""; return; }
+    if (j.status === "failed" || j.status === "stopped") {
+      const failed = j.status === "failed";
+      box.innerHTML = `<div class="notice ${failed ? "err" : ""} fail">
+        <div class="fail-main"><p><b>${failed ? "Chưa xong:" : "Đã dừng."}</b> ${esc(failed ? (j.error || "Có lỗi không rõ.") : "Các bước đã xong vẫn được giữ.")}</p>
+          <span class="fail-act">${failed ? `<button class="btn" id="copyErr">Sao chép lỗi</button>` : ""}<button class="btn dark" id="cont">Chạy tiếp</button></span></div>
+        ${failed && j.error_detail ? `<details class="more"><summary>Chi tiết lỗi</summary><pre class="log err-log">${esc(j.error_detail)}</pre></details>` : ""}
+      </div>`;
+      $("#cont", box).onclick = () => runMode("continue");
+      const cp = $("#copyErr", box);
+      if (cp) cp.onclick = async () => {
+        const text = `Douyin Dub lỗi\nDự án: ${j.name}\nBước: ${j.failed_step || ""}\n${j.error}\n\n${j.error_detail || ""}`;
+        try { await navigator.clipboard.writeText(text); toast("Đã sao chép, dán vào tin nhắn để gửi"); }
+        catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); toast("Đã sao chép"); }
+      };
+      return;
+    }
+    const done = new Set(t?.done_steps || []);
+    const nowPhase = t?.phase;
+    const idx = PHASES.findIndex((p) => p.key === nowPhase);
+    box.innerHTML = `<section class="panel progress" aria-live="polite">
+      <div class="progress-now"><b>${j.status === "queued" ? "Đang chờ video khác chạy xong" : esc(t?.step_label || "Đang bắt đầu")}…</b>
+        <span class="muted" id="elapsed" aria-label="Thời gian đã chạy">${t ? fmtTime(t.elapsed) : ""}</span></div>
+      ${t?.detail ? `<p class="progress-detail">${esc(t.detail)}</p>` : ""}
+      ${t?.idle >= 180 ? `<p class="progress-warn">Đã ${Math.floor(t.idle / 60)} phút không có tiến triển. Nếu lần đầu chạy thì có thể đang tải model, mạng chậm sẽ lâu.
+        Mở tab Chi tiết kỹ thuật để xem dòng cuối, hoặc bấm Dừng rồi Chạy tiếp.</p>` : ""}
+      <div class="phases">${PHASES.map((p, i) => {
+        const cls = i < idx || p.steps.every((s) => done.has(s)) ? "done" : i === idx ? "now" : "";
+        return `<div class="phase ${cls}"><i></i><span>${p.name}</span></div>`;
+      }).join("")}</div>
+      <p class="muted">Có thể đóng trang này, video vẫn chạy tiếp. Mở lại dự án để xem.</p>
+    </section>`;
+  }
+
+  // đồng hồ thời gian chạy (đếm ở trình duyệt, server chỉ gửi khi đổi bước)
+  let clockBase = null;
+  const clock = setInterval(() => {
+    const t = S.job.task, e = $("#elapsed", page);
+    if (!t || !e || S.job.status !== "running") return;
+    if (!clockBase || clockBase.id !== t.id + t.step) clockBase = { id: t.id + t.step, at: Date.now(), from: t.elapsed };
+    e.textContent = fmtTime(clockBase.from + (Date.now() - clockBase.at) / 1000);
+  }, 1000);
+  onCleanup(() => clearInterval(clock));
+
+  // ---------------- video
+  function renderPlayer() {
+    const box = $("#player", page);
+    const j = S.job;
+    const hasIn = j.status !== "queued";
+    if (!j.has_output && !hasIn) { box.innerHTML = `<div class="player-empty">Video sẽ hiện ở đây</div>`; return; }
+    const src = S.view === "vi" && j.has_output ? "output.mp4" : "input.mp4";
+    const t = S.video ? S.video.currentTime : 0;
+    box.innerHTML = `
+      <video controls preload="metadata" src="/api/jobs/${id}/file/${src}?v=${Date.now()}"></video>
+      ${j.has_output ? `<div class="segmented" role="radiogroup" aria-label="Xem bản">
+        <label><input type="radio" name="view" value="vi" ${S.view === "vi" ? "checked" : ""}>Tiếng Việt</label>
+        <label><input type="radio" name="view" value="orig" ${S.view === "orig" ? "checked" : ""}>Bản gốc</label></div>` : ""}`;
+    S.video = $("video", box);
+    S.video.addEventListener("loadedmetadata", () => { if (t) S.video.currentTime = t; }, { once: true });
+    S.video.addEventListener("error", () => { box.innerHTML = `<div class="player-empty">Video gốc sẽ hiện sau bước Chuẩn bị</div>`; S.video = null; });
+    S.video.addEventListener("timeupdate", highlightNow);
+    $$("input[name=view]", box).forEach((r) => (r.onchange = () => { S.view = r.value; renderPlayer(); }));
+  }
+
+  // ---------------- lời thoại (điểm nhấn: 2 làn + vạch đồng bộ)
+  async function loadSegments() {
+    try { S.segs = await api(`/jobs/${id}/segments`); } catch { S.segs = []; }
+    $("#nLines", page).textContent = S.segs.length ? S.segs.length : "";
+    $("#nSpk", page).textContent = new Set(S.segs.map((s) => s.spk)).size || "";
+    renderLines();
+  }
+
+  function syncInfo(s) {
+    if (!s.parts.length) return { label: "", cls: "" };
+    if (s.sync === "ok") return { label: "Khớp", cls: "" };
+    const over = s.parts.some((p) => (p.overflow || 0) > 0.2);
+    return { label: over ? "Dài hơn gốc" : "Ngắn hơn gốc", cls: "review" };
+  }
+
+  function lane(s) {
+    if (!s.parts.length) return "";
+    const total = s.parts.reduce((a, p) => a + (p.target || 0.5), 0);
+    return `<div class="lane" aria-hidden="true">${s.parts.map((p) => {
+      const fill = p.fill ?? 0, over = (p.overflow || 0) > 0.2, short = fill < 0.7;
+      return `<span class="part ${over ? "over" : short ? "short" : ""}" style="width:${((p.target || 0.5) / total) * 100}%"><b style="width:${Math.min(fill, 1) * 100}%"></b></span>`;
+    }).join("")}</div>`;
+  }
+
+  function renderLines() {
+    const box = $("#tab-lines", page);
+    if (!S.segs.length) {
+      const running = S.job.status === "running" || S.job.status === "queued";
+      box.innerHTML = `<div class="empty">${running ? "Lời thoại sẽ hiện ở đây sau bước Dịch." : "Chưa có lời thoại. Bấm Chạy tiếp để dịch."}</div>`;
+      return;
+    }
+    const review = S.segs.filter((s) => s.sync === "review").length;
+    const filter = S.filter || "all";
+    const list = filter === "review" ? S.segs.filter((s) => s.sync === "review") : S.segs;
+    box.innerHTML = `
+      <div class="toolbar">
+        <div class="segmented" role="radiogroup" aria-label="Lọc câu">
+          <label><input type="radio" name="flt" value="all" ${filter === "all" ? "checked" : ""}>Tất cả ${S.segs.length}</label>
+          <label><input type="radio" name="flt" value="review" ${filter === "review" ? "checked" : ""} ${review ? "" : "disabled"}>Cần xem ${review}</label>
+        </div>
+        <div class="legend"><span><i style="background:var(--orig)"></i>Lúc người gốc nói</span><span><i style="background:var(--vi)"></i>Giọng Việt lấp được</span>
+          <label class="switch" style="font-size:13px"><input type="checkbox" id="followChk" ${S.follow ? "checked" : ""}>Cuộn theo video</label></div>
+      </div>
+      <div class="lines">${list.map((s) => {
+        const si = syncInfo(s);
+        const who = s.speaker || `Người ${s.spk + 1}`;
+        return `<div class="line ${S.edits[s.id] !== undefined ? "edited" : ""}" data-id="${s.id}" style="--spk:${spkColor(s.spk)}">
+          <div class="t"><button data-seek="${s.start}" aria-label="Phát từ ${fmtTime(s.start)}">${fmtTime(s.start)}</button><span class="who">${esc(who)}</span></div>
+          <div class="zh-line" lang="zh">${esc(s.zh)}</div>
+          <textarea class="vi-line" rows="1" lang="vi" aria-label="Câu tiếng Việt lúc ${fmtTime(s.start)}">${esc(S.edits[s.id] ?? s.vi)}</textarea>
+          <div class="sync">${lane(s)}<span class="sync-label ${si.cls}">${si.label}</span>
+            ${s.parts.some((p) => p.wav) ? `<button class="play" data-play="${s.id}" aria-label="Nghe giọng Việt câu này">${ICON.play}</button>` : ""}</div>
+        </div>`;
+      }).join("")}</div>
+      <div id="savebar"></div>`;
+
+    $$("input[name=flt]", box).forEach((r) => (r.onchange = () => { S.filter = r.value; renderLines(); }));
+    $("#followChk", box).onchange = (e) => (S.follow = e.target.checked);
+    $$(".vi-line", box).forEach((ta) => {
+      autosize(ta);
+      ta.oninput = () => {
+        autosize(ta);
+        const lineEl = ta.closest(".line"), sid = Number(lineEl.dataset.id);
+        const orig = S.segs.find((x) => x.id === sid).vi;
+        if (ta.value.trim() === orig) delete S.edits[sid]; else S.edits[sid] = ta.value;
+        lineEl.classList.toggle("edited", S.edits[sid] !== undefined);
+        renderSavebar();
+      };
+    });
+    $$("[data-seek]", box).forEach((b) => (b.onclick = () => {
+      if (!S.video) return;
+      S.video.currentTime = Number(b.dataset.seek); S.video.play();
+    }));
+    $$("[data-play]", box).forEach((b) => (b.onclick = () => playLine(Number(b.dataset.play), b)));
+    renderSavebar();
+  }
+
+  function autosize(ta) { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + 2 + "px"; }
+
+  let audio = null;
+  function playLine(sid, btn) {
+    if (audio) { audio.pause(); $$(".play").forEach((b) => (b.innerHTML = ICON.play)); if (audio._sid === sid) { audio = null; return; } }
+    const parts = S.segs.find((x) => x.id === sid).parts.filter((p) => p.wav);
+    let i = 0;
+    const next = () => {
+      if (i >= parts.length) { btn.innerHTML = ICON.play; audio = null; return; }
+      audio = new Audio(`/api/jobs/${id}/file/tts/${parts[i++].wav}`);
+      audio._sid = sid;
+      audio.onended = next;
+      audio.play();
+    };
+    btn.innerHTML = ICON.stop;
+    next();
+  }
+  onCleanup(() => audio && audio.pause());
+
+  function highlightNow() {
+    if (!S.video || !S.segs.length) return;
+    const t = S.video.currentTime;
+    const cur = S.segs.find((s) => t >= s.start && t < s.end + 0.15);
+    $$(".line.now", page).forEach((n) => n.classList.remove("now"));
+    if (!cur) return;
+    const row = $(`.line[data-id="${cur.id}"]`, page);
+    if (!row) return;
+    row.classList.add("now");
+    const editing = document.activeElement?.classList.contains("vi-line");
+    if (S.follow && !editing && !S.video.paused) {
+      const r = row.getBoundingClientRect();
+      if (r.top < 90 || r.bottom > innerHeight - 90) row.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    }
+  }
+
+  function renderSavebar() {
+    const box = $("#savebar", page);
+    if (!box) return;
+    const n = Object.keys(S.edits).length;
+    if (!n) { box.innerHTML = ""; return; }
+    box.innerHTML = `<div class="savebar"><span><b>${n} câu đã sửa.</b> Lưu để đọc lại các câu này và xuất video mới.</span>
+      <span><button class="btn ghost" id="discard">Bỏ sửa</button> <button class="btn primary" id="saveRebuild">Lưu và làm lại video</button></span></div>`;
+    $("#discard", box).onclick = () => { S.edits = {}; renderLines(); };
+    $("#saveRebuild", box).onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        await api(`/jobs/${id}/segments`, { method: "PUT", body: S.edits });
+        S.edits = {};
+        await api(`/jobs/${id}/run`, { body: { mode: "rebuild" } });
+        toast("Đã lưu, đang làm lại video");
+        window.scrollTo({ top: 0 });
+        await reloadJob();
+      } catch (err) { e.target.disabled = false; toast(err.message, true); }
+    };
+  }
+  const beforeUnload = (e) => { if (Object.keys(S.edits).length) { e.preventDefault(); e.returnValue = ""; } };
+  window.addEventListener("beforeunload", beforeUnload);
+  onCleanup(() => window.removeEventListener("beforeunload", beforeUnload));
+
+  // ---------------- người nói
+  async function renderSpeakers() {
+    const box = $("#tab-speakers", page);
+    let sp = [];
+    try { sp = await api(`/jobs/${id}/speakers`); } catch { /* chưa có */ }
+    if (!sp.length) { box.innerHTML = `<div class="empty">Danh sách người nói sẽ hiện sau bước Nghe.</div>`; return; }
+    const opts = (k) => `<option value="">Giọng riêng</option>` + sp.filter((x) => x.spk !== k).map((x) =>
+      `<option value="${x.spk}">Cùng người với ${esc(x.name || `Người ${x.spk + 1}`)}</option>`).join("");
+    box.innerHTML = `<p class="muted" style="margin-bottom:12px">Nghe giọng mẫu của từng người. Máy tách nhầm một người thành hai thì chọn “Cùng người với…”.</p>
+      <div class="speakers">${sp.map((x) => `
+        <div class="spk-row" style="--spk:${spkColor(x.spk)}">
+          <span class="sw" aria-hidden="true"></span>
+          <input type="text" data-name="${x.spk}" value="${esc(x.name)}" placeholder="Người ${x.spk + 1}" aria-label="Tên người nói ${x.spk + 1}">
+          <span class="muted">${x.lines} câu</span>
+          <select data-merge="${x.spk}" aria-label="Gộp người nói ${x.spk + 1}">${opts(x.spk)}</select>
+          ${x.sample ? `<button class="play" data-sample="${x.spk}" aria-label="Nghe giọng mẫu">${ICON.play}</button>` : "<span></span>"}
+        </div>`).join("")}</div>
+      <div class="form-foot" style="margin-top:14px">
+        <button class="btn" id="spkSave">Lưu tên</button>
+        <button class="btn dark" id="spkRedo">Lưu và làm lại giọng</button>
+        <span class="muted">Làm lại giọng sẽ tạo lại giọng mẫu rồi xuất video mới.</span>
+      </div>`;
+    sp.forEach((x) => { if (x.merged_into != null) $(`[data-merge="${x.spk}"]`, box).value = String(x.merged_into); });
+    let sAudio = null;
+    $$("[data-sample]", box).forEach((b) => (b.onclick = () => {
+      if (sAudio) { sAudio.pause(); $$("[data-sample]", box).forEach((x) => (x.innerHTML = ICON.play)); if (sAudio._k === b.dataset.sample) { sAudio = null; return; } }
+      sAudio = new Audio(`/api/jobs/${id}/file/voices/spk${b.dataset.sample}.wav`);
+      sAudio._k = b.dataset.sample;
+      sAudio.onended = () => { b.innerHTML = ICON.play; sAudio = null; };
+      b.innerHTML = ICON.stop; sAudio.play();
+    }));
+    onCleanup(() => sAudio && sAudio.pause());
+    const collect = () => ({
+      names: Object.fromEntries($$("[data-name]", box).map((i) => [i.dataset.name, i.value.trim()])),
+      merge: Object.fromEntries($$("[data-merge]", box).filter((s) => s.value !== "").map((s) => [s.dataset.merge, Number(s.value)])),
+    });
+    $("#spkSave", box).onclick = async () => {
+      await api(`/jobs/${id}/speakers`, { method: "PUT", body: collect() });
+      toast("Đã lưu tên người nói");
+      loadSegments();
+    };
+    $("#spkRedo", box).onclick = async () => {
+      if (!confirm("Tạo lại giọng mẫu và xuất video mới? Mất vài phút.")) return;
+      await api(`/jobs/${id}/speakers`, { method: "PUT", body: collect() });
+      store.set(`dd-chain-${id}`, "rebuild");          // làm giọng mẫu xong → tự làm lại video
+      runMode("voices");
+    };
+  }
+
+  // ---------------- chi tiết kỹ thuật
+  function renderTech() {
+    const box = $("#tab-tech", page);
+    const o = S.job.options || {};
+    const sync = S.job.sync;
+    box.innerHTML = `<div class="panel section">
+        <h3>Thông số</h3>
+        <p class="muted">Giọng: ${esc(TTS_NAME[o.tts] || o.tts || "—")}. Kiểu: ${o.mode === "dub" ? "lồng tiếng" : "thuyết minh"}.
+          Phụ đề: ${o.burn_subs === false ? "không in" : "in vào video"}.
+          ${sync ? `Đồng bộ: ${sync.ok}/${sync.parts} đoạn khớp.` : ""} Thư mục: jobs/${esc(id)}</p>
+      </div>
+      <h3 style="margin:18px 0 8px">Nhật ký</h3>
+      <pre class="log" id="log">${S.logLines.length ? esc(S.logLines.join("\n")) : "Đang tải nhật ký…"}</pre>`;
+    const lg = $("#log", box); lg.scrollTop = lg.scrollHeight;
+    if (!S.logLines.length) {
+      api(`/jobs/${id}/log`).then((r) => {
+        lg.textContent = r.text || "Chưa có nhật ký. Nhật ký được ghi từ lần chạy tiếp theo.";
+        lg.scrollTop = lg.scrollHeight;
+      }).catch(() => (lg.textContent = "Không đọc được nhật ký."));
+    }
+  }
+
+  // ---------------- tải & theo dõi
+  async function reloadJob() {
+    S.job = await api(`/jobs/${id}`);
+    renderHead(); renderProgress();
+    const t = S.job.task || (S.job.last_task ? { id: S.job.last_task } : null);
+    if (t && (S.job.status === "running" || S.job.status === "queued")) watch(t.id);
+  }
+
+  let watching = null;
+  function watch(taskId) {
+    if (watching === taskId) return;
+    watching = taskId;
+    S.logLines = [];
+    let gotLines = false;
+    follow(taskId, {
+      onState: (st) => {
+        S.job.task = st; S.job.status = st.status;
+        renderProgress();
+        if (!gotLines && st.done_steps.includes("4")) { gotLines = true; loadSegments(); }
+        if (st.done_steps.includes("1") && !S.video && !S.job.has_output) renderPlayer();
+      },
+      onLog: (lines) => {
+        S.logLines.push(...lines);
+        const lg = $("#log", page);
+        if (lg) { lg.textContent = S.logLines.join("\n"); lg.scrollTop = lg.scrollHeight; }
+      },
+      onEnd: async () => {
+        watching = null;
+        S.job = await api(`/jobs/${id}`);
+        const chain = store.get(`dd-chain-${id}`, null);
+        if (chain && S.job.status === "done") {
+          store.set(`dd-chain-${id}`, null);
+          await api(`/jobs/${id}/run`, { body: { mode: chain } });
+          return reloadJob();
+        }
+        if (S.job.status === "done") { toast("Xong! Video tiếng Việt đã sẵn sàng."); S.view = "vi"; }
+        renderHead(); renderProgress(); renderPlayer(); loadSegments(); loadStatus();
+      },
+    });
+  }
+
+  renderHead(); renderProgress(); renderPlayer(); await loadSegments();
+  if (job.task) watch(job.task.id);
+  else if (job.last_task) {        // xem lại nhật ký lần chạy gần nhất
+    fetch(`/api/tasks/${job.last_task}`).then((r) => r.ok && follow(job.last_task, { onLog: (l) => S.logLines.push(...l) }));
+  }
+}
+
+// ================================================================== THÀNH PHẦN
+async function viewAddons(main) {
+  document.title = "Thành phần · Douyin Dub";
+  const st = await loadStatus();
+  const a = st.addons;
+  const row = (key, name, desc, meta, installed, extra = "") => `
+    <div class="addon" data-key="${key}">
+      <div><h3>${name} ${installed === true ? '<span class="badge ok">Đã có</span>' : installed === false ? '<span class="badge">Chưa có</span>' : ""}</h3>
+        <p>${desc}</p>${meta ? `<span class="meta">${meta}</span>` : ""}</div>
+      <div class="act">${extra}<button class="btn ${installed ? "" : "dark"}" data-install="${key}">${installed ? "Cài lại" : "Cài"}</button></div>
+    </div>`;
+  const page = el(`<div class="page">
+    <div class="page-head"><div><h1>Thành phần</h1><p class="lead">Phần mềm cài thêm khi cần. Bản cơ bản đã đủ để dịch với giọng có sẵn.</p></div>
+      <button class="btn" data-install="check">Kiểm tra máy</button></div>
+    <div class="addons">
+      ${row("models", "Model nhận dạng và tách giọng", "Tải trước để lần dịch đầu tiên không phải chờ tải.", "Khoảng 2 GB", null).replace('data-install="models">Cài', 'data-install="models">Tải')}
+      ${row("claude_code", "Claude Code", "Để dịch bằng gói Claude Pro hoặc Max của bạn, không cần API key. Cài xong cần đăng nhập 1 lần.",
+        "Mở PowerShell, gõ claude để đăng nhập", a.claude_code)}
+      ${row("seedvc", "Seed-VC", "Đổi giọng đọc thành giọng của chính người trong video. Chạy trên GPU, không tốn phí.", "Khoảng 5 GB, cần GPU từ 6 GB", a.seedvc)}
+      ${row("vieneu", "VieNeu", "Clone giọng tiếng Việt từ giọng mẫu. Một lựa chọn khác cho giọng giống người gốc.", "Khoảng 1 GB", a.vieneu)}
+      ${row("ollama", "Ollama", "Dịch bằng AI chạy ngay trên máy bạn, không cần API key, không tốn phí.",
+        a.ollama ? `Đang chạy. Model: ${a.ollama_models.join(", ") || "chưa có"}` : "Cài xong mở ứng dụng Ollama", a.ollama,
+        `<select id="omodel" aria-label="Model dịch"><option value="qwen2.5:7b">qwen2.5:7b (GPU 8 GB)</option><option value="qwen2.5:14b" selected>qwen2.5:14b (GPU 12 GB)</option><option value="qwen2.5:32b">qwen2.5:32b (GPU 24 GB)</option></select>
+         <button class="btn" data-install="ollama_model" ${a.ollama ? "" : "disabled"}>Tải model</button>`)}
+      ${row("ytdlp", "Trình tải video", "Cập nhật khi tải từ link Douyin hoặc Bilibili bị lỗi. Các trang này hay đổi cách chặn.", "", null).replace('data-install="ytdlp">Cài', 'data-install="ytdlp">Cập nhật')}
+    </div>
+    <div id="checkLog"></div>
+  </div>`);
+  main.append(page);
+
+  $$("[data-install]", page).forEach((b) => (b.onclick = async () => {
+    const key = b.dataset.install;
+    const body = key === "ollama_model" ? { model: $("#omodel", page).value } : {};
+    b.disabled = true;
+    const host = key === "check" ? $("#checkLog", page) : b.closest(".addon");
+    let pre = $(".log", host);
+    if (!pre) { pre = el(`<pre class="log" aria-live="polite"></pre>`); if (key === "check") pre.style.marginTop = "18px"; host.append(pre); }
+    pre.textContent = "";
+    try {
+      const r = await api(`/addons/${key}`, { body });
+      follow(r.task, {
+        onLog: (lines) => { pre.textContent += lines.join("\n") + "\n"; pre.scrollTop = pre.scrollHeight; },
+        onEnd: async () => {
+          b.disabled = false;
+          const s = await api(`/tasks/${r.task}`);
+          toast(s.status === "done" ? `${s.title}: xong` : `${s.title}: có lỗi, xem nhật ký`, s.status !== "done");
+          if (key !== "check" && s.status === "done") { runCleanups(); main.innerHTML = ""; viewAddons(main); }
+        },
+      });
+    } catch (e) { b.disabled = false; toast(e.message, true); }
+  }));
+}
+
+// ================================================================== CÀI ĐẶT
+async function viewSettings(main) {
+  document.title = "Cài đặt · Douyin Dub";
+  const s = await api("/settings");
+  const prov = s.LLM_PROVIDER || "anthropic";
+  const keyField = (k, label, help) => `<label class="field">${label}<span class="help">${help}</span>
+      <div class="key-row"><input type="password" name="${k}" autocomplete="off" placeholder="${s[k].set ? `Đã lưu (${esc(s[k].hint)}). Nhập để thay` : "Dán key vào đây"}">
+      <button type="button" class="btn" data-reveal="${k}">Hiện</button></div></label>`;
+  const page = el(`<div class="page"><div class="page-head"><h1>Cài đặt</h1></div>
+    <form class="form" id="f">
+      <section class="panel section"><h2>Dịch lời thoại</h2><p>AI dùng để dịch và soát bản dịch.</p>
+        <div class="choice-grid">
+          <label class="choice"><input type="radio" name="LLM_PROVIDER" value="claude_code" ${prov === "claude_code" ? "checked" : ""}><b>Claude Pro / Max</b><span>Dùng gói Claude bạn đang trả, không cần API key</span></label>
+          <label class="choice"><input type="radio" name="LLM_PROVIDER" value="anthropic" ${prov === "anthropic" ? "checked" : ""}><b>Claude API</b><span>Trả theo lượng dùng, cần API key</span></label>
+          <label class="choice"><input type="radio" name="LLM_PROVIDER" value="openai" ${prov === "openai" ? "checked" : ""}><b>GPT</b><span>Cần API key OpenAI</span></label>
+          <label class="choice"><input type="radio" name="LLM_PROVIDER" value="ollama" ${prov === "ollama" ? "checked" : ""}><b>Ollama</b><span>Miễn phí, chạy trên máy bạn</span></label>
+        </div>
+        <div data-for="claude_code" class="group">
+          <p class="muted">Dịch qua Claude Code, đi kèm gói Pro. Tính vào hạn mức của gói (giới hạn theo 5 giờ và theo tuần), một video vài phút chỉ dùng vài lượt.</p>
+          <ol class="muted" style="margin:0;padding-left:20px;display:grid;gap:4px">
+            <li>Vào mục <a href="#/addons">Thành phần</a>, bấm Cài ở dòng Claude Code.</li>
+            <li>Mở PowerShell, gõ <b>claude</b> rồi Enter, chọn đăng nhập bằng tài khoản Claude của bạn.</li>
+            <li>Quay lại đây bấm Kiểm tra kết nối.</li>
+          </ol>
+          <div class="form-foot"><button type="button" class="btn" id="ccCheck">Kiểm tra kết nối</button><span class="muted" id="ccState"></span></div>
+        </div>
+        <div data-for="anthropic">${keyField("ANTHROPIC_API_KEY", "API key Claude", "Lấy ở console.anthropic.com, mục API Keys.")}</div>
+        <div data-for="openai">${keyField("OPENAI_API_KEY", "API key OpenAI", "Lấy ở platform.openai.com, mục API keys.")}</div>
+        <div data-for="ollama"><label class="field">Model Ollama<span class="help">Tải model ở mục Thành phần.</span>
+          <input type="text" name="OLLAMA_MODEL" value="${esc(s.OLLAMA_MODEL || "qwen2.5:14b")}"></label></div>
+        <label class="field" data-for="anthropic openai claude_code">Tên model<span class="help">Để trống để dùng model mặc định.</span>
+          <input type="text" name="LLM_MODEL" value="${esc(s.LLM_MODEL || "")}"></label>
+      </section>
+      <section class="panel section"><h2>Giọng ElevenLabs</h2><p>Chỉ cần khi chọn giọng ElevenLabs.</p>
+        ${keyField("ELEVENLABS_API_KEY", "API key ElevenLabs", "Lấy ở elevenlabs.io, mục Developers.")}
+      </section>
+      <section class="panel section" id="tg"><h2>Thông báo Telegram</h2><p>Nhắn bạn khi video xử lý xong hoặc bị lỗi, kèm video nếu dưới 50MB.</p>
+        <ol class="muted" style="margin:0;padding-left:20px;display:grid;gap:4px">
+          <li>Trên Telegram, nhắn <b>@BotFather</b> lệnh <b>/newbot</b>, đặt tên, copy token nó gửi.</li>
+          <li>Dán token vào ô dưới, bấm Kết nối.</li>
+          <li>Mở bot vừa tạo, bấm <b>Start</b>, rồi bấm Kết nối lần nữa.</li>
+        </ol>
+        ${keyField("TELEGRAM_BOT_TOKEN", "Token bot", "Dạng 123456789:AAH... lấy từ @BotFather.")}
+        <label class="field">Proxy<span class="help">Mạng VNPT, Viettel đang chặn Telegram. Bật VPN cho cả máy, hoặc nhập proxy, ví dụ socks5://127.0.0.1:1080 hoặc http://127.0.0.1:7890.</span>
+          <input type="text" name="TELEGRAM_PROXY" value="${esc(s.TELEGRAM_PROXY || "")}" placeholder="Để trống nếu đã bật VPN"></label>
+        <label class="switch"><input type="checkbox" id="tgVideo" ${s.TELEGRAM_SEND_VIDEO !== "0" ? "checked" : ""}>Gửi kèm video thành phẩm</label>
+        <label class="switch"><input type="checkbox" id="tgOn" ${s.TELEGRAM_ENABLED !== "0" ? "checked" : ""}>Bật thông báo</label>
+        <div class="form-foot"><button type="button" class="btn" id="tgConnect">Kết nối</button>
+          <button type="button" class="btn" id="tgTest" ${s.TELEGRAM_CHAT_ID ? "" : "disabled"}>Gửi thử</button>
+          <span class="muted" id="tgState">${s.TELEGRAM_CHAT_ID ? "Đã kết nối." : ""}</span></div>
+      </section>
+      <section class="panel section"><h2>Thiết bị</h2>
+        <label class="field">Chạy model trên<select name="DEVICE">
+          <option value="" ${!s.DEVICE ? "selected" : ""}>Tự chọn (GPU nếu có)</option>
+          <option value="cpu" ${s.DEVICE === "cpu" ? "selected" : ""}>CPU (chậm, dùng khi GPU báo hết bộ nhớ)</option></select></label>
+      </section>
+      <div class="form-foot"><button class="btn primary" type="submit">Lưu cài đặt</button><span class="muted" id="saved"></span></div>
+    </form></div>`);
+  main.append(page);
+  const f = $("#f", page);
+  const showFor = () => {
+    const v = $("input[name=LLM_PROVIDER]:checked", f).value;
+    $$("[data-for]", f).forEach((n) => (n.hidden = !n.dataset.for.split(" ").includes(v)));
+  };
+  $$("input[name=LLM_PROVIDER]", f).forEach((r) => (r.onchange = showFor));
+  showFor();
+  $$("[data-reveal]", f).forEach((b) => (b.onclick = () => {
+    const i = $(`input[name=${b.dataset.reveal}]`, f);
+    i.type = i.type === "password" ? "text" : "password";
+    b.textContent = i.type === "password" ? "Hiện" : "Ẩn";
+  }));
+  const cc = $("#ccCheck", f);
+  if (cc) cc.onclick = async () => {
+    const out = $("#ccState", f);
+    cc.disabled = true; out.textContent = "Đang thử gọi Claude…";
+    try {
+      await api("/settings", { method: "PUT", body: { LLM_PROVIDER: "claude_code" } });
+      const r = await api("/llm/check", { method: "POST" });
+      out.textContent = r.ready ? "Kết nối được. Đã lưu." : r.hint;
+      out.style.color = r.ready ? "var(--ok)" : "var(--err)";
+      loadStatus();
+    } catch (err) { out.textContent = err.message; }
+    cc.disabled = false;
+  };
+  const tgOut = (msg, ok) => { const o = $("#tgState", f); o.textContent = msg; o.style.color = ok ? "var(--ok)" : "var(--err)"; };
+  $("#tgConnect", f).onclick = async (ev) => {
+    const b = ev.currentTarget; b.disabled = true; tgOut("Đang kết nối…", true);
+    try {
+      const r = await api("/telegram/connect", { method: "POST",
+        body: { token: $("input[name=TELEGRAM_BOT_TOKEN]", f).value, proxy: $("input[name=TELEGRAM_PROXY]", f).value } });
+      if (!r.ok) tgOut(r.error, false);
+      else if (!r.chat) tgOut(`Token đúng (@${r.bot}). Giờ mở t.me/${r.bot}, bấm Start rồi bấm Kết nối lần nữa.`, true);
+      else { tgOut(`Đã kết nối @${r.bot}${r.chat.name ? ` với ${r.chat.name}` : ""}.`, true); $("#tgTest", f).disabled = false; }
+    } catch (err) { tgOut(err.message, false); }
+    b.disabled = false;
+  };
+  $("#tgTest", f).onclick = async (ev) => {
+    const b = ev.currentTarget; b.disabled = true;
+    try { const r = await api("/telegram/test", { method: "POST", body: {} }); tgOut(r.ok ? "Đã gửi. Xem Telegram nhé." : r.error, r.ok); }
+    catch (err) { tgOut(err.message, false); }
+    b.disabled = false;
+  };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(f));
+    body.TELEGRAM_SEND_VIDEO = $("#tgVideo", f).checked ? "1" : "0";
+    body.TELEGRAM_ENABLED = $("#tgOn", f).checked ? "1" : "0";
+    try {
+      const r = await api("/settings", { method: "PUT", body });
+      toast(r.llm.ready ? "Đã lưu cài đặt" : `Đã lưu. ${r.llm.hint}`, !r.llm.ready);
+      $$("input[type=password]", f).forEach((i) => (i.value = ""));
+      await loadStatus();
+      runCleanups(); main.innerHTML = ""; viewSettings(main);
+    } catch (err) { toast(err.message, true); }
+  };
+}
+
+// ------------------------------------------------------------------ khởi động
+loadStatus();
+setInterval(loadStatus, 15000);
+router();
