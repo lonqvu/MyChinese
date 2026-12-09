@@ -4,10 +4,12 @@
 # Tuy chon:  -WithSeedVC   (cai them Seed-VC, ~5GB)
 #            -Cuda cu126   (driver NVIDIA cu)
 #            -SkipModels   (khong tai san model)
+#            -ToolsOnly    (chi cai ffmpeg + uv vao thu muc tools roi dung)
 param(
     [string]$Cuda = "cu128",
     [switch]$WithSeedVC,
-    [switch]$SkipModels
+    [switch]$SkipModels,
+    [switch]$ToolsOnly
 )
 Set-Location -LiteralPath $PSScriptRoot
 
@@ -21,7 +23,15 @@ $env:TORCH_HOME            = Join-Path $cache "torch"
 $env:XDG_CACHE_HOME        = Join-Path $cache "misc"
 $env:PIP_CACHE_DIR         = Join-Path $cache "pip"
 $env:UV_PYTHON_PREFERENCE  = "only-managed"
+$env:OLLAMA_MODELS         = Join-Path $cache "ollama"
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
+# File tam cung nam trong app (TEMP mac dinh o o C -> day o C khi tai model)
+$tmp = Join-Path $cache "tmp"
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$env:TEMP = $tmp; $env:TMP = $tmp
+# ffmpeg, uv, Ollama ban rieng cua app
+$tools = Join-Path $PSScriptRoot "tools"
+New-Item -ItemType Directory -Force -Path $tools | Out-Null
 
 function Say($msg, $color = "Cyan") { Write-Host $msg -ForegroundColor $color }
 function Fail($msg) { Write-Host ""; Write-Host $msg -ForegroundColor Red; exit 1 }
@@ -30,29 +40,44 @@ function Refresh-Path {
                 [Environment]::GetEnvironmentVariable("Path", "User") + ";" +
                 "$env:USERPROFILE\.local\bin;$env:LOCALAPPDATA\Microsoft\WinGet\Links"
 }
-function Ensure($cmd, $wingetId) {
-    if (Get-Command $cmd -ErrorAction SilentlyContinue) { return }
-    Say "  Dang cai $cmd ..." "DarkGray"
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install -e --id $wingetId --silent --accept-source-agreements --accept-package-agreements | Out-Host
-    }
-    Refresh-Path
+function Prepend-Tools {
+    $env:Path = "$tools\ffmpeg\bin;$tools\uv;$tools\uv\bin;$tools\ollama;" + $env:Path
+}
+function Get-File($url, $out) {
+    $ProgressPreference = "SilentlyContinue"      # tat thanh tien do: Invoke-WebRequest nhanh hon nhieu
+    Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+}
+function Install-Uv {
+    if ((Test-Path "$tools\uv\uv.exe") -or (Test-Path "$tools\uv\bin\uv.exe")) { return }
+    Say "  Tai uv vao $tools\uv ..." "DarkGray"
+    $env:UV_INSTALL_DIR = "$tools\uv"; $env:UV_NO_MODIFY_PATH = "1"
+    powershell -ExecutionPolicy Bypass -NoProfile -Command "irm https://astral.sh/uv/install.ps1 | iex" | Out-Host
+}
+function Install-Ffmpeg {
+    if (Test-Path "$tools\ffmpeg\bin\ffmpeg.exe") { return }
+    Say "  Tai ffmpeg vao $tools\ffmpeg (~100MB) ..." "DarkGray"
+    $zip = Join-Path $tmp "ffmpeg.zip"; $x = Join-Path $tmp "ffmpeg_x"
+    try { Get-File "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" $zip }
+    catch { Get-File "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" $zip }
+    if (Test-Path $x) { Remove-Item $x -Recurse -Force }
+    Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
+    $inner = Get-ChildItem -LiteralPath $x -Directory | Select-Object -First 1
+    if (Test-Path "$tools\ffmpeg") { Remove-Item "$tools\ffmpeg" -Recurse -Force }
+    Move-Item -LiteralPath $inner.FullName -Destination "$tools\ffmpeg"
+    Remove-Item $zip, $x -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# ---------------------------------------------------------------- 1. cong cu he thong
-Say "[1/4] Kiem tra cong cu (uv, ffmpeg)"
+# ---------------------------------------------------------------- 1. cong cu (cai vao thu muc tools, khong vao o C)
+Say "[1/4] Kiem tra cong cu (uv, ffmpeg) trong $tools"
 Refresh-Path
-Ensure uv "astral-sh.uv"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    Say "  Cai uv bang trinh cai chinh thuc ..." "DarkGray"
-    powershell -ExecutionPolicy Bypass -NoProfile -Command "irm https://astral.sh/uv/install.ps1 | iex" | Out-Host
-    Refresh-Path
-}
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Fail "Khong cai duoc uv. Khoi dong lai may roi chay lai DouyinDub.bat." }
-Ensure ffmpeg "Gyan.FFmpeg"
-if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-    Fail "Chua co ffmpeg. Mo PowerShell chay:  winget install Gyan.FFmpeg   roi chay lai DouyinDub.bat"
-}
+Install-Uv
+Install-Ffmpeg
+Prepend-Tools
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Fail "Khong tai duoc uv. Kiem tra mang roi chay lai." }
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { Fail "Khong tai duoc ffmpeg. Kiem tra mang roi chay lai." }
+Say ("  uv:     " + (Get-Command uv).Source) "DarkGray"
+Say ("  ffmpeg: " + (Get-Command ffmpeg).Source) "DarkGray"
+if ($ToolsOnly) { exit 0 }
 if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
     Say "  Canh bao: khong thay driver NVIDIA (nvidia-smi). Van cai duoc nhung se chay CPU, rat cham." "Yellow"
 }

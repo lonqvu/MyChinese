@@ -18,7 +18,7 @@ Ví dụ:
   python douyin_dub.py video.mp4 --out jobs/test01
   python douyin_dub.py "https://www.douyin.com/video/xxx" --cookies-from-browser chrome --burn-subs
 """
-import portable  # noqa: F401  (model + cache nằm trong thư mục app)
+import portable  # model, cache, file tạm, ffmpeg nằm trong thư mục app
 import prompt_store
 import argparse
 import asyncio
@@ -1558,6 +1558,11 @@ def main():
         "package":   lambda f: step_package(wd, f),
     }
     log_environment(a)
+    free = portable.disk_free_gb(wd)
+    print(f"ℹ Ổ chứa dự án còn trống {free:.1f} GB · file tạm: {portable.TMP}", flush=True)
+    if free < 3:
+        raise SystemExit(f"✖ Ổ đĩa chứa app chỉ còn {free:.1f} GB trống (cần ít nhất 3 GB để tải model và xử lý video). "
+                         "Dọn bớt rồi chạy lại.")
 
     def run_steps(names: list[str], force: bool) -> list:
         """Chạy lần lượt; mỗi bước ghi ✓ + thời gian, lỗi thì ghi ✖ + traceback đầy đủ rồi dừng."""

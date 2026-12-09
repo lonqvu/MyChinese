@@ -211,3 +211,16 @@ App phải đang mở trên máy thì bot mới trả lời.
 - Phần bắt AI trả JSON được app tự thêm vào cuối → sửa prompt thoải mái không làm hỏng việc đọc kết quả.
 - **Văn phong** (Tự nhiên, Thuyết minh phim, Hài hước GenZ, Kiếm hiệp, Review, Thiếu nhi + tự thêm) và
   **Ghi chú cho AI** chọn khi thêm video. Trên Telegram: gõ kèm link, vd `link hài hước genz, mèo xưng tui`.
+
+### Mọi thứ nằm trong thư mục app (không dùng ổ C)
+
+| Thứ | Ở đâu |
+|---|---|
+| Python, thư viện | `.venv`, `cache\uv`, `cache\python` |
+| Model AI | `cache\modelscope`, `cache\huggingface`, `cache\torch`, `cache\ollama` |
+| **File tạm** | `cache\tmp` (tự dọn file cũ hơn 1 ngày khi mở app) |
+| ffmpeg, uv, Ollama | `tools\ffmpeg`, `tools\uv`, `tools\ollama` |
+
+Vẫn ở ổ C (cài chung cho cả máy): Claude Code, Node.js, Codex CLI.
+Máy đã cài bản cũ (ffmpeg/uv/Ollama trên ổ C, file tạm đầy ổ C): tắt app rồi chạy **`DonDepOC.bat`**.
+App kiểm tra dung lượng trống trước mỗi video và báo ở thanh bên trái khi ổ còn dưới 5 GB.

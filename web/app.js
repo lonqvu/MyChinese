@@ -75,7 +75,9 @@ async function loadStatus() {
     : g.torch_cuda === false ? `<span class="dot err"></span>${esc(g.name)}: PyTorch đang là bản CPU, chạy lại install.bat để dùng GPU`
     : `<span class="dot ok"></span>${esc(g.name)} · ${g.vram} GB`;
   const llm = STATUS.llm;
+  const low = (STATUS.disks || []).filter((d) => d.low);
   $("#machine").innerHTML = `
+    ${low.map((d) => `<div class="row"><span class="dot err"></span>Ổ ${esc(d.drive)} chỉ còn ${d.free_gb} GB trống${d.which === "system" ? ", chạy DonDepOC.bat để dọn" : ""}</div>`).join("")}
     <div class="row">${gpuRow}</div>
     <div class="row"><span class="dot ${llm.ready ? "ok" : llm.checking ? "warn" : "err"}"></span>Dịch bằng ${esc(llmName)}${llm.ready ? "" : llm.checking ? ": đang kiểm tra…" : ": chưa sẵn sàng"}</div>
     ${run ? `<div class="row"><span class="dot warn"></span>${run} video đang chạy</div>` : ""}`;

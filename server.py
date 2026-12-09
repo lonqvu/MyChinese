@@ -335,6 +335,14 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
     for pat, msg in rules:
         if re.search(pat, text, re.I):
             return msg
+    if re.search(r"No space left on device|Errno 28|There is not enough space on the disk|WinError 112", text):
+        m = re.search(r"(?:[A-Za-z]:\\[^\s'\"]+|/[^\s'\"]+)", text[text.find("Errno 28") - 300:] if "Errno 28" in text else "")
+        return ("Ổ đĩa đã đầy" + (f" ({m.group(0)[:3]})" if m and ":" in m.group(0)[:3] else "") +
+                ". Dọn bớt ổ đĩa (chạy DonDepOC.bat để dọn file tạm trên ổ C) rồi bấm Chạy tiếp.")
+    m = re.search(r"'([\w\-\+\.]+)' is not registered", text)
+    if m:                                       # FunASR: lỗi thật ở đây, danh sách import lỗi bên dưới thường không liên quan
+        return (f"FunASR không dựng được thành phần “{m.group(1)}”. Thường do phiên bản FunASR không khớp model "
+                "hoặc model tải dở. Xem Chi tiết lỗi (dòng ngay dưới “is not registered”).")
     need = {"input.mp4": "Lấy video", "vocals.wav": "Tách giọng", "segments.zh.json": "Nhận dạng lời thoại",
             "segments.vi.json": "Dịch sang tiếng Việt", "manifest.json": "Đọc tiếng Việt", "vi.srt": "Tạo phụ đề",
             "final.wav": "Trộn âm thanh", "prosody.json": "Đo ngữ điệu"}
@@ -342,7 +350,11 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
     if m and m.group(1) in need:
         return (f"Thiếu kết quả của bước “{need[m.group(1)]}” nên bước {STEP_LABEL.get(step or '', '').lower()} chưa chạy được. "
                 "Bấm Chạy tiếp để làm các bước còn thiếu.")
-    m = re.search(r"No module named '?([\w\.]+)", text)
+    tb = text.split("Recorded import failures")[0]            # bỏ danh sách import lỗi không liên quan của FunASR
+    m = re.search(r"No module named '?([\w\.]+)", tb)
+    if m and m.group(1).split(".")[0] in ("funasr", "modelscope", "torch", "transformers"):
+        return (f"Thư viện {m.group(1).split('.')[0]} thiếu phần “{m.group(1)}” — thường do cài dở hoặc ổ đĩa đầy "
+                "lúc cài. Dọn ổ đĩa rồi chạy install.bat để cài lại.")
     if m:
         return f"Máy còn thiếu thành phần “{m.group(1)}”. Chạy install.bat để cài lại."
     where = STEP_LABEL.get(step or "", "xử lý").lower()
@@ -779,7 +791,31 @@ def _probe_loop():
 
 @app.on_event("startup")
 def _start_probe():
+    import portable
+    n = portable.clean_tmp()
+    if n:
+        print(f"Đã dọn {n} file tạm cũ trong {portable.TMP}")
     threading.Thread(target=_probe_loop, daemon=True, name="probe").start()
+
+
+def disks() -> list[dict]:
+    """Dung lượng trống của ổ chứa app và ổ C (Windows) — báo sớm trước khi đầy."""
+    import portable
+    out, seen = [], set()
+    for label, p in [("app", portable.ROOT), ("system", Path(os.environ.get("SystemDrive", "C:") + "\\") if os.name == "nt" else None)]:
+        if p is None:
+            continue
+        try:
+            u = shutil.disk_usage(p)
+        except OSError:
+            continue
+        drive = (p.drive or str(p))
+        if drive in seen:
+            continue
+        seen.add(drive)
+        out.append({"which": label, "drive": drive, "free_gb": round(u.free / 2**30, 1),
+                    "low": u.free < 5 * 2**30})
+    return out
 
 
 _CC = {"checked": 0, "state": (False, "")}
@@ -819,6 +855,7 @@ def status():
                    "ollama": ok, "ollama_models": models},
         "running": [t.state() for t in TASKS.values() if t.status in ("queued", "running")],
         "styles": {k: v["name"] for k, v in ps.styles().items()},
+        "disks": disks(),
     }
 
 

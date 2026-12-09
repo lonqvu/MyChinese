@@ -10,3 +10,4 @@ __pycache__/
 *.log
 publish_queue/
 prompts_custom/
+tools/

@@ -127,19 +127,31 @@ def ollama_status() -> tuple[bool, list[str]]:
 
 
 def install_ollama():
+    """Windows: cài Ollama vào <app>/tools/ollama (không vào ổ C), model ở <app>/cache/ollama."""
+    import portable
     models_dir = HERE / "cache" / "ollama"
     models_dir.mkdir(parents=True, exist_ok=True)
-    if IS_WIN:
-        # app Ollama đọc OLLAMA_MODELS từ biến môi trường người dùng → model tải về nằm trong thư mục app
-        subprocess.run(["setx", "OLLAMA_MODELS", str(models_dir)], capture_output=True)
-        yield f"Model Ollama sẽ lưu tại: {models_dir}"
-    if IS_WIN and shutil.which("winget"):
-        yield from run_stream(["winget", "install", "-e", "--id", "Ollama.Ollama", "--silent",
-                               "--accept-source-agreements", "--accept-package-agreements"])
-        yield "Cài xong: THOÁT hẳn Ollama (chuột phải biểu tượng con lạc đà ở khay hệ thống > Quit) rồi mở lại,"
-        yield "để Ollama nhận thư mục lưu model mới. Sau đó bấm Tải model."
-    else:
+    if not IS_WIN:
         yield "Tải và cài Ollama tại: https://ollama.com/download  (Linux: curl -fsSL https://ollama.com/install.sh | sh)"
+        return
+    subprocess.run(["setx", "OLLAMA_MODELS", str(models_dir)], capture_output=True)
+    target = portable.TOOLS / "ollama"
+    setup = portable.TMP / "OllamaSetup.exe"
+    yield "Tải bộ cài Ollama…"
+    import requests
+    with requests.get("https://ollama.com/download/OllamaSetup.exe", stream=True, timeout=60) as r:
+        r.raise_for_status()
+        with open(setup, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    yield f"Cài vào {target} (không dùng ổ C)…"
+    subprocess.run([str(setup), f"/DIR={target}", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], check=False)
+    setup.unlink(missing_ok=True)
+    if (target / "ollama.exe").exists():
+        yield f"✅ Ollama ở {target}, model lưu ở {models_dir}."
+        yield "Nếu Ollama đang chạy từ trước: thoát hẳn (chuột phải con lạc đà ở khay hệ thống > Quit) rồi mở lại."
+    else:
+        yield "❌ Chưa cài được. Thử tải tay https://ollama.com/download rồi chạy:  OllamaSetup.exe /DIR=\"" + str(target) + "\""
 
 
 def pull_ollama_model(model: str):
