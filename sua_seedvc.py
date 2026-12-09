@@ -6,7 +6,8 @@ Làm lại bao nhiêu lần cũng được: cái gì có rồi thì bỏ qua, th
 Các bước:
   1. Mã nguồn Seed-VC (tải từ GitHub nếu chưa có)
   2. Môi trường Python riêng seed-vc/.venv (Python 3.11)
-  3. torch 2.4.1 bản CUDA (2.4.0 lỗi fbgemm.dll trên Windows)
+  3. torch 2.7.1 bản CUDA 12.8 (cùng đời CUDA với app chính, chạy được cả card RTX 50xx;
+     2.4.0 lỗi fbgemm.dll, bản cu121 không có kernel cho card đời mới)
   4. Toàn bộ thư viện Seed-VC cần để đổi giọng (bỏ phần giao diện / đánh giá không dùng tới)
   5. Kiểm tra import + chạy đổi giọng thử 2 giây (lần đầu tự tải model ~1GB)
      Thiếu module nào → tự cài rồi thử lại (tối đa 8 lần)
@@ -32,8 +33,9 @@ except Exception:
 IS_WIN = platform.system() == "Windows"
 SV = HERE / "seed-vc"
 SPY = SV / (".venv/Scripts/python.exe" if IS_WIN else ".venv/bin/python")
-TORCH = ["torch==2.4.1", "torchvision==0.19.1", "torchaudio==2.4.1"]
-TORCH_INDEX = os.environ.get("SEEDVC_TORCH_INDEX", "https://download.pytorch.org/whl/cu121")
+TORCH_VER = "2.7.1"
+TORCH = [f"torch=={TORCH_VER}", "torchvision==0.22.1", f"torchaudio=={TORCH_VER}"]
+TORCH_INDEX = os.environ.get("SEEDVC_TORCH_INDEX", "https://download.pytorch.org/whl/cu128")
 # Seed-VC liệt kê cả gói cho giao diện web / app GUI / chấm điểm — đổi giọng không cần, lại hay lỗi khi cài trên Windows
 SKIP = {"torch", "torchvision", "torchaudio", "gradio", "freesimplegui", "sounddevice", "resemblyzer", "jiwer"}
 EXTRA = ["pyyaml", "matplotlib", "onnxruntime", "soundfile", "numpy==1.26.4"]   # code dùng nhưng requirements thiếu
@@ -110,24 +112,38 @@ def step_venv():
         raise SystemExit("Không tạo được môi trường Python 3.11 cho Seed-VC (xem log ở trên).")
 
 
+GPU_TEST = ("import torch; ok = torch.cuda.is_available()\n"
+            "if ok:\n"
+            "    x = torch.randn(64, device='cuda')\n"
+            "    (x * 1j).exp().abs().sum().item()   # phép số phức → bắt lỗi kernel không hợp card (jiterator/nvrtc)\n"
+            "    torch.stft(x.repeat(64), 32, return_complex=True).abs().sum().item()\n"
+            "print('@@', torch.__version__, ok, torch.cuda.get_device_name(0) if ok else '-')")
+
+
 def torch_version() -> str:
-    rc, out = run([SPY, "-c", "import torch; print('@@', torch.__version__, torch.cuda.is_available())"])
-    m = re.search(r"@@ (\S+) (\S+)", out)
-    return f"{m.group(1)} {m.group(2)}" if rc == 0 and m else ""
+    """'2.7.1+cu128 True <tên card>' nếu torch nạp được VÀ chạy được phép tính trên GPU; '' nếu hỏng."""
+    rc, out = run([SPY, "-c", GPU_TEST])
+    m = re.search(r"@@ (\S+) (\S+) (.*)", out)
+    return f"{m.group(1)} {m.group(2)} {m.group(3).strip()}" if rc == 0 and m else ""
 
 
 def step_torch(force=False):
     v = torch_version()
-    if v.startswith("2.4.1") and not force:
-        say(f"✓ torch {v.split()[0]} (GPU: {'có' if v.endswith('True') else 'KHÔNG'})")
+    if v.startswith(TORCH_VER) and not force:
+        say(f"✓ torch {gpu_line(v)}")
         return
-    say(f"… Cài torch 2.4.1 (đang có: {v or 'chưa có / hỏng'}) — tải ~2.5GB, chờ vài phút")
+    say(f"… Cài torch {TORCH_VER} CUDA 12.8 (đang có: {v.split()[0] if v else 'chưa có / hỏng'}) — tải ~3GB, chờ vài phút")
     rc, _ = pip_install(*TORCH, extra=["--index-url", TORCH_INDEX, "--reinstall"] if force or v else
                         ["--index-url", TORCH_INDEX])
     v = torch_version()
-    if not v.startswith("2.4.1"):
-        raise SystemExit("Cài torch 2.4.1 không thành công (xem log ở trên).")
-    say(f"✓ torch {v.split()[0]} (GPU: {'có' if v.endswith('True') else 'KHÔNG — sẽ chạy CPU, rất chậm'})")
+    if not v.startswith(TORCH_VER):
+        raise SystemExit(f"Cài torch {TORCH_VER} không thành công hoặc không chạy được trên GPU (xem log ở trên).")
+    say(f"✓ torch {gpu_line(v)}")
+
+
+def gpu_line(v: str) -> str:
+    ver, ok, name = (v.split(" ", 2) + ["", ""])[:3]
+    return f"{ver}, GPU: {name} — chạy thử OK" if ok == "True" else f"{ver}, KHÔNG thấy GPU → Seed-VC chạy CPU, rất chậm"
 
 
 def step_requirements():
@@ -193,7 +209,7 @@ def fix_from_error(out: str) -> bool:
         say(f"! Thiếu module '{mod}' → cài {pkg}")
         return pip_install(pkg, extra=["-c", SV / "constraints.torch.txt"])[0] == 0
     if re.search(r"fbgemm\.dll|WinError 126|c10\.dll|torch_python\.dll", out):
-        say("! torch không nạp được DLL → cài lại torch 2.4.1")
+        say(f"! torch không nạp được DLL → cài lại torch {TORCH_VER}")
         step_torch(force=True)
         return True
     if re.search(r"huggingface\.co", out) and re.search(
@@ -201,6 +217,13 @@ def fix_from_error(out: str) -> bool:
         say("✖ Thư viện đã đủ, nhưng không tải được model Seed-VC từ huggingface.co (mạng chặn). "
             "Bật VPN rồi chạy lại file này.")
         return None                                   # đã báo rõ, khỏi in traceback
+    if re.search(r"nvrtc|jiterator|no kernel image|CUDA error|sm_\d+ is not compatible|vec_t_output", out):
+        if not torch_version().startswith(TORCH_VER):
+            say(f"! torch hiện tại không chạy được trên card này → cài torch {TORCH_VER} CUDA 12.8")
+            step_torch(force=True)
+            return True
+        say("✖ Lỗi CUDA khi đổi giọng dù torch đã đúng bản. Cập nhật driver NVIDIA (bản mới nhất) rồi chạy lại.")
+        return None
     m = re.search(r"cannot import name '(\w+)' from '([\w\.]+)'", out)
     if m:
         pkg = PIP_NAME.get(m.group(2).split(".")[0], m.group(2).split(".")[0])
@@ -235,10 +258,13 @@ def main():
             say(f"Log: {LOG}")
             return 1
         if not fixed:
-            tail = "\n".join([l for l in out.splitlines() if l.strip()][-15:])
+            lines = [l for l in out.splitlines() if l.strip()]
+            errs = [l.strip() for l in lines if re.search(r"^\s*\w*(Error|Exception)\b.*:|error:", l)]
             say("")
-            say("✖ Chạy thử vẫn lỗi và không tự sửa được. 15 dòng cuối:")
-            say(tail)
+            say("✖ Chạy thử vẫn lỗi và không tự sửa được.")
+            say("Dòng báo lỗi: " + (" | ".join(dict.fromkeys(errs))[-600:] if errs else "(không rõ)"))
+            say("10 dòng cuối:")
+            say("\n".join(lines[-10:]))
             say(f"Gửi file log này cho người hỗ trợ: {LOG}")
             return 1
     say("✖ Đã thử 8 lần vẫn lỗi. Gửi file log: " + str(LOG))
