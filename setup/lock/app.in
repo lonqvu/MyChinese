@@ -1,0 +1,22 @@
+# Thư viện app chính. Sửa file này rồi chạy:  manager.py lock   để tạo lại file khoá *.txt
+# torch ghim cùng bản với Seed-VC → 2 môi trường dùng chung 1 bản torch trên đĩa (hardlink)
+torch==2.7.1
+torchaudio==2.7.1
+numpy<2                 # funasr / modelscope / demucs chưa ổn với numpy 2
+demucs
+funasr
+modelscope
+edge-tts
+piper-tts
+anthropic
+openai
+requests[socks]
+python-dotenv
+yt-dlp
+soundfile
+praat-parselmouth
+rapidocr_onnxruntime
+opencv-python
+fastapi
+uvicorn
+python-multipart

@@ -26,13 +26,14 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-import installer as ins
+import addons as ins
 import notify
 import tgbot
 import publish
 import prompt_store as ps
 
-HERE = Path(__file__).parent
+HERE = portable.ROOT                 # thư mục gốc (.env, jobs/, web/)
+APP = portable.APP                   # thư mục code
 JOBS = HERE / "jobs"
 JOBS.mkdir(exist_ok=True)
 WEB = HERE / "web"
@@ -237,7 +238,7 @@ def run_pipeline(task: Task, args: list[str]):
                   text=True, encoding="utf-8", errors="replace", bufsize=1)
         if not IS_WIN:
             kw["start_new_session"] = True
-        task.proc = subprocess.Popen([sys.executable, str(HERE / "douyin_dub.py"), *args], **kw)
+        task.proc = subprocess.Popen([sys.executable, str(APP / "douyin_dub.py"), *args], **kw)
         logf = open(d / "run.log", "a", encoding="utf-8")
         logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(args[1:])}\n")
         for line in task.proc.stdout:
@@ -809,7 +810,7 @@ def gpu_info():
 _OLLAMA = {"state": (False, []), "checked": 0}
 
 
-CC_FILE = Path(__file__).with_name("cache") / "claude_code_state.json"
+CC_FILE = portable.ROOT / "cache" / "claude_code_state.json"
 
 
 def _cc_check():

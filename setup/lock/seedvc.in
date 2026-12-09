@@ -1,0 +1,24 @@
+# Thư viện Seed-VC (môi trường riêng seed-vc/.venv). Theo requirements.txt của Seed-VC, bỏ phần giao diện/đánh giá không dùng
+# (gradio, FreeSimpleGUI, sounddevice, resemblyzer, jiwer) và thêm gói code dùng nhưng upstream thiếu.
+# torch 2.7.1 cu128: chạy được cả RTX 50xx (2.4.0 lỗi fbgemm.dll, cu121 không có kernel cho card mới)
+torch==2.7.1
+torchvision==0.22.1
+torchaudio==2.7.1
+accelerate
+scipy==1.13.1
+librosa==0.10.2
+huggingface-hub>=0.28.1
+munch==4.0.0
+einops==0.8.0
+descript-audio-codec==1.0.0
+pydub==0.25.1
+transformers==4.46.3
+soundfile==0.12.1
+modelscope==1.18.1
+funasr==1.1.5
+numpy==1.26.4
+hydra-core==1.3.2
+pyyaml
+python-dotenv
+matplotlib
+onnxruntime

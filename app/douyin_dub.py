@@ -41,7 +41,7 @@ import soundfile as sf
 
 try:                                   # đọc key / cấu hình từ file .env (nếu có)
     from dotenv import load_dotenv
-    load_dotenv(Path(__file__).with_name(".env"))
+    load_dotenv(portable.ROOT / ".env")
 except ImportError:
     pass
 
@@ -915,7 +915,7 @@ async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st
 # ---------------------------------------------------------------- giọng theo từng người nói
 WD: Path | None = None              # thư mục dự án đang chạy (đặt trong main)
 TTS_ENGINE = "edge"                 # edge | piper | clone  (đặt bằng --tts)
-PIPER_MODEL = os.getenv("PIPER_MODEL", str(Path(__file__).with_name("models") / "vi_VN-vais1000-medium.onnx"))
+PIPER_MODEL = os.getenv("PIPER_MODEL", str(portable.ROOT / "models" / "vi_VN-vais1000-medium.onnx"))
 _ENGINES = {}
 _ENGINE_LOCK = threading.Lock()        # nhiều luồng đọc song song → chỉ 1 luồng nạp model giọng
 
@@ -1037,7 +1037,7 @@ def _eleven_tts(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0):
 
 
 # ---------------------------------------------------------------- Seed-VC: đổi âm sắc sang giọng người gốc
-SEEDVC_DIR = os.getenv("SEEDVC_DIR", str(Path(__file__).with_name("seed-vc")))
+SEEDVC_DIR = os.getenv("SEEDVC_DIR", str(portable.ROOT / "seed-vc"))
 
 
 def _seedvc_python() -> str:

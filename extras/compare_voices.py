@@ -19,7 +19,10 @@ Colab:
   # → job1/compare/nghe_thu.wav  (mỗi câu: gốc → A → B → C → D, cách nhau tiếng bíp)
   #   job1/compare/index.html    (bảng nghe từng ô)
 """
-import portable  # noqa: F401  (model + cache nằm trong thư mục app)
+import sys as _sys
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parent.parent / "app"))   # code app nằm ở app/
+import portable  # noqa: F401,E402  (model + cache nằm trong thư mục app)
 import argparse
 import asyncio
 import json

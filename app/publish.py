@@ -11,7 +11,7 @@ import shutil
 import time
 from pathlib import Path
 
-HERE = Path(__file__).parent
+HERE = Path(__file__).resolve().parent.parent   # thư mục gốc của app
 QUEUE = HERE / "publish_queue"
 
 PLATFORMS: dict = {}          # "youtube": hàm(d, pkg) -> link   (thêm sau)
