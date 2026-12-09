@@ -1,0 +1,107 @@
+"""Prompt AI có thể tuỳ chỉnh.
+
+Thứ tự ưu tiên khi lấy 1 prompt:
+  1. jobs/<dự án>/prompts/<tên>.md   — chỉ cho dự án đó
+  2. prompts_custom/<tên>.md         — bạn sửa trên trang "Prompt AI", dùng cho mọi dự án
+  3. prompts/<tên>.md                — mặc định đi kèm app (không sửa file này, cập nhật app sẽ ghi đè)
+
+Trong prompt dùng {{biến}}: style, notes, rules, terms, context, items, transcript, name, script.
+Phần yêu cầu định dạng trả về (JSON) do code tự gắn vào cuối (FORMAT) để sửa prompt không làm hỏng việc đọc kết quả.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+HERE = Path(__file__).parent
+DEFAULT_DIR = HERE / "prompts"
+CUSTOM_DIR = HERE / "prompts_custom"
+
+FORMAT = {
+    "terms": 'Chỉ trả JSON array: [{"zh": "...", "vi": "...", "note": "giải thích ngắn"}]',
+    "translate": 'Chỉ trả về JSON array: [{"id": <id>, "parts": ["vế 1", "vế 2", ...]}]',
+    "review": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
+    "repair_counts": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
+    "shorten": 'Chỉ trả JSON array: [{"key": "...", "vi": "..."}]',
+    "sync_rewrite": 'Chỉ trả JSON array: [{"key": <key>, "vi": "..."}]',
+    "package": 'Chỉ trả về JSON object: {"titles": [...], "description": "...", "hashtags": [...]}',
+    "rules": "",
+}
+DEFAULT_STYLE = "tu_nhien"
+
+
+def _read(p: Path) -> str | None:
+    try:
+        return p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def index() -> dict:
+    return json.loads((DEFAULT_DIR / "index.json").read_text(encoding="utf-8"))
+
+
+def source(name: str, wd: Path | None = None) -> tuple[str, str]:
+    """(nội dung, nguồn) — nguồn: 'project' | 'custom' | 'default'."""
+    if wd is not None:
+        t = _read(Path(wd) / "prompts" / f"{name}.md")
+        if t is not None:
+            return t, "project"
+    t = _read(CUSTOM_DIR / f"{name}.md")
+    if t is not None:
+        return t, "custom"
+    t = _read(DEFAULT_DIR / f"{name}.md")
+    if t is None:
+        raise KeyError(f"Không có prompt {name}")
+    return t, "default"
+
+
+def styles() -> dict:
+    base = json.loads((DEFAULT_DIR / "styles.json").read_text(encoding="utf-8"))
+    custom = _read(CUSTOM_DIR / "styles.json")
+    if custom:
+        base.update(json.loads(custom))
+    return base
+
+
+def ai_style(wd: Path | None) -> dict:
+    """Văn phong + ghi chú của dự án (server ghi vào jobs/<id>/ai_style.json khi tạo / chạy lại)."""
+    st = {}
+    if wd is not None:
+        t = _read(Path(wd) / "ai_style.json")
+        st = json.loads(t) if t else {}
+    key = st.get("style") or DEFAULT_STYLE
+    s = styles().get(key) or styles()[DEFAULT_STYLE]
+    return {"style": st.get("style_text") or s["text"], "notes": (st.get("notes") or "").strip()}
+
+
+def render(name: str, wd: Path | None = None, /, **vars) -> str:
+    tpl, _ = source(name, wd)
+    sty = ai_style(wd)
+    vals = {"style": sty["style"],
+            "notes": f"- Ghi chú riêng cho video này (ưu tiên làm theo): {sty['notes']}" if sty["notes"] else "",
+            **{k: (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)) for k, v in vars.items()}}
+    if "{{rules}}" in tpl and "rules" not in vars:
+        vals["rules"] = source("rules", wd)[0].strip()
+    out = re.sub(r"\{\{\s*(\w+)\s*\}\}", lambda m: vals.get(m.group(1), m.group(0)), tpl)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    fmt = FORMAT.get(name, "")
+    return f"{out}\n\n{fmt}" if fmt else out
+
+
+def save_custom(name: str, text: str, wd: Path | None = None):
+    d = (Path(wd) / "prompts") if wd is not None else CUSTOM_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{name}.md").write_text(text.replace("\r\n", "\n"), encoding="utf-8")
+
+
+def reset(name: str, wd: Path | None = None):
+    p = ((Path(wd) / "prompts") if wd is not None else CUSTOM_DIR) / f"{name}.md"
+    if p.exists():
+        p.unlink()
+
+
+def save_styles(custom: dict):
+    CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
+    (CUSTOM_DIR / "styles.json").write_text(json.dumps(custom, ensure_ascii=False, indent=2), encoding="utf-8")

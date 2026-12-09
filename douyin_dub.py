@@ -19,6 +19,7 @@ Ví dụ:
   python douyin_dub.py "https://www.douyin.com/video/xxx" --cookies-from-browser chrome --burn-subs
 """
 import portable  # noqa: F401  (model + cache nằm trong thư mục app)
+import prompt_store
 import argparse
 import asyncio
 import json
@@ -664,14 +665,7 @@ def step_terms(wd: Path, user_glossary: dict, force=False):
     attach_ocr(wd, segs)
     transcript = "\n".join(f"[spk{s['spk']}] {s['zh']}" + (f"   (phụ đề gốc: {s['ocr']})" if s.get("ocr") else "")
                            for s in segs)[:30000]
-    prompt = f"""Đọc transcript video tiếng Trung dưới đây, trích ra:
-- Tên người, biệt danh, địa danh, tên tổ chức/sản phẩm
-- Thuật ngữ chuyên môn, từ lóng
-- Cách xưng hô giữa các nhân vật (师父, 哥, 老板...)
-Chốt 1 bản dịch tiếng Việt cố định cho mỗi mục (tên riêng thường để Hán Việt).
-Chỉ trả JSON array: [{{"zh": "...", "vi": "...", "note": "giải thích ngắn"}}]
-
-{transcript}"""
+    prompt = prompt_store.render("terms", WD, transcript=transcript)
     items = parse_json_array(llm(prompt))
     terms = {t["zh"]: t["vi"] for t in items if t.get("zh") and t.get("vi")}
     terms.update(user_glossary)                       # glossary bạn tự nhập luôn ưu tiên hơn
@@ -748,15 +742,8 @@ def _translate_pass(segs, terms, cps, batch=30, prosody=None) -> dict[int, list[
     out, by_id = {}, {s["id"]: s for s in segs}
     for i in range(0, len(segs), batch):
         context = " ".join(s["zh"] for s in segs[max(0, i - 10):i])
-        prompt = f"""Bạn là biên dịch viên thuyết minh video Trung → Việt.
-- Văn nói tự nhiên, đúng ngữ cảnh, xưng hô phù hợp giữa các người nói (spk).
-- Nếu có "emotion" (HAPPY/ANGRY/SAD/SURPRISED...), thể hiện qua từ ngữ và dấu câu (!, ?, ...).
-{RULES}
-- Bắt buộc dùng bảng thuật ngữ: {json.dumps(terms, ensure_ascii=False)}
-- Ngữ cảnh trước đó: {context or "(không có)"}
-Chỉ trả về JSON array: [{{"id": <id>, "parts": ["vế 1", "vế 2", ...]}}]
-
-{json.dumps(_items(segs[i:i + batch], cps, prosody), ensure_ascii=False)}"""
+        prompt = prompt_store.render("translate", WD, terms=terms, context=context or "(không có)",
+                                     items=_items(segs[i:i + batch], cps, prosody))
         _collect(llm(prompt), by_id, out)
         print(f"  lượt 1 (dịch): {min(i + batch, len(segs))}/{len(segs)}")
         progress(0.5 * min(i + batch, len(segs)) / len(segs))
@@ -767,13 +754,7 @@ def _review_pass(segs, draft, terms, cps, batch=30) -> dict[int, list[str]]:
     """Lượt 2: đọc lại cả đoạn, sửa nghĩa / xưng hô / độ dài / độ tự nhiên, giữ số vế."""
     out, by_id = dict(draft), {s["id"]: s for s in segs}
     for i in range(0, len(segs), batch):
-        prompt = f"""Bạn là biên tập viên thuyết minh. Soát bản dịch Trung → Việt (parts_vi) như một đoạn hội thoại liền mạch.
-Sửa khi: sai nghĩa / bỏ sót ý / nghe như máy dịch; xưng hô không nhất quán giữa các spk;
-không đúng thuật ngữ {json.dumps(terms, ensure_ascii=False)}; độ dài vế ngoài khoảng parts_len.
-{RULES}
-Câu nào ổn thì giữ nguyên. Chỉ trả JSON array: [{{"id": <id>, "parts": [...]}}]
-
-{json.dumps(_items(segs[i:i + batch], cps, parts=draft), ensure_ascii=False)}"""
+        prompt = prompt_store.render("review", WD, terms=terms, items=_items(segs[i:i + batch], cps, parts=draft))
         _collect(llm(prompt), by_id, out)
         print(f"  lượt 2 (soát): {min(i + batch, len(segs))}/{len(segs)}")
         progress(0.5 + 0.4 * min(i + batch, len(segs)) / len(segs))
@@ -790,9 +771,7 @@ def _fix_lengths(segs, final, cps) -> int:
                 bad.append({"key": f"{s['id']}:{j}", "vi": p, "max": hi})
     if not bad:
         return 0
-    prompt = f"""Rút gọn từng vế tiếng Việt cho KHÔNG vượt "max" ký tự, giữ ý chính, văn nói tự nhiên.
-Chỉ trả JSON array: [{{"key": "...", "vi": "..."}}]
-{json.dumps(bad, ensure_ascii=False)}"""
+    prompt = prompt_store.render("shorten", WD, items=bad)
     for t in parse_json_array(llm(prompt)):
         sid, j = map(int, t["key"].split(":"))
         final[sid][j] = t["vi"].strip()
@@ -804,12 +783,7 @@ def _repair_counts(segs, final, terms, cps) -> int:
     bad = [s for s in segs if len(final.get(s["id"], [])) != len(seg_clauses(s))]
     if not bad:
         return 0
-    prompt = f"""Các câu sau bị dịch sai số vế. Dịch lại: "parts" PHẢI có đúng {{len(parts_zh)}} phần tử,
-vế i dịch vế i của parts_zh, ghép lại thành câu tiếng Việt tự nhiên. Thuật ngữ: {json.dumps(terms, ensure_ascii=False)}
-{RULES}
-Chỉ trả JSON array: [{{"id": <id>, "parts": [...]}}]
-
-{json.dumps(_items(bad, cps, parts=final), ensure_ascii=False)}"""
+    prompt = prompt_store.render("repair_counts", WD, terms=terms, items=_items(bad, cps, parts=final))
     _collect(llm(prompt), {s["id"]: s for s in bad}, final)
     return len(bad)
 
@@ -908,6 +882,7 @@ async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st
 
 
 # ---------------------------------------------------------------- giọng theo từng người nói
+WD: Path | None = None              # thư mục dự án đang chạy (đặt trong main)
 TTS_ENGINE = "edge"                 # edge | piper | clone  (đặt bằng --tts)
 PIPER_MODEL = os.getenv("PIPER_MODEL", str(Path(__file__).with_name("models") / "vi_VN-vais1000-medium.onnx"))
 _ENGINES = {}
@@ -1334,16 +1309,7 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict) -> dict[int, str]:
                       "len_target": max(3, int(want * cps)),
                       "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
                       "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})
-    prompt = f"""Bạn là biên tập viên lồng tiếng, chuyên khớp thời gian (lip-timing) cho thuyết minh Trung → Việt.
-Mỗi mục là 1 vế đọc chưa khớp thời gian với người nói gốc. Viết lại "vi" để độ dài ≈ len_target ký tự (±10%):
-- "DÀI HƠN": diễn đạt đầy đủ, tự nhiên hơn (thêm từ nối, chủ ngữ, từ đệm văn nói hợp ngữ cảnh). KHÔNG thêm thông tin mới.
-- "NGẮN HƠN": bỏ từ thừa, nói gọn hơn, giữ ý chính.
-- Phải nối mạch với vế trước ("truoc") và vế sau ("sau"); giữ nghĩa của câu gốc ("zh").
-- Giữ đúng thuật ngữ: {json.dumps(terms, ensure_ascii=False)}
-- Số viết bằng chữ nếu là giọng đọc (vd 3500 → ba nghìn rưỡi).
-Chỉ trả JSON array: [{{"key": <key>, "vi": "..."}}]
-
-{json.dumps(items, ensure_ascii=False)}"""
+    prompt = prompt_store.render("sync_rewrite", WD, terms=terms, items=items)
     return {int(t["key"]): t["vi"].strip() for t in parse_json_array(llm(prompt)) if t.get("vi")}
 
 
@@ -1503,18 +1469,7 @@ def step_package(wd: Path, force=False):
     script = "\n".join(s.get("vi", "") for s in segs)[:6000]
     st = read_json(wd / "state.json") if (wd / "state.json").exists() else {}
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
-    prompt = f"""Bạn là người làm nội dung video ngắn tiếng Việt. Dưới đây là lời thoại (đã dịch sang tiếng Việt)
-của một video gốc tiếng Trung, tên gốc: {st.get("name", "")}
-Tên riêng đã dịch: {json.dumps(terms, ensure_ascii=False)}
-
-Viết:
-- "titles": 3 tiêu đề tiếng Việt khác nhau, mỗi tiêu đề ≤ 70 ký tự, gây tò mò nhưng đúng nội dung, không giật tít sai sự thật
-- "description": mô tả 2–4 câu, tự nhiên, có ghi "Nguồn: video gốc tiếng Trung, đã dịch và thuyết minh tiếng Việt"
-- "hashtags": 5–8 hashtag tiếng Việt không dấu cách, bắt đầu bằng #
-Chỉ trả về JSON object: {{"titles": [...], "description": "...", "hashtags": [...]}}
-
-LỜI THOẠI:
-{script}"""
+    prompt = prompt_store.render("package", WD, name=st.get("name", ""), terms=terms, script=script)
     try:
         text = llm(prompt, kind="light")
         pkg = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
@@ -1582,6 +1537,8 @@ def main():
 
     wd = Path(a.out)
     wd.mkdir(parents=True, exist_ok=True)
+    global WD
+    WD = wd                                    # prompt_store lấy prompt riêng của dự án (nếu có) từ thư mục này
     glossary = read_json(Path(a.glossary)) if a.glossary else {}
 
     run = {

@@ -30,6 +30,7 @@ import installer as ins
 import notify
 import tgbot
 import publish
+import prompt_store as ps
 
 HERE = Path(__file__).parent
 JOBS = HERE / "jobs"
@@ -479,8 +480,17 @@ def new_job_dir(name: str) -> Path:
     return d
 
 
+def write_ai_style(d: Path, o: dict):
+    """Văn phong + ghi chú cho AI của dự án → jobs/<id>/ai_style.json (pipeline đọc khi dựng prompt)."""
+    if "style" in o or "notes" in o:
+        cur = read_json(d / "ai_style.json", {}) or {}
+        cur.update({k: o[k] for k in ("style", "notes") if k in o})
+        write_json(d / "ai_style.json", cur)
+
+
 def start_new_job(d: Path, name: str, src_str: str, o: dict, is_file: bool, extra: list[str] = (),
                   run: bool = True) -> "Task | None":
+    write_ai_style(d, o)
     gl = {k.strip(): v.strip() for line in (o.get("glossary") or "").splitlines() if "=" in line
           for k, v in [line.split("=", 1)]}
     if gl:
@@ -522,6 +532,7 @@ def rerun(d: Path, mode: str = "continue", options: dict | None = None, extra: l
     st = read_json(d / "state.json", {})
     o = {**st.get("options", {}), **(options or {})}
     save_job_state(d, options=o, error="")
+    write_ai_style(d, options or {})
     src = str(d / "input.mp4") if (d / "input.mp4").exists() else st.get("source", "")
     extra = {"rebuild": ["--rebuild"], "voices": ["--only", "voices", "--force"],
              "restart": ["--force"]}.get(mode, list(extra))
@@ -807,6 +818,7 @@ def status():
                    "claude_code": bool(ins.claude_code_path()), "codex": bool(ins.codex_path()),
                    "ollama": ok, "ollama_models": models},
         "running": [t.state() for t in TASKS.values() if t.status in ("queued", "running")],
+        "styles": {k: v["name"] for k, v in ps.styles().items()},
     }
 
 
@@ -931,6 +943,89 @@ def tg_test(body: dict = None):
         notify.send_message(token, chat, "🔔 Douyin Dub đã kết nối. Bạn sẽ nhận tin ở đây khi video xử lý xong hoặc lỗi.", proxy)
     except notify.TelegramError as err:
         return {"ok": False, "error": str(err)}
+    return {"ok": True}
+
+
+# ================================================================== Prompt AI (tuỳ chỉnh)
+def _prompt_wd(job: str | None) -> Path | None:
+    return job_dir(job) if job else None
+
+
+@app.get("/api/prompts")
+def list_prompts(job: str | None = None):
+    wd = _prompt_wd(job)
+    out = []
+    for name, meta in ps.index().items():
+        text, src = ps.source(name, wd)
+        out.append({"name": name, **meta, "text": text, "source": src,
+                    "default": (ps.DEFAULT_DIR / f"{name}.md").read_text(encoding="utf-8"),
+                    "format": ps.FORMAT.get(name, "")})
+    style = read_json(wd / "ai_style.json", {}) if wd else {}
+    return {"prompts": out, "styles": ps.styles(), "job_style": style}
+
+
+@app.put("/api/prompts/{name}")
+def save_prompt(name: str, body: dict):
+    if name not in ps.index():
+        raise HTTPException(404, "Không có prompt này")
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "Prompt trống")
+    ps.save_custom(name, text + "\n", _prompt_wd(body.get("job")))
+    return {"ok": True}
+
+
+@app.delete("/api/prompts/{name}")
+def reset_prompt(name: str, job: str | None = None):
+    ps.reset(name, _prompt_wd(job))
+    return {"ok": True}
+
+
+@app.post("/api/prompts/{name}/preview")
+def preview_prompt(name: str, body: dict):
+    """Dựng prompt thật (chưa gửi AI) với dữ liệu của 1 dự án, để xem trước khi lưu."""
+    wd = _prompt_wd(body.get("job"))
+    text = body.get("text")
+    sample = {}
+    if wd:
+        segs = read_json(wd / "segments.vi.json") or read_json(wd / "segments.zh.json") or []
+        terms = read_json(wd / "terms.json", {}) or {}
+        items = [{"id": x["id"], "spk": x.get("spk", 0),
+                  "parts_zh": [c["zh"] for c in (x.get("clauses") or [{"zh": x["zh"]}])],
+                  **({"parts_vi": x["vi_parts"]} if name == "review" and x.get("vi_parts") else {})} for x in segs[:3]]
+        sample = {"terms": terms, "items": items, "context": "(không có)",
+                  "transcript": "\n".join(f"[spk{x.get('spk', 0)}] {x['zh']}" for x in segs[:5]),
+                  "script": "\n".join(x.get("vi", "") for x in segs[:5]),
+                  "name": read_json(wd / "state.json", {}).get("name", "")}
+    if text is not None:                       # xem trước bản đang sửa (chưa lưu)
+        orig = ps.source
+        ps.source = lambda n, w=None: (text, "preview") if n == name else orig(n, w)
+        try:
+            out = ps.render(name, wd, **sample)
+        finally:
+            ps.source = orig
+    else:
+        out = ps.render(name, wd, **sample)
+    return {"text": out, "chars": len(out)}
+
+
+@app.put("/api/styles")
+def save_styles(body: dict):
+    """body = {"key": {"name": "...", "text": "..."}}: thêm / sửa văn phong; text rỗng = xoá văn phong tự thêm."""
+    custom = read_json(ps.CUSTOM_DIR / "styles.json", {}) or {}
+    for k, v in body.items():
+        k = re.sub(r"[^a-z0-9_]", "_", k.lower())[:40]
+        if not v or not (v.get("text") or "").strip():
+            custom.pop(k, None)
+        else:
+            custom[k] = {"name": v.get("name") or k, "text": v["text"].strip()}
+    ps.save_styles(custom)
+    return {"styles": ps.styles()}
+
+
+@app.put("/api/jobs/{job_id}/ai-style")
+def set_job_style(job_id: str, body: dict):
+    write_ai_style(job_dir(job_id), {k: body[k] for k in ("style", "notes") if k in body})
     return {"ok": True}
 
 

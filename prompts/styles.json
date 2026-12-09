@@ -1,0 +1,8 @@
+{
+  "tu_nhien": {"name": "Tự nhiên", "text": "văn nói tự nhiên như người Việt kể chuyện, gần gũi, không cứng, không dịch word-by-word"},
+  "thuyet_minh_phim": {"name": "Thuyết minh phim", "text": "giọng thuyết minh phim truyền hình: câu gọn, rõ ràng, trang trọng vừa phải, xưng hô theo vai vế nhân vật"},
+  "hai_genz": {"name": "Hài hước GenZ", "text": "dí dỏm, nhí nhảnh, được dùng từ lóng GenZ vừa phải (khum, xỉu up xỉu down, j zậy, chời ơi), cảm thán nhiều, hợp video giải trí ngắn; không dùng từ thô tục"},
+  "kiem_hiep": {"name": "Kiếm hiệp, cổ trang", "text": "văn phong cổ trang Hán Việt: xưng ta – ngươi, huynh – muội, sư phụ – đồ nhi, câu cú trang trọng, dùng từ Hán Việt hợp lý"},
+  "review": {"name": "Review, bán hàng", "text": "giọng review sản phẩm: rõ ràng, nhấn công dụng và cảm nhận thật, câu ngắn, kêu gọi hành động nhẹ nhàng, không phóng đại"},
+  "thieu_nhi": {"name": "Kể chuyện thiếu nhi", "text": "giọng kể chuyện cho trẻ em: từ ngữ đơn giản, trong sáng, ấm áp, câu ngắn, tránh từ ngữ tiêu cực hay bạo lực"}
+}

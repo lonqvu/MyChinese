@@ -360,3 +360,30 @@ details.menu .menu-pop .btn { justify-content: flex-start; }
 .logsec .dur { font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; flex: none; }
 .logsec pre.log { margin: 0; border-radius: 0 0 10px 10px; max-height: 320px; }
 pre.log.small { max-height: 140px; font-size: 12px; }
+
+.scope { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+.field.inline { display: flex; align-items: center; gap: 8px; font-weight: 500; white-space: nowrap; }
+.field.inline select { min-width: 240px; }
+.pgrid { display: grid; grid-template-columns: 280px 1fr; gap: 16px; align-items: start; margin-bottom: 20px; }
+@media (max-width: 900px) { .pgrid { grid-template-columns: 1fr; } }
+.plist { display: grid; gap: 6px; }
+.pitem { text-align: left; display: grid; gap: 3px; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; font: inherit; color: var(--ink); }
+.pitem span { font-size: 12.5px; color: var(--ink-3); line-height: 1.4; }
+.pitem.on { border-color: var(--ink); box-shadow: inset 3px 0 0 var(--vi); }
+.pitem:focus-visible, .chip:focus-visible { outline: 2px solid var(--orig); outline-offset: 2px; }
+.src { font-style: normal; font-size: 11.5px; font-weight: 600; color: var(--ink-3); }
+.src.custom { color: var(--vi-deep); }
+.src.project { color: var(--orig); }
+.peditor { padding: 18px 20px; display: grid; gap: 12px; }
+.ped-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.ped-head h2 { margin: 0 0 2px; font-size: 18px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip { font: 12.5px/1 ui-monospace, Consolas, monospace; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--vi-soft); color: var(--ink); cursor: pointer; }
+.peditor textarea { width: 100%; min-height: 300px; font: 13px/1.6 ui-monospace, Consolas, monospace; padding: 12px; border: 1px solid var(--line); border-radius: 8px; resize: vertical; background: #FBFCFD; color: var(--ink); }
+.fmt { margin: 0; font-size: 12.5px; color: var(--ink-3); }
+.fmt code { background: var(--line-2); padding: 2px 6px; border-radius: 4px; }
+.small { font-size: 12.5px; }
+.styles { display: grid; gap: 8px; margin: 10px 0; }
+.style-row { display: grid; grid-template-columns: 200px 1fr; gap: 8px; }
+.style-row input, .style-row textarea { font: inherit; font-size: 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.style-row.new input, .style-row.new textarea { border-style: dashed; }

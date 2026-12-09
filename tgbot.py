@@ -29,6 +29,7 @@ import requests
 
 import notify
 import publish
+import prompt_store
 
 # tên bước dễ gõ trên điện thoại → tên bước của pipeline
 STEP_ALIAS = {
@@ -249,16 +250,35 @@ def start_steps(d: Path, steps: list[str], announce: bool = True):
         say(f"▶️ Chạy {len(steps)} bước: {', '.join(STEP_VI[s] for s in steps)}", [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
 
 
-def new_job_from(src: str, name: str, is_file: bool):
+def style_from_text(text: str) -> tuple[str | None, str]:
+    """'link + văn phong hài genz, nhân vật chính tên Tiểu Quất' → ('hai_genz', 'nhân vật chính tên Tiểu Quất')."""
+    low = text.lower()
+    for k, v in prompt_store.styles().items():
+        for cand in {v["name"].lower(), v["name"].split(",")[0].strip().lower(), k.replace("_", " ")}:
+            if cand in low:
+                rest = re.sub(r"(?i)(văn phong|giọng|style)?\s*:?\s*" + re.escape(cand), "", text, count=1)
+                return k, rest.strip(" ,.;-|")
+    return None, text.strip()
+
+
+def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     last = jobs_sorted()
     o = dict(last[0]["options"]) if last else {}          # dùng lại tuỳ chọn của dự án gần nhất (giọng, chế độ…)
     o.pop("glossary", None)
+    o["notes"] = ""
+    if extra_text:
+        style, notes = style_from_text(extra_text)
+        if style:
+            o["style"] = style
+        o["notes"] = notes
     d = S.new_job_dir(name)
     S.start_new_job(d, name, src, o, is_file=is_file, run=False)
     k = key(d.name)
     mode = "lồng tiếng" if o.get("mode") == "dub" else "thuyết minh"
+    sty = prompt_store.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
     say(f"Đã nhận: <b>{esc(name)}</b>\nTuỳ chọn: {mode}, giọng {esc(o.get('tts', 'edge'))}"
-        f"{', in phụ đề' if o.get('burn_subs', True) else ''}.\nLàm thế nào?",
+        f"{', in phụ đề' if o.get('burn_subs', True) else ''}, văn phong <b>{esc(sty)}</b>."
+        + (f"\nGhi chú cho AI: <i>{esc(o['notes'])}</i>" if o.get("notes") else "") + "\nLàm thế nào?",
         [[btn("▶️ Làm tất cả", f"all:{k}")],
          [btn("📝 Dịch xong thì dừng để xem", f"until:{k}:translate")],
          [btn("🧩 Làm tới bước…", f"untilpick:{k}")]])
@@ -375,7 +395,9 @@ def approve(d: Path):
 
 # ------------------------------------------------------------------ xử lý tin nhắn
 HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
-• Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới
+• Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới.
+  Gõ thêm chữ sau link = ghi chú cho AI, có tên văn phong thì tự chọn
+  (vd: <code>link hài hước genz, nhân vật chính tên Tiểu Quất</code>)
 • /ds — 10 dự án gần nhất
 • /xem 2 — tình trạng dự án số 2 (bỏ số = mới nhất)
 • /tiep 2 — chạy tiếp phần còn dở
@@ -408,7 +430,8 @@ def on_message(m: dict):
     url = URL_RE.search(text)
     if url and not text.startswith("/"):
         name = re.sub(r"^https?://(www\.)?", "", url.group(0))[:60]
-        return new_job_from(url.group(0), name, is_file=False)
+        rest = (text[:url.start()] + " " + text[url.end():]).strip()
+        return new_job_from(url.group(0), name, is_file=False, extra_text=rest)
     if not text.startswith("/"):
         return say("Gửi link hoặc video để dịch, gõ /help để xem lệnh.")
     cmd, *args = text.split()

@@ -201,3 +201,13 @@ App phải đang mở trên máy thì bot mới trả lời.
   Sửa tay: `/tieude`, `/mota`. Danh sách chờ: `/cho`. Trên web có nút **Duyệt đăng**.
 - **Chưa duyệt thì không bao giờ đăng** (`publish.py` kiểm tra `review == "approved"`). Hiện duyệt xong video được
   đóng gói vào `publish_queue/<ngày>_<dự án>/` (video, tiêu đề + mô tả, phụ đề); đăng tự động lên nền tảng sẽ thêm sau.
+
+### Tuỳ chỉnh prompt AI
+
+- Trang **Prompt AI** (thanh bên trái): sửa từng prompt (dịch, soát, bảng tên riêng, sửa đồng bộ, tiêu đề…),
+  bấm biến `{{style}}`, `{{terms}}`, `{{items}}`… để chèn, **Xem trước** prompt thật với dữ liệu 1 dự án trước khi lưu.
+- **Áp dụng cho**: Mọi dự án (lưu ở `prompts_custom/`) hoặc chỉ 1 dự án (lưu ở `jobs/<id>/prompts/`).
+  Mặc định nằm ở `prompts/` (đừng sửa trực tiếp, cập nhật app sẽ ghi đè). Nút **Khôi phục mặc định** để quay lại.
+- Phần bắt AI trả JSON được app tự thêm vào cuối → sửa prompt thoải mái không làm hỏng việc đọc kết quả.
+- **Văn phong** (Tự nhiên, Thuyết minh phim, Hài hước GenZ, Kiếm hiệp, Review, Thiếu nhi + tự thêm) và
+  **Ghi chú cho AI** chọn khi thêm video. Trên Telegram: gõ kèm link, vd `link hài hước genz, mèo xưng tui`.
