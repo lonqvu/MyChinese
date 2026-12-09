@@ -277,6 +277,34 @@ def hardsub_spans(wd: Path, pad: float = 0.6, gap: float = 1.0) -> list[tuple[fl
 
 
 # ---------------------------------------------------------------- [3] asr
+FUNASR_MODELS = {                 # tên ngắn của FunASR → mã model trên ModelScope
+    "paraformer-zh": "iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+    "fsmn-vad": "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
+    "ct-punc": "iic/punc_ct-transformer_cn-en-common-vocab471067-large",
+    "cam++": "iic/speech_campplus_sv_zh-cn_16k-common",
+    "sensevoice": "iic/SenseVoiceSmall",
+}
+
+
+def local_model(name: str) -> str:
+    """Model đã có trên máy → trả đường dẫn thư mục (FunASR dùng thẳng, KHÔNG hỏi lại ModelScope).
+    FunASR 1.4 mỗi lần nạp đều hỏi server ModelScope "có bản mới không"; hỏi lỗi (mạng, ổ đầy) thì nó
+    nuốt lỗi và báo khó hiểu "'paraformer-zh' is not registered". Chưa có trên máy → trả tên để tải."""
+    mid = FUNASR_MODELS.get(name, name)
+    org, repo = mid.split("/", 1)
+    ms = Path(os.environ.get("MODELSCOPE_CACHE", Path.home() / ".cache/modelscope"))
+    cands = []
+    for root in (ms / "models", ms / "hub" / "models", ms / "hub", ms):
+        cands += [root / org / repo, root / f"{org}--{repo}" / "snapshots" / "master"]
+        snap = root / f"{org}--{repo}" / "snapshots"
+        if snap.is_dir():
+            cands += sorted(snap.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+    for c in cands:
+        if (c / "configuration.json").exists() and (any(c.glob("*.pt")) or any(c.glob("*.bin"))):
+            return str(c)
+    return name if name in ("paraformer-zh", "fsmn-vad", "ct-punc", "cam++") else mid   # tên FunASR tự hiểu / mã đầy đủ
+
+
 def step_asr(wd: Path, force=False):
     print("[3] Nhận dạng tiếng Trung (FunASR)")
     if done(wd, "segments.zh.json", force=force):
@@ -284,14 +312,17 @@ def step_asr(wd: Path, force=False):
     from funasr import AutoModel
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "audio/vocals.wav",
         "-ac", "1", "-ar", "16000", wd / "audio/vocals_16k.wav"])
-    ms = Path(os.environ.get("MODELSCOPE_CACHE", Path.home() / ".cache/modelscope"))
-    if not list(ms.rglob("*paraformer*")):
-        print("  Lần đầu chạy: đang tải model nhận dạng (~1GB từ ModelScope). Mạng chậm có thể mất 10–30 phút.", flush=True)
+    paths = {n: local_model(n) for n in ("paraformer-zh", "fsmn-vad", "ct-punc", "cam++")}
+    missing = [n for n, p in paths.items() if p == n]
+    if missing:
+        print(f"  Chưa có model {', '.join(missing)} trên máy → tải từ ModelScope (lần đầu ~2GB, mạng chậm có thể mất 10–30 phút).", flush=True)
     else:
-        print("  Đang nạp model nhận dạng…", flush=True)
+        print("  Đang nạp model nhận dạng từ máy (không cần mạng)…", flush=True)
+    for n, p in paths.items():
+        print(f"    {n}: {p}", flush=True)
     t0 = time.time()
-    model = AutoModel(model="paraformer-zh", vad_model="fsmn-vad", device=DEVICE, disable_update=True,
-                      punc_model="ct-punc", spk_model="cam++")
+    model = AutoModel(model=paths["paraformer-zh"], vad_model=paths["fsmn-vad"], device=DEVICE, disable_update=True,
+                      punc_model=paths["ct-punc"], spk_model=paths["cam++"], check_latest=False)
     print(f"  Nạp model xong sau {time.time() - t0:.0f}s. Đang nhận dạng trên {DEVICE.upper()}"
           + (" (CPU sẽ chậm hơn GPU nhiều lần)" if DEVICE == "cpu" else "") + "…", flush=True)
     res = model.generate(input=str(wd / "audio/vocals_16k.wav"), batch_size_s=300)
@@ -554,7 +585,7 @@ def detect_emotion(wav: Path) -> tuple[str, str]:
     try:
         if "_SV" not in globals():
             from funasr import AutoModel
-            _SV = AutoModel(model="iic/SenseVoiceSmall", device=DEVICE, disable_update=True)
+            _SV = AutoModel(model=local_model("sensevoice"), device=DEVICE, disable_update=True, check_latest=False)
         text = _SV.generate(input=str(wav), language="zh", use_itn=False)[0]["text"]
         tags = re.findall(r"<\|([A-Za-z_]+)\|>", text)
         emo = next((t for t in tags if t in {"HAPPY", "SAD", "ANGRY", "NEUTRAL", "FEARFUL", "DISGUSTED", "SURPRISED"}), "")
@@ -570,7 +601,7 @@ def detect_emotions(wavs: list[Path]) -> list[tuple[str, str]]:
     try:
         if "_SV" not in globals():
             from funasr import AutoModel
-            _SV = AutoModel(model="iic/SenseVoiceSmall", device=DEVICE, disable_update=True)
+            _SV = AutoModel(model=local_model("sensevoice"), device=DEVICE, disable_update=True, check_latest=False)
         res = _SV.generate(input=[str(w) for w in wavs], language="zh", use_itn=False, batch_size=16)
         out = []
         for r in res:

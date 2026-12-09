@@ -350,6 +350,10 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
         m = re.search(r"(?:[A-Za-z]:\\[^\s'\"]+|/[^\s'\"]+)", text[text.find("Errno 28") - 300:] if "Errno 28" in text else "")
         return ("Ổ đĩa đã đầy" + (f" ({m.group(0)[:3]})" if m and ":" in m.group(0)[:3] else "") +
                 ". Dọn bớt ổ đĩa (chạy DonDepOC.bat để dọn file tạm trên ổ C) rồi bấm Chạy tiếp.")
+    m = re.search(r"Download: (\S+) failed!: (.+)", text)
+    if m:                                       # FunASR nuốt lỗi tải/kiểm tra model rồi báo "not registered"
+        return (f"Không tải / kiểm tra được model {m.group(1).split('/')[-1][:60]} từ ModelScope: {m.group(2).strip()[:160]}. "
+                "Kiểm tra mạng (và dung lượng ổ đĩa) rồi bấm Chạy tiếp.")
     m = re.search(r"'([\w\-\+\.]+)' is not registered", text)
     if m:                                       # FunASR: lỗi thật ở đây, danh sách import lỗi bên dưới thường không liên quan
         return (f"FunASR không dựng được thành phần “{m.group(1)}”. Thường do phiên bản FunASR không khớp model "
