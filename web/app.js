@@ -156,7 +156,7 @@ async function viewProjects(main) {
     if (!box) return;
     if (!st || st.llm.ready) { box.innerHTML = ""; return; }
     if (st.llm.checking) {
-      box.innerHTML = `<div class="notice"><p><span class="spin"></span> Đang kiểm tra kết nối AI dịch…</p></div>`;
+      box.innerHTML = `<div class="notice"><p><span class="spin"></span> Đang kiểm tra kết nối AI dịch${st.llm.waited ? ` (${st.llm.waited}s, tối đa 60s)` : ""}… Vẫn thêm video được.</p></div>`;
       return;
     }
     box.innerHTML = "";
@@ -177,7 +177,9 @@ async function viewProjects(main) {
   if (st?.llm.checking) {                // luồng nền đang kiểm tra → hỏi lại mỗi 4 giây, chỉ cập nhật ô thông báo
     const poll = setInterval(async () => {
       const s2 = await loadStatus().catch(() => null);
-      if (s2 && !s2.llm.checking) { clearInterval(poll); renderReady(s2); }
+      if (!s2) return;
+      renderReady(s2);
+      if (!s2.llm.checking) clearInterval(poll);
     }, 4000);
     onCleanup(() => clearInterval(poll));
   }
@@ -235,7 +237,7 @@ function openNewSheet({ file, url }) {
   const o = { tts: seed ? "vc" : "edge", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
   if (seed && (!last.tts || (last.tts === "edge" && !last.tts_manual))) o.tts = "vc";        // có Seed-VC thì mặc định giọng người gốc
   if ((o.tts === "vc" && !seed) || (o.tts === "eleven" && !eleven) || (o.tts === "clone" && !vieneu)) o.tts = "edge";
-  const llmReady = st.llm?.ready;
+  const llmReady = st.llm?.ready || st.llm?.checking;          // đang kiểm tra: vẫn cho dịch, lỗi thật sẽ báo rõ ở bước dịch
 
   const voice = (v, title, desc, ok = true, need = "") => `
     <label class="choice"><input type="radio" name="tts" value="${v}" ${o.tts === v ? "checked" : ""} ${ok ? "" : "disabled"}>
@@ -296,7 +298,7 @@ function openNewSheet({ file, url }) {
       </details>
     </div>
     <div class="sheet-foot">
-      ${llmReady ? "" : `<span class="muted" style="margin-right:auto">Thêm API key trong Cài đặt trước khi dịch</span>`}
+      ${llmReady ? "" : `<span class="muted" style="margin-right:auto">${esc(st.llm?.hint || "Chưa kết nối AI dịch")}</span>`}
       <button type="button" class="btn" data-close>Huỷ</button>
       <button type="submit" class="btn primary" ${llmReady ? "" : "disabled"}>Bắt đầu dịch</button>
     </div>

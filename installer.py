@@ -207,7 +207,7 @@ def install_claude_code():
 NOT_LOGGED = re.compile(r"/login|not logged in|log ?in to|invalid api key|please run|oauth|credential", re.I)
 
 
-def claude_code_ready() -> tuple[bool, str]:
+def claude_code_ready(timeout: int | None = None) -> tuple[bool, str]:
     """Thử gọi `claude -p` thật. Trả (ok, thông báo). Lỗi lạ thì trả nguyên văn để biết đúng nguyên nhân."""
     exe = claude_code_path()
     if not exe:
@@ -217,9 +217,11 @@ def claude_code_ready() -> tuple[bool, str]:
         env.pop(k, None)                              # có 2 biến này Claude Code sẽ bỏ qua gói Pro
     try:
         r = subprocess.run([exe, "-p", "--output-format", "text"], input="Reply with exactly: OK",
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=180)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                           timeout=timeout or int(os.environ.get("CLAUDE_CHECK_TIMEOUT", "60")))
     except subprocess.TimeoutExpired:
-        return False, "Claude Code không trả lời sau 3 phút. Thử mở PowerShell gõ claude xem có hỏi gì không."
+        return False, ("Claude Code không trả lời sau 1 phút. Mở PowerShell gõ  claude  xem nó có đang hỏi gì không "
+                       "(đăng nhập, tin tưởng thư mục…), trả lời xong bấm Kiểm tra lại.")
     except Exception as e:
         return False, f"Không chạy được Claude Code ({exe}): {e}"
     out, err = (r.stdout or "").strip(), (r.stderr or "").strip()

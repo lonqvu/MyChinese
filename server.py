@@ -807,8 +807,48 @@ def gpu_info():
 _OLLAMA = {"state": (False, []), "checked": 0}
 
 
+CC_FILE = Path(__file__).with_name("cache") / "claude_code_state.json"
+
+
+def _cc_check():
+    """Kiểm tra Claude Code 1 lần (tối đa 60s), lưu kết quả ra file để lần mở app sau hiện ngay."""
+    if _CC.get("running"):
+        return
+    _CC["running"], _CC["started"] = True, time.time()
+    try:
+        _CC["state"], _CC["checked"] = ins.claude_code_ready(), time.time()
+        try:
+            CC_FILE.parent.mkdir(exist_ok=True)
+            CC_FILE.write_text(json.dumps({"ok": _CC["state"][0], "hint": _CC["state"][1], "at": _CC["checked"]}), encoding="utf-8")
+        except OSError:
+            pass
+    except Exception as err:  # noqa: BLE001
+        _CC["state"], _CC["checked"] = (False, f"Không kiểm tra được Claude Code: {err}"), time.time()
+    finally:
+        _CC["running"] = False
+
+
+def _cc_loop():
+    """Luồng riêng cho Claude Code (không chờ kiểm tra GPU): chạy ngay khi mở app, rồi định kỳ
+    (thành công: 30 phút/lần, lỗi: 2 phút/lần)."""
+    saved = read_json(CC_FILE, None)
+    if saved and time.time() - saved.get("at", 0) < 86400:          # kết quả trong 24h → hiện ngay
+        _CC["state"], _CC["checked"] = (bool(saved.get("ok")), saved.get("hint", "")), saved["at"]
+    while True:
+        try:
+            e = env_values()
+            if (e.get("LLM_PROVIDER") or "") == "claude_code" and ins.claude_code_path():
+                ttl = 1800 if _CC["state"][0] else 120
+                if time.time() - _CC["checked"] > ttl or not _CC.get("verified"):
+                    _cc_check()
+                    _CC["verified"] = True
+        except Exception as err:  # noqa: BLE001
+            print(f"[claude-check] {err}")
+        time.sleep(10)
+
+
 def _probe_loop():
-    """Luồng nền: cập nhật GPU (30 phút/lần), Ollama (20 giây/lần), Claude Code (khi hết hạn cache).
+    """Luồng nền: cập nhật GPU (30 phút/lần), Ollama (20 giây/lần).
     /api/status chỉ đọc kết quả đã lưu nên luôn trả về ngay."""
     last_gpu = 0
     while True:
@@ -818,11 +858,6 @@ def _probe_loop():
                 last_gpu = now
                 _gpu_probe()
             _OLLAMA["state"], _OLLAMA["checked"] = ins.ollama_status(), time.time()
-            e = env_values()
-            if (e.get("LLM_PROVIDER") or "") == "claude_code" and ins.claude_code_path():
-                ttl = 600 if _CC["state"][0] else 120
-                if time.time() - _CC["checked"] > ttl:
-                    _CC["state"], _CC["checked"] = ins.claude_code_ready(), time.time()
         except Exception as err:  # noqa: BLE001
             print(f"[probe] {err}")
         time.sleep(20)
@@ -835,6 +870,7 @@ def _start_probe():
     if n:
         print(f"Đã dọn {n} file tạm cũ trong {portable.TMP}")
     threading.Thread(target=_probe_loop, daemon=True, name="probe").start()
+    threading.Thread(target=_cc_loop, daemon=True, name="claude-check").start()
 
 
 def disks() -> list[dict]:
@@ -866,11 +902,13 @@ def llm_state(e: dict, fresh: bool = False) -> dict:
         if not ins.claude_code_path():
             return {"provider": prov, "ready": False, "hint": "Cài Claude Code ở mục Thành phần"}
         if fresh:                                    # bấm "Kiểm tra lại" → kiểm tra thật ngay
-            _CC["state"], _CC["checked"] = ins.claude_code_ready(), time.time()
-        if not _CC["checked"]:
-            return {"provider": prov, "ready": False, "checking": True, "hint": "Đang kiểm tra Claude Code…"}
-        ok, hint = _CC["state"]                      # còn lại đọc kết quả luồng nền đã kiểm tra
-        return {"provider": prov, "ready": ok, "hint": hint}
+            _cc_check()
+        if not _CC["checked"]:                       # chưa có kết quả nào (lần đầu mở app)
+            waited = int(time.time() - _CC.get("started", time.time()))
+            return {"provider": prov, "ready": False, "checking": True, "waited": waited,
+                    "hint": "Đang kiểm tra Claude Code…"}
+        ok, hint = _CC["state"]                      # kết quả gần nhất (luồng nền tự kiểm tra lại)
+        return {"provider": prov, "ready": ok, "hint": hint, "rechecking": bool(_CC.get("running"))}
     if prov == "ollama":
         ok, models = ins.ollama_status() if fresh else _OLLAMA["state"]
         want = e.get("OLLAMA_MODEL") or "qwen2.5:14b"
