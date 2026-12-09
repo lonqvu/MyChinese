@@ -1340,6 +1340,10 @@ def main():
     a = p.parse_args()
     global TTS_ENGINE
     TTS_ENGINE = a.tts
+    if TTS_ENGINE == "vc" and _seedvc_python() == sys.executable:      # không thấy venv của Seed-VC
+        print("! Chưa cài Seed-VC (mục Thành phần) → tạm dùng giọng edge. Cài xong bấm Làm lại giọng + video.")
+        TTS_ENGINE = "edge"
+    print(f"Giọng đọc: {TTS_ENGINE}")
 
     wd = Path(a.out)
     wd.mkdir(parents=True, exist_ok=True)

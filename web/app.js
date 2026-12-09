@@ -202,8 +202,9 @@ function closeSheet() { $$(".scrim, .sheet").forEach((n) => n.remove()); }
 function openNewSheet({ file, url }) {
   const st = STATUS || {};
   const last = store.get("dd-options", {});
-  const o = { tts: "edge", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
   const seed = st.addons?.seedvc, eleven = st.eleven, vieneu = st.addons?.vieneu;
+  const o = { tts: seed ? "vc" : "edge", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
+  if (seed && (!last.tts || (last.tts === "edge" && !last.tts_manual))) o.tts = "vc";        // có Seed-VC thì mặc định giọng người gốc
   if ((o.tts === "vc" && !seed) || (o.tts === "eleven" && !eleven) || (o.tts === "clone" && !vieneu)) o.tts = "edge";
   const llmReady = st.llm?.ready;
 
@@ -284,7 +285,7 @@ function openNewSheet({ file, url }) {
     e.preventDefault();
     const f = new FormData(sheet);
     const opts = {
-      tts: f.get("tts"), mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
+      tts: f.get("tts"), tts_manual: f.get("tts") === "edge" && seed, mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
     };
     store.set("dd-options", { ...opts, glossary: "", cookies: "" });

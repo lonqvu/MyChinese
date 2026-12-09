@@ -329,8 +329,20 @@ def job_summary(d: Path) -> dict:
     }
 
 
+def pick_tts(o: dict) -> str:
+    """Giọng mặc định: Seed-VC (vc) nếu đã cài, không thì edge. Dự án đang để edge (không phải bạn tự chọn trên web)
+    mà máy có Seed-VC → tự nâng lên vc (tắt bằng TTS_AUTO_VC=0 trong .env). Chọn vc mà chưa cài Seed-VC → lùi về edge để video vẫn chạy được."""
+    tts = o.get("tts") or "edge"
+    has_vc = ins.seedvc_installed()
+    if tts == "edge" and has_vc and not o.get("tts_manual") and env_values().get("TTS_AUTO_VC", "1") != "0":
+        return "vc"
+    if tts == "vc" and not has_vc:
+        return "edge"
+    return tts
+
+
 def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
-    args = [src, "--out", str(d), "--tts", o.get("tts", "edge"),
+    args = [src, "--out", str(d), "--tts", pick_tts(o),
             "--orig-voice-vol", str(0.0 if o.get("mode") == "dub" else o.get("orig_vol", 0.12))]
     if o.get("burn_subs", True):
         args.append("--burn-subs")
@@ -674,7 +686,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS"]
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
