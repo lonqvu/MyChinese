@@ -192,11 +192,26 @@ def python_ok(py: Path) -> bool:
         return False
 
 
+def venv_base_outside(path: Path) -> str | None:
+    """Python gốc của môi trường ảo nằm ngoài thư mục app (vd bản cũ cài Python ở ổ C) → trả đường dẫn đó."""
+    cfg = path / "pyvenv.cfg"
+    if not cfg.exists():
+        return None
+    for ln in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if ln.split("=")[0].strip() == "home":
+            home = Path(ln.split("=", 1)[1].strip()).resolve()
+            root = ROOT.resolve()
+            return None if root in home.parents else str(home)
+    return None
+
+
 def make_venv(path: Path, py: Path) -> None:
-    if python_ok(py):
+    outside = venv_base_outside(path)
+    if python_ok(py) and not outside:
         return
     if path.exists():
-        say(f"! Môi trường {path} hỏng (thường do chuyển thư mục app) → tạo lại")
+        why = f"đang dùng Python ngoài thư mục app ({outside})" if outside else "hỏng (thường do chuyển thư mục app)"
+        say(f"! Môi trường {path} {why} → tạo lại trong thư mục app")
         shutil.rmtree(path, ignore_errors=True)
     rc, _ = run(uv("venv", path, "--python", PYVER))
     if rc != 0 or not python_ok(py):
@@ -260,7 +275,7 @@ def main_req(cfg: dict) -> str:
 
 def main_ready(cfg: dict) -> bool:
     st = read_stamp(STAMP)
-    return python_ok(PY) and st.get("digest") == digest(main_req(cfg))
+    return python_ok(PY) and not venv_base_outside(VENV) and st.get("digest") == digest(main_req(cfg))
 
 
 def install_main(cfg: dict, force=False) -> None:
@@ -297,7 +312,7 @@ PIP_NAME = {"yaml": "pyyaml", "cv2": "opencv-python", "sklearn": "scikit-learn",
 
 
 def seedvc_installed() -> bool:
-    return python_ok(SPY) and (SV / "inference.py").exists() and bool(read_stamp(SV_STAMP).get("tested"))
+    return python_ok(SPY) and not venv_base_outside(SV / ".venv") and (SV / "inference.py").exists() and bool(read_stamp(SV_STAMP).get("tested"))
 
 
 def seedvc_source() -> None:
@@ -415,6 +430,19 @@ def in_venv(args: list[str]) -> int:
     return subprocess.call([str(PY), __file__, *args])
 
 
+def check_location(line) -> None:
+    """Báo nếu có thứ gì app dùng nằm ngoài thư mục app (vd ổ C)."""
+    drive = ROOT.resolve().drive.upper()
+    if IS_WIN and drive == "C:":
+        line("⚠️ ", "Vị trí app", f"{ROOT} đang ở ổ C → chuyển cả thư mục sang D: rồi mở lại")
+    bad = portable.outside_paths()
+    if bad:
+        for name, path in bad:
+            line("❌", "Ngoài thư mục app", f"{name} = {path} → chọn Cài / sửa thư viện để làm lại")
+    else:
+        line("✅", "Vị trí", f"Python, thư viện, model, file tạm đều trong {ROOT}")
+
+
 def cmd_check() -> int:
     import importlib
     problems = 0
@@ -425,6 +453,7 @@ def cmd_check() -> int:
         print(f"{icon} {name:<22} {detail}")
 
     print(f"\nPython {sys.version.split()[0]}  ({sys.executable})")
+    check_location(line)
     st = read_stamp(STAMP)
     line("✅" if st else "❌", "Thư viện chính", f"đúng bản khoá, cài lúc {st['at']}" if st else "chưa cài xong → chọn Cài / sửa")
     try:

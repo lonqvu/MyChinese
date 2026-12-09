@@ -5,7 +5,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
 export UV_CACHE_DIR="$ROOT/cache/uv" UV_PYTHON_INSTALL_DIR="$ROOT/cache/python" \
-       UV_PYTHON_PREFERENCE=only-managed UV_LINK_MODE=hardlink PYTHONIOENCODING=utf-8
+       UV_PYTHON_PREFERENCE=only-managed UV_LINK_MODE=hardlink PYTHONIOENCODING=utf-8 \
+       UV_PYTHON_INSTALL_BIN=0 UV_PYTHON_BIN_DIR="$ROOT/cache/python/bin" UV_TOOL_DIR="$ROOT/cache/uv-tools" \
+       UV_TOOL_BIN_DIR="$ROOT/cache/uv-tools/bin" UV_NO_CONFIG=1 PYTHONNOUSERSITE=1 \
+       TMPDIR="$ROOT/cache/tmp"
+unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
+mkdir -p "$ROOT/cache/tmp"
 
 UV="$(ls "$ROOT"/tools/uv/uv "$ROOT"/tools/uv/bin/uv 2>/dev/null | head -1 || true)"
 [ -n "$UV" ] || UV="$(command -v uv || true)"

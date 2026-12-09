@@ -42,6 +42,10 @@ web/ prompts/ extras/       giao diện, prompt mặc định, script phụ (so 
 - App và Seed-VC dùng chung 1 cache, torch được hard-link → không tốn 2 lần dung lượng.
 - Lỗi mạng tự thử lại 3 lần; lỗi file đang bị khoá / hết ổ báo rõ cách sửa.
 - Thư viện tuỳ chọn (VieNeu, yt-dlp mới) cũng đi qua manager, không cài lung tung vào `.venv`.
+- **Không đụng ổ C**: Python (`cache\python`), thư viện (`.venv`, `seed-vc\.venv`), cache cài đặt, model, file tạm,
+  cache NVIDIA/matplotlib/numba đều bị ép vào thư mục app, kể cả khi Windows đã đặt sẵn biến trỏ về C.
+  Không đăng ký Python vào registry, không tạo lối tắt python.exe, bỏ qua thư viện `pip --user` và cấu hình uv trên ổ C.
+  `.venv` cũ đang dựa vào Python ở ổ C sẽ tự được tạo lại trong thư mục app. Menu 7 có dòng **Vị trí** để kiểm tra.
 
 Dòng lệnh (từ thư mục app): `DouyinDub.bat <lệnh>` hoặc `bash douyin.sh <lệnh>`:
 ```bat

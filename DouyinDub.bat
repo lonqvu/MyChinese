@@ -12,6 +12,20 @@ set "UV_PYTHON_INSTALL_DIR=%~dp0cache\python"
 set "UV_PYTHON_PREFERENCE=only-managed"
 set "UV_LINK_MODE=hardlink"
 set "UV_NO_PROGRESS="
+set "UV_PYTHON_INSTALL_BIN=0"
+set "UV_PYTHON_INSTALL_REGISTRY=0"
+set "UV_PYTHON_BIN_DIR=%~dp0cache\python\bin"
+set "UV_TOOL_DIR=%~dp0cache\uv-tools"
+set "UV_TOOL_BIN_DIR=%~dp0cache\uv-tools\bin"
+set "UV_NO_CONFIG=1"
+set "PYTHONNOUSERSITE=1"
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "VIRTUAL_ENV="
+rem File tam cung o thu muc app (TEMP mac dinh cua Windows nam o o C)
+if not exist "%~dp0cache\tmp" mkdir "%~dp0cache\tmp"
+set "TEMP=%~dp0cache\tmp"
+set "TMP=%~dp0cache\tmp"
 
 call :find_uv
 if not defined UV (
