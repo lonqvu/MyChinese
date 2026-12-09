@@ -365,12 +365,35 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
     return f"Bước {where} gặp lỗi. Xem chi tiết lỗi bên dưới."
 
 
-def error_excerpt(lines: list[str], n: int = 30) -> str:
-    """Vài dòng cuối có ích để người dùng xem / gửi đi (bỏ dòng lệnh ffmpeg dài)."""
+KEY_ERR = re.compile(r"is not registered|✖ LỖI|Error:|Exception:|No space left|Errno|\bLỖI\b|failed|không", re.I)
+
+
+def error_excerpt(lines: list[str], n: int = 200) -> str:
+    """Đoạn log để xem / gửi đi: từ dòng "✖ LỖI" (hoặc Traceback cuối) đến hết, tối đa n dòng.
+    Bỏ dòng lệnh ffmpeg dài. Không cắt cụt phần giữa — dòng nguyên nhân thường nằm ngay sau "✖ LỖI"."""
     keep = [l for l in lines if l.strip() and not l.startswith(("  $ ", "$ "))]
-    tb = next((i for i in range(len(keep) - 1, -1, -1) if keep[i].startswith("Traceback")), None)
-    part = keep[tb:] if tb is not None and len(keep) - tb <= 40 else keep[-n:]
-    return "\n".join(part[-40:])
+    start = next((i for i in range(len(keep) - 1, -1, -1) if keep[i].startswith("✖ LỖI")), None)
+    if start is None:
+        start = next((i for i in range(len(keep) - 1, -1, -1) if keep[i].startswith("Traceback")), None)
+    if start is None:
+        start = max(0, len(keep) - 40)
+    start = max(0, start - 8)                      # thêm vài dòng trước đó làm ngữ cảnh
+    return "\n".join(keep[start:start + n])
+
+
+def error_key_lines(detail: str, limit: int = 8) -> list[str]:
+    """Những dòng nói lên nguyên nhân (để hiện to ở đầu khung lỗi)."""
+    out = []
+    detail = detail.split("Recorded import failures")[0]   # danh sách import lỗi của FunASR thường không liên quan
+    for l in detail.splitlines():
+        t = l.strip()
+        if KEY_ERR.search(t) and not t.startswith(("File ", "During handling", "The above exception")) \
+                and t not in out and len(t) > 8:
+            out.append(t[:400])
+    # ưu tiên dòng "is not registered" + dòng lỗi cuối cùng (thường là nguyên nhân gốc)
+    pri = [l for l in out if "is not registered" in l or l.startswith("✖")]
+    rest = [l for l in out if l not in pri]
+    return (pri + rest[-(limit - len(pri)):])[:limit] if out else []
 
 
 def run_generator(task: Task, gen):
@@ -427,7 +450,8 @@ def job_summary(d: Path) -> dict:
         "edited": st.get("edited", 0),
         "review": st.get("review"), "package": read_json(d / "package.json"),
         "step_times": st.get("step_times", {}),
-        "error_detail": st.get("error_detail", ""), "failed_step": st.get("failed_step"),
+        "error_detail": st.get("error_detail", ""),
+        "error_keys": error_key_lines(st.get("error_detail", "")) if st.get("status") == "failed" else [], "failed_step": st.get("failed_step"),
         "last_task": next((tk.id for tk in reversed(list(TASKS.values())) if tk.job_id == d.name), None),
     }
 

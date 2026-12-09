@@ -84,6 +84,10 @@ async function loadStatus() {
   return STATUS;
 }
 
+const STEP_NAME_BY_TAG = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò phụ đề Trung", "3": "Nhận dạng lời thoại",
+  "3c": "Đo ngữ điệu", "3d": "Giọng mẫu", "3b": "Bảng tên riêng", "4": "Dịch", "6": "Đọc tiếng Việt",
+  "6b": "Kiểm tra đồng bộ", "5": "Phụ đề", "7": "Trộn âm", "8": "Xuất video", "9": "Tiêu đề, mô tả" };
+
 // ------------------------------------------------------------------ điều hướng
 const routes = [
   [/^#?\/?$/, viewProjects, "projects"],
@@ -433,15 +437,27 @@ async function viewProject(main, id) {
     if (j.status === "done" || j.status === "idle") { box.innerHTML = ""; return; }
     if (j.status === "failed" || j.status === "stopped") {
       const failed = j.status === "failed";
-      box.innerHTML = `<div class="notice ${failed ? "err" : ""} fail">
-        <div class="fail-main"><p><b>${failed ? "Chưa xong:" : "Đã dừng."}</b> ${esc(failed ? (j.error || "Có lỗi không rõ.") : "Các bước đã xong vẫn được giữ.")}</p>
-          <span class="fail-act">${failed ? `<button class="btn" id="copyErr">Sao chép lỗi</button>` : ""}<button class="btn dark" id="cont">Chạy tiếp</button></span></div>
-        ${failed && j.error_detail ? `<details class="more"><summary>Chi tiết lỗi</summary><pre class="log err-log">${esc(j.error_detail)}</pre></details>` : ""}
-      </div>`;
+      const stepName = STEP_NAME_BY_TAG[j.failed_step] || "";
+      box.innerHTML = failed ? `<section class="errpanel" role="alert">
+        <div class="errpanel-head">
+          <div><h2>Lỗi${stepName ? ` ở bước ${esc(stepName)}` : ""}</h2>
+            <p class="errmsg">${esc(j.error || "Có lỗi không rõ.")}</p></div>
+          <div class="fail-act"><button class="btn" id="copyErr">Sao chép lỗi</button><button class="btn dark" id="cont">Chạy tiếp</button></div>
+        </div>
+        ${(j.error_keys || []).length ? `<div class="errkeys"><h3>Dòng báo nguyên nhân</h3>
+          <ol>${j.error_keys.map((l) => `<li>${esc(l)}</li>`).join("")}</ol></div>` : ""}
+        ${j.error_detail ? `<details class="errfull" open><summary>Toàn bộ đoạn lỗi (${j.error_detail.split("\n").length} dòng)</summary>
+          <pre class="errlog">${esc(j.error_detail)}</pre></details>` : ""}
+        <div class="errlinks"><a class="btn ghost" href="/api/jobs/${id}/log/download">Tải file log đầy đủ</a>
+          <button class="btn ghost" id="toTech">Xem nhật ký theo từng bước</button></div>
+      </section>` : `<div class="notice fail"><div class="fail-main"><p><b>Đã dừng.</b> Các bước đã xong vẫn được giữ.</p>
+          <span class="fail-act"><button class="btn dark" id="cont">Chạy tiếp</button></span></div></div>`;
+      const tt = $("#toTech", box);
+      if (tt) tt.onclick = () => { const tab = $$('[role="tab"]', page).find((b) => /kỹ thuật/.test(b.textContent)); tab?.click(); tab?.scrollIntoView({ behavior: "smooth" }); };
       $("#cont", box).onclick = () => runMode("continue");
       const cp = $("#copyErr", box);
       if (cp) cp.onclick = async () => {
-        const text = `Douyin Dub lỗi\nDự án: ${j.name}\nBước: ${j.failed_step || ""}\n${j.error}\n\n${j.error_detail || ""}`;
+        const text = `Douyin Dub lỗi\nDự án: ${j.name}\nBước: ${stepName || j.failed_step || ""}\n${j.error}\n\nNguyên nhân:\n${(j.error_keys || []).join("\n")}\n\n${j.error_detail || ""}`;
         try { await navigator.clipboard.writeText(text); toast("Đã sao chép, dán vào tin nhắn để gửi"); }
         catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); toast("Đã sao chép"); }
       };

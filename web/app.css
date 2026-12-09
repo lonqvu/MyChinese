@@ -330,7 +330,7 @@ details.menu .menu-pop .btn { justify-content: flex-start; }
 
 /* lỗi */
 .job-status { display: grid; gap: 4px; justify-items: start; min-width: 0; }
-.job-err { font-size: 12.5px; color: var(--err); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-err { font-size: 13px; line-height: 1.45; color: var(--err); max-width: 100%; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; white-space: normal; }
 .notice.fail { display: grid; gap: 10px; }
 .fail-main { display: flex; gap: 14px; align-items: center; }
 .fail-main p { flex: 1; }
@@ -387,3 +387,16 @@ pre.log.small { max-height: 140px; font-size: 12px; }
 .style-row { display: grid; grid-template-columns: 200px 1fr; gap: 8px; }
 .style-row input, .style-row textarea { font: inherit; font-size: 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
 .style-row.new input, .style-row.new textarea { border-style: dashed; }
+
+.errpanel { border: 1.5px solid var(--err); border-radius: 14px; background: #FFF7F7; padding: 20px 22px; display: grid; gap: 16px; }
+.errpanel-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
+.errpanel h2 { margin: 0 0 6px; font-size: 20px; color: #8E1F1F; }
+.errmsg { margin: 0; font-size: 16px; line-height: 1.55; color: var(--ink); max-width: 72ch; }
+.errkeys { background: #fff; border: 1px solid #F1CACA; border-radius: 10px; padding: 12px 16px; }
+.errkeys h3 { margin: 0 0 8px; font-size: 14px; color: #8E1F1F; }
+.errkeys ol { margin: 0; padding-left: 22px; display: grid; gap: 6px; }
+.errkeys li { font: 14px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word; color: #3A1414; }
+.errfull summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.errlog { margin: 10px 0 0; max-height: 62vh; overflow: auto; background: #1F2430; color: #E8ECF2; border-radius: 10px; padding: 14px 16px;
+  font: 13.5px/1.55 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.errlinks { display: flex; gap: 8px; flex-wrap: wrap; }
