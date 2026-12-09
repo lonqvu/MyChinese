@@ -709,18 +709,66 @@ def stop_task(task_id: str):
 _GPU = {"checked": 0, "info": None}
 
 
-def gpu_info():
-    if time.time() - _GPU["checked"] < 600:
-        return _GPU["info"]
+def _gpu_probe():
+    """nvidia-smi (nhanh, ~0.2s) để hiện tên GPU; rồi kiểm tra torch có dùng được CUDA không
+    (chậm vì phải nạp torch → chỉ chạy ngầm, không bao giờ làm chậm trang)."""
+    info = None
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            out = subprocess.run([smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
+            if out:
+                name, mem = [x.strip() for x in out[0].rsplit(",", 1)]
+                info = {"name": name, "vram": round(float(mem) / 1024, 1), "torch_cuda": None}
+        except Exception:  # noqa: BLE001
+            pass
+    _GPU["info"], _GPU["checked"] = info, time.time()
     code = ("import json,torch\nif torch.cuda.is_available():\n p=torch.cuda.get_device_properties(0)\n"
             " print(json.dumps({'name':p.name,'vram':round(p.total_memory/1024**3,1)}))\nelse:\n print('null')")
     try:
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60).stdout.strip()
-        _GPU["info"] = json.loads(out.splitlines()[-1]) if out else None
-    except Exception:
-        _GPU["info"] = None
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120).stdout.strip()
+        t = json.loads(out.splitlines()[-1]) if out else None
+    except Exception:  # noqa: BLE001
+        t = None
+    if t:
+        _GPU["info"] = {**t, "torch_cuda": True}
+    elif info:
+        _GPU["info"] = {**info, "torch_cuda": False}     # có card nhưng torch bản CPU → cần cài lại torch CUDA
     _GPU["checked"] = time.time()
+
+
+def gpu_info():
     return _GPU["info"]
+
+
+_OLLAMA = {"state": (False, []), "checked": 0}
+
+
+def _probe_loop():
+    """Luồng nền: cập nhật GPU (30 phút/lần), Ollama (20 giây/lần), Claude Code (khi hết hạn cache).
+    /api/status chỉ đọc kết quả đã lưu nên luôn trả về ngay."""
+    last_gpu = 0
+    while True:
+        now = time.time()
+        try:
+            if now - last_gpu > 1800:
+                last_gpu = now
+                _gpu_probe()
+            _OLLAMA["state"], _OLLAMA["checked"] = ins.ollama_status(), time.time()
+            e = env_values()
+            if (e.get("LLM_PROVIDER") or "") == "claude_code" and ins.claude_code_path():
+                ttl = 600 if _CC["state"][0] else 120
+                if time.time() - _CC["checked"] > ttl:
+                    _CC["state"], _CC["checked"] = ins.claude_code_ready(), time.time()
+        except Exception as err:  # noqa: BLE001
+            print(f"[probe] {err}")
+        time.sleep(20)
+
+
+@app.on_event("startup")
+def _start_probe():
+    threading.Thread(target=_probe_loop, daemon=True, name="probe").start()
 
 
 _CC = {"checked": 0, "state": (False, "")}
@@ -731,13 +779,14 @@ def llm_state(e: dict, fresh: bool = False) -> dict:
     if prov == "claude_code":
         if not ins.claude_code_path():
             return {"provider": prov, "ready": False, "hint": "Cài Claude Code ở mục Thành phần"}
-        ttl = 600 if _CC["state"][0] else 20                     # thành công nhớ 10 phút, lỗi chỉ nhớ 20 giây
-        if fresh or time.time() - _CC["checked"] > ttl:
+        if fresh:                                    # bấm "Kiểm tra lại" → kiểm tra thật ngay
             _CC["state"], _CC["checked"] = ins.claude_code_ready(), time.time()
-        ok, hint = _CC["state"]
+        if not _CC["checked"]:
+            return {"provider": prov, "ready": False, "checking": True, "hint": "Đang kiểm tra Claude Code…"}
+        ok, hint = _CC["state"]                      # còn lại đọc kết quả luồng nền đã kiểm tra
         return {"provider": prov, "ready": ok, "hint": hint}
     if prov == "ollama":
-        ok, models = ins.ollama_status()
+        ok, models = ins.ollama_status() if fresh else _OLLAMA["state"]
         want = e.get("OLLAMA_MODEL") or "qwen2.5:14b"
         ready = ok and want in models
         hint = "" if ready else ("Mở ứng dụng Ollama" if not ok else f"Tải model {want} ở mục Thành phần")
@@ -750,7 +799,7 @@ def llm_state(e: dict, fresh: bool = False) -> dict:
 @app.get("/api/status")
 def status():
     e = env_values()
-    ok, models = ins.ollama_status()
+    ok, models = _OLLAMA["state"]
     return {
         "gpu": gpu_info(), "ffmpeg": bool(shutil.which("ffmpeg")), "llm": llm_state(e),
         "eleven": bool(e.get("ELEVENLABS_API_KEY")),

@@ -71,9 +71,13 @@ async function loadStatus() {
   const g = STATUS.gpu;
   const llmName = { anthropic: "Claude API", openai: "GPT", ollama: "Ollama", claude_code: "Claude Pro" }[STATUS.llm.provider] || STATUS.llm.provider;
   const run = STATUS.running.filter((t) => t.kind === "job").length;
+  const gpuRow = !g ? `<span class="dot warn"></span>Không thấy GPU, sẽ chạy CPU`
+    : g.torch_cuda === false ? `<span class="dot err"></span>${esc(g.name)}: PyTorch đang là bản CPU, chạy lại install.bat để dùng GPU`
+    : `<span class="dot ok"></span>${esc(g.name)} · ${g.vram} GB`;
+  const llm = STATUS.llm;
   $("#machine").innerHTML = `
-    <div class="row"><span class="dot ${g ? "ok" : "warn"}"></span>${g ? `${esc(g.name)} · ${g.vram} GB` : "Không thấy GPU, sẽ chạy CPU"}</div>
-    <div class="row"><span class="dot ${STATUS.llm.ready ? "ok" : "err"}"></span>Dịch bằng ${esc(llmName)}${STATUS.llm.ready ? "" : ": chưa sẵn sàng"}</div>
+    <div class="row">${gpuRow}</div>
+    <div class="row"><span class="dot ${llm.ready ? "ok" : llm.checking ? "warn" : "err"}"></span>Dịch bằng ${esc(llmName)}${llm.ready ? "" : llm.checking ? ": đang kiểm tra…" : ": chưa sẵn sàng"}</div>
     ${run ? `<div class="row"><span class="dot warn"></span>${run} video đang chạy</div>` : ""}`;
   return STATUS;
 }
@@ -138,7 +142,10 @@ async function viewProjects(main) {
   </div>`);
   main.append(page);
 
-  if (st && !st.llm.ready) {
+  if (st?.llm.checking) {                // luồng nền đang kiểm tra Claude Code → hỏi lại sau ít giây, không chặn trang
+    const again = setTimeout(async () => { await loadStatus(); if (location.hash === "#/" || !location.hash) router(); }, 4000);
+    onCleanup(() => clearTimeout(again));
+  } else if (st && !st.llm.ready) {
     const n = el(`<div class="notice"><p><b>Còn 1 bước trước khi dịch:</b> <span id="readyHint">${esc(st.llm.hint)}</span></p>
       <button class="btn" id="recheck">Kiểm tra lại</button><a class="btn dark" href="#/settings">Mở Cài đặt</a></div>`);
     $("#ready", page).append(n);

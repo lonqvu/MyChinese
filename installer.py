@@ -117,8 +117,10 @@ def ollama_url() -> str:
 
 def ollama_status() -> tuple[bool, list[str]]:
     import requests
+    # 127.0.0.1 thay cho localhost: trên Windows "localhost" thử IPv6 trước, Ollama không chạy thì treo ~2 giây
+    url = ollama_url().replace("://localhost", "://127.0.0.1")
     try:
-        tags = requests.get(ollama_url() + "/api/tags", timeout=2).json()
+        tags = requests.get(url + "/api/tags", timeout=0.8).json()
         return True, [m["name"] for m in tags.get("models", [])]
     except Exception:
         return False, []
