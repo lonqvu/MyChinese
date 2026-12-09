@@ -4,6 +4,17 @@
 # File nay CHI dung ky tu ASCII.
 Set-Location -LiteralPath $PSScriptRoot
 $ErrorActionPreference = "Continue"
+$log = Join-Path $PSScriptRoot "cache\don_dep_o_C.log"
+New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
+Start-Transcript -Path $log -Force | Out-Null
+trap {
+    Write-Host ""
+    Write-Host ("LOI: " + $_.Exception.Message) -ForegroundColor Red
+    Write-Host ("Dong: " + $_.InvocationInfo.ScriptLineNumber + "  " + $_.InvocationInfo.Line.Trim()) -ForegroundColor Red
+    Write-Host "Log day du: $log" -ForegroundColor Yellow
+    Stop-Transcript | Out-Null
+    exit 1
+}
 $tools = Join-Path $PSScriptRoot "tools"
 $cache = Join-Path $PSScriptRoot "cache"
 New-Item -ItemType Directory -Force -Path $tools, (Join-Path $cache "tmp"), (Join-Path $cache "ollama") | Out-Null
@@ -21,7 +32,7 @@ $before = FreeC
 Say "O C: dang trong $before GB"
 Say ""
 Say "Hay TAT app Douyin Dub (dong cua so den) truoc khi tiep tuc." "Yellow"
-if (-not (Ask "Da tat app, tiep tuc?")) { exit 0 }
+if (-not (Ask "Da tat app, tiep tuc?")) { Stop-Transcript | Out-Null; exit 0 }
 
 # ---------------------------------------------------------------- 1. file tam
 Say ""
@@ -34,8 +45,8 @@ Say "  Da xoa ~$t GB (file dang duoc dung thi bo qua)" "DarkGray"
 Say ""
 Say "[2/5] Cai ffmpeg + uv vao $tools"
 powershell -ExecutionPolicy Bypass -NoProfile -File (Join-Path $PSScriptRoot "setup_windows.ps1") -ToolsOnly
-if (-not (Test-Path "$tools\ffmpeg\bin\ffmpeg.exe")) { Say "  Khong tai duoc ffmpeg -> giu ban tren o C, dung lai." "Red"; exit 1 }
-if (-not ((Test-Path "$tools\uv\uv.exe") -or (Test-Path "$tools\uv\bin\uv.exe"))) { Say "  Khong tai duoc uv -> giu ban tren o C, dung lai." "Red"; exit 1 }
+if (-not (Test-Path "$tools\ffmpeg\bin\ffmpeg.exe")) { throw "Khong tai duoc ffmpeg vao $tools (ban tren o C van giu nguyen)" }
+if (-not ((Test-Path "$tools\uv\uv.exe") -or (Test-Path "$tools\uv\bin\uv.exe"))) { throw "Khong tai duoc uv vao $tools (ban tren o C van giu nguyen)" }
 
 # ---------------------------------------------------------------- 3. go ffmpeg + uv tren o C
 Say ""
@@ -106,4 +117,4 @@ $after = FreeC
 Say ""
 Say ("Xong. O C: $before GB -> $after GB trong (+" + [math]::Round($after - $before, 2) + " GB)") "Green"
 Say "Claude Code, Node.js, Codex van giu tren o C nhu ban chon." "DarkGray"
-Read-Host "Nhan Enter de dong"
+Stop-Transcript | Out-Null
