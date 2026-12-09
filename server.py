@@ -341,6 +341,7 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
         (r"Claude Code chưa đăng nhập", "Claude Code chưa đăng nhập. Mở PowerShell, gõ claude rồi /login bằng tài khoản Claude."),
         (r"hết hạn mức của gói Claude", "Đã hết hạn mức gói Claude lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp."),
         (r"Chưa cài Claude Code", "Chưa cài Claude Code. Cài ở mục Thành phần."),
+        (r"fbgemm\.dll", "Seed-VC thiếu thư viện (lỗi torch 2.4.0 trên Windows). Vào Thành phần → cài lại Seed-VC rồi bấm Chạy tiếp."),
         (r"seed-vc|inference\.py", "Seed-VC lỗi. Kiểm tra mục Thành phần, hoặc chọn giọng khác."),
     ]
     for pat, msg in rules:

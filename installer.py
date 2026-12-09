@@ -86,8 +86,8 @@ def install_seedvc():
     if not venv_python(SEEDVC).exists():
         yield from run_stream(uv("venv", SEEDVC / ".venv", "--python", "3.11"))
     spy = venv_python(SEEDVC)
-    yield "Cài torch 2.4.0 cho Seed-VC (môi trường riêng, ~2.5GB) ..."
-    yield from run_stream(uv("pip", "install", "--python", spy, "torch==2.4.0", "torchvision==0.19.0", "torchaudio==2.4.0",
+    yield "Cài torch 2.4.1 cho Seed-VC (môi trường riêng, ~2.5GB) ..."
+    yield from run_stream(uv("pip", "install", "--python", spy, "torch==2.4.1", "torchvision==0.19.1", "torchaudio==2.4.1",   # 2.4.0 lỗi fbgemm.dll trên Windows
                              "--index-url", "https://download.pytorch.org/whl/cu121"))
     req = [l for l in (SEEDVC / "requirements.txt").read_text(encoding="utf-8").splitlines()
            if l.strip() and not l.strip().startswith(("torch", "torchvision", "torchaudio", "--", "#"))]
