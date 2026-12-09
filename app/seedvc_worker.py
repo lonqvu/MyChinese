@@ -5,10 +5,15 @@ Chạy bằng Python của venv Seed-VC, cwd = thư mục seed-vc:
 Mỗi dòng stdin là 1 JSON: {"source": ..., "target": ..., "output": <thư mục>, "steps": 30}
 Trả về 1 dòng "@@DONE {json}" (hoặc "@@ERR ...") sau mỗi yêu cầu. Dòng khác là log của Seed-VC.
 
-Không sửa code Seed-VC: chỉ nhớ kết quả load_models() để inference.main() khỏi nạp lại model mỗi câu.
+Không sửa code Seed-VC: chỉ bọc kết quả load_models() để
+  - model nạp 1 lần cho mọi câu;
+  - phần phân tích GIỌNG MẪU (whisper, cao độ RMVPE, dấu giọng CAMPPlus) — giống hệt nhau ở mọi câu cùng
+    người nói — tính 1 lần rồi dùng lại. Câu nguồn mỗi lần mỗi khác nên vẫn tính bình thường.
 """
+import hashlib
 import json
 import os
+from collections import OrderedDict
 import sys
 import traceback
 from argparse import Namespace
@@ -18,12 +23,60 @@ import inference  # noqa: E402  (inference.py của Seed-VC)
 
 _orig_load = inference.load_models
 _cache = {}
+STATS = {"hit": 0, "miss": 0}
+
+
+def _key(x) -> str:
+    """Vân tay nội dung 1 tensor / mảng numpy (đủ nhanh: giọng mẫu ≤25s âm thanh)."""
+    t = x.detach().float().cpu().numpy() if hasattr(x, "detach") else x
+    return f"{getattr(t, 'shape', '')}:{hashlib.blake2b(t.tobytes(), digest_size=16).hexdigest()}"
+
+
+def _memo(fn, size=16):
+    """Nhớ kết quả theo nội dung đầu vào (inference.main chỉ đọc kết quả, không sửa tại chỗ).
+    Chỉ GIỮ kết quả của đầu vào gặp từ lần thứ 2 trở đi (= giọng mẫu) → câu nguồn, mỗi câu 1 lần,
+    không chiếm VRAM."""
+    store, seen = OrderedDict(), OrderedDict()
+
+    def wrapped(x, *a, **kw):
+        k = (_key(x), a, tuple(sorted(kw.items())))
+        if k in store:
+            store.move_to_end(k)
+            STATS["hit"] += 1
+            return store[k]
+        STATS["miss"] += 1
+        r = fn(x, *a, **kw)
+        if k in seen:
+            store[k] = r
+            if len(store) > size:
+                store.popitem(last=False)
+        else:
+            seen[k] = True
+            if len(seen) > 512:
+                seen.popitem(last=False)
+        return r
+    return wrapped
+
+
+class _MemoModule:
+    """Bọc model torch (CAMPPlus) — gọi như hàm, các thuộc tính khác chuyển thẳng cho model gốc."""
+
+    def __init__(self, m):
+        self._m, self._call = m, _memo(m)
+
+    def __call__(self, x, *a, **kw):
+        return self._call(x, *a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._m, name)
 
 
 def _cached_load(args):
     key = (bool(args.f0_condition), args.checkpoint, args.config, bool(args.fp16))
     if key not in _cache:
-        _cache[key] = _orig_load(args)
+        model, semantic_fn, f0_fn, vocoder_fn, campplus, mel_fn, mel_args = _orig_load(args)
+        _cache[key] = (model, _memo(semantic_fn), _memo(f0_fn) if f0_fn else f0_fn,
+                       vocoder_fn, _MemoModule(campplus), mel_fn, mel_args)
     inference.fp16 = args.fp16
     return _cache[key]
 
@@ -49,7 +102,7 @@ for line in sys.stdin:
         continue
     try:
         out = run(json.loads(line))
-        print("@@DONE " + json.dumps({"wav": out}), flush=True)
+        print("@@DONE " + json.dumps({"wav": out, "cache": STATS}), flush=True)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         print("@@ERR " + f"{type(e).__name__}: {e}".replace("\n", " "), flush=True)

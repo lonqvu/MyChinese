@@ -1050,18 +1050,28 @@ def _seedvc_python() -> str:
     return sys.executable
 
 
+SEEDVC_STEPS = int(os.getenv("SEEDVC_STEPS", "20"))     # bước khuếch tán mỗi câu: 30 = gốc Seed-VC, 20 ≈ nhanh 1.5x, nghe gần như y hệt
+_GPU_LOCK = threading.Lock()                            # mọi lần đổi giọng (thường trực hay từng câu) đều xếp hàng: 1 câu / GPU
+_LOW_PRIO = {"creationflags": 0x00004000} if os.name == "nt" else {}   # BELOW_NORMAL: máy đỡ đơ khi đang đổi giọng
+
+
+class SeedVCRequestError(RuntimeError):
+    """Seed-VC còn sống nhưng câu này lỗi (vd câu toàn tiếng gió) — không phải lý do khởi động lại."""
+
+
 class _SeedVCWorker:
     """Giữ 1 tiến trình Seed-VC sống suốt lần chạy → model nạp 1 lần thay vì mỗi câu (nhanh hơn nhiều lần).
-    GPU chỉ xử lý 1 câu mỗi lúc nên có khoá; lỗi thì quay về cách cũ (mỗi câu 1 tiến trình)."""
+    Tiến trình chết → tự khởi động lại (tối đa MAX_RESTARTS lần) thay vì bỏ hẳn sang chế độ chạy từng câu."""
+    MAX_RESTARTS = 2
 
     def __init__(self):
-        self.proc, self.lock, self.broken = None, threading.Lock(), False
+        self.proc, self.broken, self.restarts, self.last_err = None, False, 0, ""
 
     def _start(self):
         script = Path(__file__).with_name("seedvc_worker.py").resolve()
         self.proc = subprocess.Popen([_seedvc_python(), str(script)], cwd=SEEDVC_DIR, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                     encoding="utf-8", errors="replace", bufsize=1)
+                                     encoding="utf-8", errors="replace", bufsize=1, **_LOW_PRIO)
         self._wait("@@READY")
         atexit.register(self.close)
         print("  Seed-VC: đã nạp model (dùng lại cho mọi câu)", flush=True)
@@ -1073,21 +1083,36 @@ class _SeedVCWorker:
             if line.startswith(prefix):
                 return line[len(prefix):].strip()
             if line.startswith("@@ERR"):
-                raise RuntimeError(f"Seed-VC lỗi: {line[5:].strip()}")
+                raise SeedVCRequestError(line[5:].strip())
             tail = (tail + [line])[-15:]
         raise RuntimeError("Seed-VC dừng đột ngột:\n" + "\n".join(tail))
 
+    def _alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
     def convert(self, src: Path, ref: Path, odir: Path, steps: int) -> Path:
-        with self.lock:
-            if self.proc is None or self.proc.poll() is not None:
-                self._start()
-            self.proc.stdin.write(json.dumps({"source": str(src.resolve()), "target": str(ref.resolve()),
-                                              "output": str(odir.resolve()), "steps": steps}) + "\n")
-            self.proc.stdin.flush()
-            wav = json.loads(self._wait("@@DONE"))["wav"]
-        if not wav:
-            raise RuntimeError("Seed-VC không tạo ra file")
-        return Path(wav)
+        """Gọi khi đã giữ _GPU_LOCK."""
+        while True:
+            try:
+                if not self._alive():
+                    self._start()
+                self.proc.stdin.write(json.dumps({"source": str(src.resolve()), "target": str(ref.resolve()),
+                                                  "output": str(odir.resolve()), "steps": steps}) + "\n")
+                self.proc.stdin.flush()
+                wav = json.loads(self._wait("@@DONE"))["wav"]
+                if not wav:
+                    raise SeedVCRequestError("Seed-VC không tạo ra file")
+                return Path(wav)
+            except SeedVCRequestError:
+                raise                                   # tiến trình vẫn sống, lỗi riêng câu này
+            except Exception as e:  # noqa: BLE001     # tiến trình chết / không nạp được model
+                self.last_err = str(e)
+                self.close()
+                if self.restarts >= self.MAX_RESTARTS:
+                    self.broken = True
+                    raise
+                self.restarts += 1
+                print(f"  ! Seed-VC dừng đột ngột ({str(e)[-200:]}) → khởi động lại (lần {self.restarts})", flush=True)
 
     def close(self):
         if self.proc and self.proc.poll() is None:
@@ -1096,34 +1121,44 @@ class _SeedVCWorker:
                 self.proc.wait(timeout=10)
             except Exception:  # noqa: BLE001
                 self.proc.kill()
+        self.proc = None
 
 
 _VC = _SeedVCWorker()
 
 
-def _seed_vc(src: Path, ref: Path, out: Path, steps: int = 30):
+def _seed_vc_once(wav_src: Path, ref: Path, odir: Path, steps: int) -> Path:
+    """Cách cũ: 1 tiến trình cho 1 câu (nạp lại model mỗi lần — chậm). Chỉ dùng khi chế độ thường trực hỏng."""
+    cmd = [_seedvc_python(), "inference.py", "--source", wav_src.resolve(), "--target", ref.resolve(),
+           "--output", odir.resolve(), "--diffusion-steps", steps, "--length-adjust", "1.0",
+           "--inference-cfg-rate", "0.7", "--f0-condition", "True", "--auto-f0-adjust", "True",
+           "--semi-tone-shift", "0", "--fp16", "True"]
+    subprocess.run(list(map(str, cmd)), check=True, cwd=SEEDVC_DIR, **_LOW_PRIO)
+    return max((p for p in odir.glob("*.wav") if p.name != "src.wav"), key=lambda p: p.stat().st_mtime)
+
+
+def _seed_vc(src: Path, ref: Path, out: Path, steps: int | None = None):
     """Giữ nguyên nội dung + đường cao độ của câu tiếng Việt (f0-condition) → không làm sai thanh điệu,
     chỉ thay âm sắc thành giọng trong ref. auto-f0-adjust đưa cao độ về đúng tầm giọng người gốc."""
+    steps = steps or SEEDVC_STEPS
     if not ref.exists():
         raise FileNotFoundError(f"Chưa có giọng mẫu: {ref} — chạy bước voices trước")
     odir = Path(str(out) + "_vc")
     odir.mkdir(exist_ok=True)
     wav_src = odir / "src.wav"
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "22050", wav_src])
-    result = None
-    if not _VC.broken:
-        try:
-            result = _VC.convert(wav_src, ref, odir, steps)
-        except Exception as e:  # noqa: BLE001
-            _VC.broken = True
-            print(f"  ! Seed-VC chạy thường trực lỗi ({e}) → chuyển sang chạy từng câu", flush=True)
-    if result is None:
-        cmd = [_seedvc_python(), "inference.py", "--source", wav_src.resolve(), "--target", ref.resolve(),
-               "--output", odir.resolve(), "--diffusion-steps", steps, "--length-adjust", "1.0",
-               "--inference-cfg-rate", "0.7", "--f0-condition", "True", "--auto-f0-adjust", "True",
-               "--semi-tone-shift", "0", "--fp16", "True"]
-        subprocess.run(list(map(str, cmd)), check=True, cwd=SEEDVC_DIR)
-        result = max((p for p in odir.glob("*.wav") if p.name != "src.wav"), key=lambda p: p.stat().st_mtime)
+    with _GPU_LOCK:                                     # cả 2 cách đều chỉ 1 câu chiếm GPU tại 1 thời điểm
+        result = None
+        if not _VC.broken:
+            try:
+                result = _VC.convert(wav_src, ref, odir, steps)
+            except SeedVCRequestError as e:
+                print(f"  ! Seed-VC lỗi ở câu {out.name} ({e}) → thử lại riêng câu này", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! Seed-VC thường trực hỏng sau {_VC.MAX_RESTARTS} lần khởi động lại ({str(e)[-200:]})"
+                      " → chuyển sang chạy từng câu (chậm hơn)", flush=True)
+        if result is None:
+            result = _seed_vc_once(wav_src, ref, odir, steps)
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", result, "-f", "wav", out])
     shutil.rmtree(odir)
 
