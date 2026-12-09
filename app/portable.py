@@ -11,7 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+APP = Path(__file__).resolve().parent         # thư mục code (app/)
+ROOT = APP.parent                             # thư mục gốc của app: .env, cache/, jobs/, web/, prompts/...
 CACHE = ROOT / "cache"
 TOOLS = ROOT / "tools"
 TMP = CACHE / "tmp"

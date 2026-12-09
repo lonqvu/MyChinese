@@ -1,6 +1,10 @@
-"""Các bước cài thêm, gọi từ tab "Cài thêm" của giao diện. Mỗi hàm là generator trả log từng dòng."""
-import portable  # noqa: F401  (model + cache nằm trong thư mục app)
-import io
+"""Thành phần tuỳ chọn, gọi từ mục "Thành phần" của giao diện. Mỗi hàm là generator trả log từng dòng.
+
+Mọi việc cài THƯ VIỆN Python (Seed-VC, VieNeu, yt-dlp, kiểm tra, tải model) đều chuyển cho setup/manager.py,
+để chỉ có MỘT nơi cài theo file khoá → không cài chồng làm hỏng nhau.
+File này chỉ còn phần không phải thư viện Python: Claude Code, Codex CLI, Ollama.
+"""
+import portable  # model + cache nằm trong thư mục app
 import json
 import os
 import platform
@@ -8,10 +12,10 @@ import re
 import shutil
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
-HERE = Path(__file__).parent
+HERE = portable.ROOT                       # thư mục gốc của app
+MANAGER = HERE / "setup" / "manager.py"
 IS_WIN = platform.system() == "Windows"
 SEEDVC = HERE / "seed-vc"
 
@@ -42,50 +46,50 @@ def run_stream(cmd: list, cwd=None):
     yield "✅ Xong" if p.returncode == 0 else f"❌ Lỗi (mã {p.returncode})"
 
 
-def uv(*args) -> list:
-    """Gọi uv qua module Python trong .venv (luôn có vì nằm trong requirements)."""
-    return [sys.executable, "-m", "uv", *args]
+def manager(*args):
+    """Chạy setup/manager.py (cùng Python đang chạy app) và trả log từng dòng."""
+    yield from run_stream([sys.executable, MANAGER, *args])
 
 
-def venv_python(root: Path) -> Path:
-    return root / (".venv/Scripts/python.exe" if IS_WIN else ".venv/bin/python")
+def _install_state() -> dict:
+    try:
+        return json.loads((HERE / "cache" / "install.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
-# ------------------------------------------------------------------ kiểm tra / model
+# ------------------------------------------------------------------ kiểm tra / model / yt-dlp
 def check_env():
-    yield from run_stream([sys.executable, HERE / "check_env.py"])
+    yield from manager("check")
 
 
 def download_models(with_seedvc=False):
-    cmd = [sys.executable, HERE / "download_models.py"] + (["--seedvc"] if with_seedvc else [])
-    yield from run_stream(cmd)
+    yield from manager("models", *(["--seedvc"] if with_seedvc else []))
 
 
 def update_ytdlp():
-    yield from run_stream(uv("pip", "install", "--python", sys.executable, "-U", "yt-dlp"))
+    yield from manager("ytdlp")
 
 
 # ------------------------------------------------------------------ Seed-VC (đổi giọng giống người gốc)
 def seedvc_installed() -> bool:
-    return venv_python(SEEDVC).exists() and (SEEDVC / "inference.py").exists()
+    py = SEEDVC / (".venv/Scripts/python.exe" if IS_WIN else ".venv/bin/python")
+    stamp = SEEDVC / ".venv" / "douyin_install.json"
+    return py.exists() and (SEEDVC / "inference.py").exists() and stamp.exists()
 
 
 def install_seedvc():
-    """Cài / sửa trọn gói + chạy thử đổi giọng thật (cùng script với SuaSeedVC.bat)."""
-    yield from run_stream([sys.executable, HERE / "sua_seedvc.py"])
+    """Cài / sửa trọn gói + chạy thử đổi giọng thật (giống mục Seed-VC trong menu DouyinDub.bat)."""
+    yield from manager("seedvc")
 
 
 # ------------------------------------------------------------------ VieNeu (clone giọng tiếng Việt)
 def install_vieneu():
-    yield from run_stream(uv("pip", "install", "--python", sys.executable, "vieneu"))
+    yield from manager("vieneu", "on")
 
 
 def vieneu_installed() -> bool:
-    try:
-        import importlib.util
-        return importlib.util.find_spec("vieneu") is not None
-    except Exception:
-        return False
+    return bool(_install_state().get("vieneu"))
 
 
 # ------------------------------------------------------------------ Ollama (dịch miễn phí bằng GPU)

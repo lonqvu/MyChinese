@@ -1,10 +1,11 @@
 # Don o C: xoa file tam, go ffmpeg + uv + Ollama cai tren o C, cai lai ban rieng vao thu muc app\tools.
 # KHONG dong vao: Claude Code, Node.js, Codex (giu nguyen tren o C).
-# Chay: chuot phai DonDepOC.bat > Run, hoac:  powershell -ExecutionPolicy Bypass -File don_dep_o_C.ps1
+# Chay: menu DouyinDub.bat > muc C (Don o C)
 # File nay CHI dung ky tu ASCII.
-Set-Location -LiteralPath $PSScriptRoot
+$root = Split-Path -Parent $PSScriptRoot      # thu muc goc cua app (file nay nam trong setup\)
+Set-Location -LiteralPath $root
 $ErrorActionPreference = "Continue"
-$log = Join-Path $PSScriptRoot "cache\don_dep_o_C.log"
+$log = Join-Path $root "cache\don_dep_o_C.log"
 New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
 Start-Transcript -Path $log -Force | Out-Null
 trap {
@@ -15,8 +16,8 @@ trap {
     Stop-Transcript | Out-Null
     exit 1
 }
-$tools = Join-Path $PSScriptRoot "tools"
-$cache = Join-Path $PSScriptRoot "cache"
+$tools = Join-Path $root "tools"
+$cache = Join-Path $root "cache"
 New-Item -ItemType Directory -Force -Path $tools, (Join-Path $cache "tmp"), (Join-Path $cache "ollama") | Out-Null
 
 function Say($m, $c = "Cyan") { Write-Host $m -ForegroundColor $c }
@@ -44,7 +45,7 @@ Say "  Da xoa ~$t GB (file dang duoc dung thi bo qua)" "DarkGray"
 # ---------------------------------------------------------------- 2. cai ban rieng ffmpeg + uv vao tools TRUOC khi go ban o C
 Say ""
 Say "[2/5] Cai ffmpeg + uv vao $tools"
-powershell -ExecutionPolicy Bypass -NoProfile -File (Join-Path $PSScriptRoot "setup_windows.ps1") -ToolsOnly
+powershell -ExecutionPolicy Bypass -NoProfile -File (Join-Path $PSScriptRoot "bootstrap.ps1")
 if (-not (Test-Path "$tools\ffmpeg\bin\ffmpeg.exe")) { throw "Khong tai duoc ffmpeg vao $tools (ban tren o C van giu nguyen)" }
 if (-not ((Test-Path "$tools\uv\uv.exe") -or (Test-Path "$tools\uv\bin\uv.exe"))) { throw "Khong tai duoc uv vao $tools (ban tren o C van giu nguyen)" }
 

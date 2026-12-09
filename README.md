@@ -1,29 +1,62 @@
 # douyin_dub — Video tiếng Trung → thuyết minh / lồng tiếng Việt (chạy local, GPU)
 
 ## Bắt đầu (Windows)
-> Để cả thư mục app ở ổ bạn muốn (vd `D:\DouyinDub`): Python, thư viện, model đều nằm trong `cache\` của thư mục đó,
-> không dùng ổ C (trừ uv/ffmpeg/Claude Code ~300MB). Dung lượng cần: ~10GB, thêm ~5GB nếu cài Seed-VC, 5–10GB cho model Ollama.
+> Để cả thư mục app ở ổ bạn muốn (vd `D:\DouyinDub`). Python, thư viện, model, file tạm đều nằm trong thư mục đó, không dùng ổ C.
+> Dung lượng: ~7GB cho app, thêm ~1GB nếu bật Seed-VC (dùng chung torch với app), 5–10GB cho model Ollama.
 
-1. Giải nén, bấm đúp **`DouyinDub.bat`**.
-   - Lần đầu: tự cài hết (uv, Python 3.11, ffmpeg, PyTorch GPU, thư viện) ~10–20 phút, tạo icon **Douyin Dub** ngoài Desktop.
-   - Các lần sau: mở giao diện ngay trên trình duyệt.
-2. **Cài đặt** → chọn cách dịch: **Claude Pro/Max** (dùng gói đang trả, cài Claude Code ở mục Thành phần rồi gõ `claude` trong PowerShell để đăng nhập), Claude API, GPT, hoặc Ollama (miễn phí, chạy trên GPU).
-3. Tab **🎬 Dịch video** → thả video / dán link → chọn giọng → **▶ Bắt đầu**.
+Bấm đúp **`DouyinDub.bat`** → hiện menu (10 giây không chọn thì tự mở app):
 
-| Màn hình | Dùng để |
+| Phím | Làm gì |
 |---|---|
-| Dự án | Thả video / dán link để dịch; danh sách video đã dịch, trạng thái, số câu cần xem |
-| Một dự án | Xem video (tiếng Việt / bản gốc), tiến độ 5 giai đoạn, sửa từng câu với vạch đồng bộ, nghe từng câu, người nói, tải video |
-| Thành phần | Cài Seed-VC, VieNeu, Ollama + model dịch, tải sẵn model, kiểm tra máy |
-| Cài đặt | API key Claude / GPT / ElevenLabs, chọn AI dịch, GPU/CPU |
+| **1** | Mở app (lần đầu tự cài hết) |
+| 2 | Dịch 1 video bằng dòng lệnh |
+| 3 | Cài / sửa thư viện (chọn CUDA 12.8 cho RTX 20–50xx, 12.6 cho card cũ) |
+| 4 | Cài / sửa Seed-VC (đổi giọng) |
+| 5 | Bật / tắt VieNeu-TTS |
+| 6 | Cập nhật yt-dlp (khi tải Douyin lỗi) |
+| 7 | Kiểm tra máy (GPU, ffmpeg, thư viện) |
+| 8 | Tải sẵn model |
+| 9 | Dọn file tạm + cache thừa |
+| C | Dọn bản cũ trên ổ C |
 
-Đóng cửa sổ đen (console) là tắt ứng dụng. Gỡ: xoá thư mục + icon Desktop.
-Cài lại / sửa lỗi cài: `install.bat`. Linux/WSL2: `bash start.sh`.
+Kéo thả file video vào `DouyinDub.bat` = dịch luôn file đó. Linux/WSL2: `bash douyin.sh`.
 
-## Dùng bằng dòng lệnh (tuỳ chọn)
-```bat
-run.bat video.mp4 --burn-subs --tts vc
+Trong app: **Cài đặt** → chọn AI dịch (Claude Pro qua Claude Code, Claude API, GPT, Ollama) → **Dự án** → thả video / dán link → **▶ Bắt đầu**.
+Đóng cửa sổ đen là tắt app. Gỡ: xoá thư mục + icon Desktop.
+
+## Cấu trúc thư mục
 ```
+DouyinDub.bat / douyin.sh   menu duy nhất
+app/                        code chạy (server, pipeline, bot Telegram...)
+setup/manager.py            MỌI việc cài đặt: ensure, install, seedvc, vieneu, ytdlp, check, models, clean
+setup/lock/                 danh sách thư viện đã khoá phiên bản (*.in = yêu cầu, *-windows/linux.txt = bản khoá)
+setup/bootstrap.ps1         tải uv + ffmpeg lần đầu
+web/ prompts/ extras/       giao diện, prompt mặc định, script phụ (so sánh giọng)
+.venv/ seed-vc/ cache/ tools/ jobs/   tạo ra khi chạy, không có trong git
+```
+
+## Cài thư viện — vì sao không còn lỗi / cài lại
+- Mọi thư viện khoá **đúng phiên bản** trong `setup/lock/` (torch 2.7.1, numpy 1.26…) → máy nào cũng ra cùng 1 môi trường.
+- `uv pip sync`: cài đúng danh sách khoá, gỡ gói lạ, chạy lại bao nhiêu lần cũng ra cùng kết quả.
+- Cài xong ghi dấu `.venv/douyin_install.json`; lần mở sau so dấu → khớp thì bỏ qua (0.1 giây), không cài lại.
+- App và Seed-VC dùng chung 1 cache, torch được hard-link → không tốn 2 lần dung lượng.
+- Lỗi mạng tự thử lại 3 lần; lỗi file đang bị khoá / hết ổ báo rõ cách sửa.
+- Thư viện tuỳ chọn (VieNeu, yt-dlp mới) cũng đi qua manager, không cài lung tung vào `.venv`.
+
+Dòng lệnh (từ thư mục app): `DouyinDub.bat <lệnh>` hoặc `bash douyin.sh <lệnh>`:
+```bat
+DouyinDub.bat install --cuda cu126   :: đổi bản CUDA
+DouyinDub.bat seedvc                 :: cài/sửa Seed-VC, tự chạy thử đổi giọng
+DouyinDub.bat vieneu on              :: bật VieNeu (off để gỡ)
+DouyinDub.bat status                 :: xem đang cài gì
+```
+Người phát triển muốn thêm thư viện: sửa `setup/lock/*.in` → `DouyinDub.bat lock` (sinh lại file khoá cho Windows + Linux) → commit.
+
+## Dùng bằng dòng lệnh
+```bat
+DouyinDub.bat dub video.mp4 --burn-subs --tts vc
+```
+Kết quả ở `jobs\<tên video>\`. Các ví dụ `dub ...` bên dưới chạy như vậy (Linux: `bash douyin.sh dub ...`).
 
 ## Dịch hoàn toàn local bằng Ollama (không tốn tiền API)
 1. Cài https://ollama.com → `ollama pull qwen2.5:14b` (VRAM 12GB+) hoặc `qwen2.5:7b` (8GB)
@@ -44,28 +77,29 @@ Chất lượng dịch thấp hơn Claude/GPT một chút; Ollama và các bư�
 ## Lỗi hay gặp
 | Lỗi | Cách sửa |
 |---|---|
-| `check_env` báo GPU ❌ | Cài lại torch: `uv pip install --python .venv\Scripts\python.exe --reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128` |
+| Kiểm tra máy báo GPU ❌ | Menu 3 → chọn đúng bản CUDA (card cũ GTX 10xx: 12.6). Cập nhật driver NVIDIA |
 | `CUDA out of memory` | Đóng app dùng GPU (game, trình duyệt có tăng tốc), hoặc `DEVICE=cpu` cho lần chạy đó |
 | Burn phụ đề lỗi `No such filter: subtitles` | ffmpeg thiếu libass → `winget install Gyan.FFmpeg` |
-| Seed-VC lỗi khi cài | Chạy lại setup; hoặc dùng `--tts eleven` / `--tts edge` |
+| Seed-VC lỗi (`fbgemm.dll`, `No module named`, lỗi CUDA) | Menu 4: cài đủ, tự bù module thiếu, chạy thử thật. Log: `cache/install.log` |
+| Cài lỗi do mạng / không tải được model | Bật VPN rồi chạy lại menu đó; phần đã cài không phải tải lại |
 | Tải Douyin lỗi | Thêm `--cookies-from-browser chrome`, hoặc tải video về tay rồi đưa file mp4 |
 
 ## Quy trình sửa tay (khuyên dùng)
 ```bash
 # 1. Chạy tới bước trích thuật ngữ
-python douyin_dub.py video.mp4 --out job1 --only ingest
-python douyin_dub.py video.mp4 --out job1 --only separate
-python douyin_dub.py video.mp4 --out job1 --only asr
-python douyin_dub.py video.mp4 --out job1 --only terms
+dub video.mp4 --out job1 --only ingest
+dub video.mp4 --out job1 --only separate
+dub video.mp4 --out job1 --only asr
+dub video.mp4 --out job1 --only terms
 # 2. Mở job1/terms.json, sửa tên riêng / xưng hô cho đúng ý
 # 3. Dịch (2 lượt: dịch nháp → soát lại)
-python douyin_dub.py video.mp4 --out job1 --only translate
+dub video.mp4 --out job1 --only translate
 # 4. Xem job1/segments.vi.json, sửa tay ở "vi_parts" (từng vế, giữ nguyên số vế)
 #    hoặc sửa cả câu ở "vi" (khi đó câu đó đọc 1 lần, không căn theo vế)
 # 5. Ra video
-python douyin_dub.py video.mp4 --out job1 --burn-subs
+dub video.mp4 --out job1 --burn-subs
 # 6. Sửa thêm câu nào trong segments.vi.json → build lại phần audio + video, không dịch lại
-python douyin_dub.py video.mp4 --out job1 --burn-subs --rebuild
+dub video.mp4 --out job1 --burn-subs --rebuild
 ```
 Sửa `terms.json` sau khi đã dịch thì chạy `--only translate --force` rồi `--rebuild`.
 
@@ -93,8 +127,8 @@ Tắt bằng `--no-sync`. Phụ đề được tạo SAU bước này nên luôn
    → `voices/spk0.wav`, `spk1.wav`... (6-12s/người) + lời gốc `spk*.txt`.
 3. `--tts clone`: câu của ai đọc bằng giọng clone của người đó.
 ```bash
-python douyin_dub.py video.mp4 --out job1 --only voices     # rồi NGHE voices/spk*.wav
-python douyin_dub.py video.mp4 --out job1 --tts clone --burn-subs
+dub video.mp4 --out job1 --only voices     # rồi NGHE voices/spk*.wav
+dub video.mp4 --out job1 --tts clone --burn-subs
 ```
 Máy nhận nhầm người → sửa `job1/speakers.json` rồi chạy lại từ bước voices:
 ```json
@@ -106,15 +140,14 @@ Máy nhận nhầm người → sửa `job1/speakers.json` rồi chạy lại t�
 | Engine | Cách làm | Cần |
 |---|---|---|
 | `--tts eleven` | ElevenLabs clone giọng từng người (1 lần/người, lưu `voices/eleven_ids.json`) rồi đọc tiếng Việt bằng `eleven_v3` | `ELEVENLABS_API_KEY` (trả phí theo ký tự) |
-| `--tts vc` | edge-tts đọc tiếng Việt (đúng thanh điệu) → Seed-VC đổi âm sắc sang giọng người gốc | GPU, `git clone https://github.com/Plachtaa/seed-vc` + `pip install -r seed-vc/requirements.txt`, đặt `SEEDVC_DIR` |
-| `--tts clone` | VieNeu-TTS clone trực tiếp | `pip install vieneu` |
+| `--tts vc` | edge-tts đọc tiếng Việt (đúng thanh điệu) → Seed-VC đổi âm sắc sang giọng người gốc | GPU, menu 4 |
+| `--tts clone` | VieNeu-TTS clone trực tiếp | menu 5 |
 
 ```bash
 export ELEVENLABS_API_KEY=...
-python douyin_dub.py video.mp4 --out job1 --tts eleven --burn-subs
+dub video.mp4 --out job1 --tts eleven --burn-subs
 # hoặc
-export SEEDVC_DIR=./seed-vc
-python douyin_dub.py video.mp4 --out job1 --tts vc --burn-subs
+dub video.mp4 --out job1 --tts vc --burn-subs
 ```
 Seed-VC chạy với `--f0-condition True --auto-f0-adjust True`: giữ đường cao độ của câu tiếng Việt (không sai dấu),
 chỉ đưa về tầm giọng người gốc.
@@ -125,14 +158,12 @@ chỉ đưa về tầm giọng người gốc.
 Bước `prosody` đo từng câu gốc so với mức bình thường của chính người nói: nhanh/chậm, to/nhỏ, cao/trầm,
 và cảm xúc (SenseVoice: HAPPY/ANGRY/SAD…). Bước dịch dùng cảm xúc để chọn từ + dấu câu,
 bước TTS chỉnh tốc độ / cao độ / âm lượng theo đó. Chỉ chuyển đặc trưng tổng thể, không chép đường cao độ
-(tiếng Trung và tiếng Việt đều có thanh điệu, chép sẽ sai dấu). Cần: `pip install praat-parselmouth`.
+(tiếng Trung và tiếng Việt đều có thanh điệu, chép sẽ sai dấu).
 
 ## So sánh giọng đọc (clone giọng)
 ```bash
-pip install git+https://github.com/tronghieuit/v-tts.git    # V-TTS
-pip install vieneu                                           # VieNeu-TTS
-export ELEVENLABS_API_KEY=...                                # tuỳ chọn
-python compare_voices.py job1 --n 8
+# VieNeu: menu 5. ElevenLabs (tuỳ chọn): đặt ELEVENLABS_API_KEY trong .env
+.venv\Scripts\python.exe extras\compare_voices.py jobs\job1 --n 8
 ```
 Ra `job1/compare/nghe_thu.wav` (mỗi câu: gốc → giọng phẳng → prosody → V-TTS → VieNeu) và `index.html`.
 
@@ -150,9 +181,9 @@ Ra `job1/compare/nghe_thu.wav` (mỗi câu: gốc → giọng phẳng → prosod
 Runtime → Change runtime type → T4 GPU, rồi:
 ```
 !apt -qq install -y ffmpeg
-!pip -q install -r requirements.txt
+!pip -q install -r setup/lock/app-linux.txt
 import os; os.environ["ANTHROPIC_API_KEY"] = "sk-ant-..."
-!python douyin_dub.py video.mp4 --out jobs/test01 --burn-subs
+!python app/douyin_dub.py video.mp4 --out jobs/test01 --burn-subs
 ```
 
 ## File trong thư mục job
@@ -222,7 +253,7 @@ App phải đang mở trên máy thì bot mới trả lời.
 | ffmpeg, uv, Ollama | `tools\ffmpeg`, `tools\uv`, `tools\ollama` |
 
 Vẫn ở ổ C (cài chung cho cả máy): Claude Code, Node.js, Codex CLI.
-Máy đã cài bản cũ (ffmpeg/uv/Ollama trên ổ C, file tạm đầy ổ C): tắt app rồi chạy **`DonDepOC.bat`**.
+Máy đã cài bản cũ (ffmpeg/uv/Ollama trên ổ C, file tạm đầy ổ C): tắt app, mở menu → **C**.
 
-Seed-VC (đổi giọng) lỗi / thiếu thư viện (`fbgemm.dll`, `No module named ...`, lỗi CUDA/nvrtc với card RTX 50xx): chạy **`SuaSeedVC.bat`**. Nó cài đủ mọi thứ, tự cài bù module thiếu, rồi chạy thử đổi giọng thật; chạy lại bao nhiêu lần cũng được. Log: `cache/sua_seedvc.log`.
+Seed-VC (đổi giọng) lỗi: menu **4**, chạy lại bao nhiêu lần cũng được.
 App kiểm tra dung lượng trống trước mỗi video và báo ở thanh bên trái khi ổ còn dưới 5 GB.

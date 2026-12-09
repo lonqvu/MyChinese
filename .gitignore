@@ -11,3 +11,5 @@ __pycache__/
 publish_queue/
 prompts_custom/
 tools/
+models/
+setup/lock/*.tmp
