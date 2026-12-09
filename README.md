@@ -223,4 +223,6 @@ App phải đang mở trên máy thì bot mới trả lời.
 
 Vẫn ở ổ C (cài chung cho cả máy): Claude Code, Node.js, Codex CLI.
 Máy đã cài bản cũ (ffmpeg/uv/Ollama trên ổ C, file tạm đầy ổ C): tắt app rồi chạy **`DonDepOC.bat`**.
+
+Seed-VC (đổi giọng) lỗi / thiếu thư viện (`fbgemm.dll`, `No module named ...`): chạy **`SuaSeedVC.bat`**. Nó cài đủ mọi thứ, tự cài bù module thiếu, rồi chạy thử đổi giọng thật; chạy lại bao nhiêu lần cũng được. Log: `cache/sua_seedvc.log`.
 App kiểm tra dung lượng trống trước mỗi video và báo ở thanh bên trái khi ổ còn dưới 5 GB.

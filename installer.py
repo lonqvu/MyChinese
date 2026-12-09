@@ -71,30 +71,8 @@ def seedvc_installed() -> bool:
 
 
 def install_seedvc():
-    import requests
-    if not (SEEDVC / "inference.py").exists():
-        yield "Tải mã nguồn Seed-VC từ GitHub ..."
-        r = requests.get("https://github.com/Plachtaa/seed-vc/archive/refs/heads/main.zip", timeout=300)
-        r.raise_for_status()
-        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
-            top = z.namelist()[0].split("/")[0]
-            z.extractall(HERE)
-        if SEEDVC.exists():
-            shutil.rmtree(SEEDVC)
-        (HERE / top).rename(SEEDVC)
-        yield "✅ Đã tải mã nguồn"
-    if not venv_python(SEEDVC).exists():
-        yield from run_stream(uv("venv", SEEDVC / ".venv", "--python", "3.11"))
-    spy = venv_python(SEEDVC)
-    yield "Cài torch 2.4.1 cho Seed-VC (môi trường riêng, ~2.5GB) ..."
-    yield from run_stream(uv("pip", "install", "--python", spy, "torch==2.4.1", "torchvision==0.19.1", "torchaudio==2.4.1",   # 2.4.0 lỗi fbgemm.dll trên Windows
-                             "--index-url", "https://download.pytorch.org/whl/cu121"))
-    req = [l for l in (SEEDVC / "requirements.txt").read_text(encoding="utf-8").splitlines()
-           if l.strip() and not l.strip().startswith(("torch", "torchvision", "torchaudio", "--", "#"))]
-    (SEEDVC / "requirements.nontorch.txt").write_text("\n".join(req), encoding="utf-8")
-    yield from run_stream(uv("pip", "install", "--python", spy, "-r", SEEDVC / "requirements.nontorch.txt"))
-    yield "Tải model Seed-VC (chạy thử 1 lần) ..."
-    yield from download_models(with_seedvc=True)
+    """Cài / sửa trọn gói + chạy thử đổi giọng thật (cùng script với SuaSeedVC.bat)."""
+    yield from run_stream([sys.executable, HERE / "sua_seedvc.py"])
 
 
 # ------------------------------------------------------------------ VieNeu (clone giọng tiếng Việt)
