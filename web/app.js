@@ -91,7 +91,7 @@ const STEP_NAME_BY_TAG = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò 
 // ------------------------------------------------------------------ điều hướng
 const routes = [
   [/^#?\/?$/, viewProjects, "projects"],
-  [/^#\/p\/([\w\-]+)$/, viewProject, "projects"],
+  [/^#\/p\/([^\/?#]+)$/, viewProject, "projects"],
   [/^#\/prompts(?:\/([\w\-]+))?$/, viewPrompts, "prompts"],
   [/^#\/addons$/, viewAddons, "addons"],
   [/^#\/settings$/, viewSettings, "settings"],
@@ -107,7 +107,7 @@ async function router() {
       $$(".nav").forEach((a) => { if (a.dataset.route === nav) a.setAttribute("aria-current", "page"); });
       const main = $("#main");
       main.innerHTML = "";
-      await fn(main, ...m.slice(1));
+      await fn(main, ...m.slice(1).map((x) => { try { return x && decodeURIComponent(x); } catch { return x; } }));
       return;
     }
   }
@@ -211,7 +211,7 @@ async function viewProjects(main) {
     }
     box.innerHTML = `<div class="list-head"><span></span><span>Video</span><span>Trạng thái</span><span>Đồng bộ</span><span>Cập nhật</span></div>
       <div class="job-rows">${jobs.map((j) => `
-      <a class="job-row" href="#/p/${j.id}">
+      <a class="job-row" href="#/p/${encodeURIComponent(j.id)}">
         ${j.has_thumb ? `<img class="thumb" src="/api/jobs/${j.id}/file/thumb.jpg" alt="">` : `<span class="thumb"></span>`}
         <span class="job-title"><span class="job-name">${esc(j.name)}</span>
           <span class="job-meta">${[j.duration ? fmtTime(j.duration) : "", j.lines ? `${j.lines} câu` : "", j.speakers > 1 ? `${j.speakers} người nói` : ""].filter(Boolean).join(", ") || "&nbsp;"}</span></span>
@@ -338,7 +338,7 @@ function openNewSheet({ file, url }) {
     try {
       const r = await api("/jobs", { body });
       close();
-      location.hash = `#/p/${r.id}`;
+      location.hash = `#/p/${encodeURIComponent(r.id)}`;
     } catch (err) {
       btn.disabled = false; btn.textContent = "Bắt đầu dịch";
       toast(err.message, true);
