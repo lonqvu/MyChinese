@@ -579,41 +579,56 @@ def analyze_audio(x: np.ndarray, sr: int) -> dict:
     return out
 
 
-def detect_emotion(wav: Path) -> tuple[str, str]:
-    """Nhãn cảm xúc + sự kiện âm thanh từ SenseVoice (FunASR). Trả ('', '') nếu không dùng được."""
+_EMO = {"HAPPY", "SAD", "ANGRY", "NEUTRAL", "FEARFUL", "DISGUSTED", "SURPRISED"}
+_EVT = {"Laughter", "Applause", "Cry", "BGM", "Cough", "Sneeze"}
+
+
+def _sensevoice():
+    """Nạp SenseVoice 1 lần. Nạp hỏng (thiếu model, mạng chặn ModelScope…) thì NHỚ là hỏng → không thử lại
+    cho từng câu (trước đây mỗi câu thử tải lại → bước ngữ điệu mất hơn 10 phút)."""
     global _SV
-    try:
-        if "_SV" not in globals():
+    if "_SV" not in globals():
+        t0 = time.time()
+        try:
             from funasr import AutoModel
             _SV = AutoModel(model=local_model("sensevoice"), device=DEVICE, disable_update=True, check_latest=False)
-        text = _SV.generate(input=str(wav), language="zh", use_itn=False)[0]["text"]
-        tags = re.findall(r"<\|([A-Za-z_]+)\|>", text)
-        emo = next((t for t in tags if t in {"HAPPY", "SAD", "ANGRY", "NEUTRAL", "FEARFUL", "DISGUSTED", "SURPRISED"}), "")
-        ev = next((t for t in tags if t in {"Laughter", "Applause", "Cry", "BGM", "Cough", "Sneeze"}), "")
-        return emo, ev
-    except Exception:
+        except Exception as e:  # noqa: BLE001
+            _SV = None
+            print(f"  ! Không nạp được SenseVoice ({type(e).__name__}: {str(e)[:160]}) sau {time.time() - t0:.0f}s"
+                  " → bỏ qua nhận cảm xúc, video vẫn chạy tiếp", flush=True)
+    return _SV
+
+
+def _tags(text: str) -> tuple[str, str]:
+    tags = re.findall(r"<\|([A-Za-z_]+)\|>", text)
+    return next((t for t in tags if t in _EMO), ""), next((t for t in tags if t in _EVT), "")
+
+
+def detect_emotion(wav: Path) -> tuple[str, str]:
+    """Nhãn cảm xúc + sự kiện âm thanh từ SenseVoice (FunASR). Trả ('', '') nếu không dùng được."""
+    sv = _sensevoice()
+    if sv is None:
+        return "", ""
+    try:
+        return _tags(sv.generate(input=str(wav), language="zh", use_itn=False)[0]["text"])
+    except Exception:  # noqa: BLE001
         return "", ""
 
 
 def detect_emotions(wavs: list[Path]) -> list[tuple[str, str]]:
     """Nhận cảm xúc cho nhiều đoạn trong 1 lần gọi SenseVoice (nhanh hơn gọi từng đoạn)."""
-    global _SV
+    sv = _sensevoice()
+    if sv is None:
+        return [("", "")] * len(wavs)
+    t0 = time.time()
     try:
-        if "_SV" not in globals():
-            from funasr import AutoModel
-            _SV = AutoModel(model=local_model("sensevoice"), device=DEVICE, disable_update=True, check_latest=False)
-        res = _SV.generate(input=[str(w) for w in wavs], language="zh", use_itn=False, batch_size=16)
-        out = []
-        for r in res:
-            tags = re.findall(r"<\|([A-Za-z_]+)\|>", r["text"])
-            emo = next((t for t in tags if t in {"HAPPY", "SAD", "ANGRY", "NEUTRAL", "FEARFUL", "DISGUSTED", "SURPRISED"}), "")
-            ev = next((t for t in tags if t in {"Laughter", "Applause", "Cry", "BGM", "Cough", "Sneeze"}), "")
-            out.append((emo, ev))
-        if len(out) == len(wavs):
-            return out
-    except Exception:  # noqa: BLE001
-        pass
-    return [detect_emotion(w) for w in wavs]          # dự phòng: từng đoạn
+        res = sv.generate(input=[str(w) for w in wavs], language="zh", use_itn=False, batch_size=16)
+        if len(res) == len(wavs):
+            print(f"  cảm xúc: {len(wavs)} câu trong {time.time() - t0:.0f}s", flush=True)
+            return [_tags(r["text"]) for r in res]
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! SenseVoice chạy cả lô lỗi ({str(e)[:120]}) → chạy từng câu", flush=True)
+    return [detect_emotion(w) for w in wavs]          # model đã nạp → từng câu vẫn nhanh
 
 
 PITCH_FOLLOW = float(os.getenv("PITCH_FOLLOW", "0.4"))   # chỉ theo 40% độ cao/thấp của câu gốc → giọng giữ đồng nhất
@@ -646,7 +661,7 @@ def step_prosody(wd: Path, force=False, emotion=True):
     if x.ndim > 1:
         x = x.mean(axis=1)
     (wd / "tts").mkdir(exist_ok=True)
-    feats = {}
+    feats, t0 = {}, time.time()
     for n_, s in enumerate(segs):
         progress(0.7 * n_ / max(len(segs), 1))
         clip = x[int(s["start"] * sr):int(s["end"] * sr)]
@@ -657,6 +672,7 @@ def step_prosody(wd: Path, force=False, emotion=True):
             sf.write(tmp, clip, sr)
             f["_emo_wav"] = tmp
         feats[s["id"]] = f
+    print(f"  đo cao độ / âm lượng: {len(segs)} câu trong {time.time() - t0:.0f}s", flush=True)
     if emotion and feats:
         ids = list(feats)
         for i, (emo, ev) in zip(ids, detect_emotions([feats[i].pop("_emo_wav") for i in ids])):
@@ -1051,8 +1067,68 @@ def _seedvc_python() -> str:
 
 
 SEEDVC_STEPS = int(os.getenv("SEEDVC_STEPS", "20"))     # bước khuếch tán mỗi câu: 30 = gốc Seed-VC, 20 ≈ nhanh 1.5x, nghe gần như y hệt
+SEEDVC_REF_SEC = float(os.getenv("SEEDVC_REF_SEC", "5"))   # giọng mẫu đưa vào Seed-VC: ngắn → mỗi câu nhẹ hơn nhiều
+_REF_LOCK = threading.Lock()
 _GPU_LOCK = threading.Lock()                            # mọi lần đổi giọng (thường trực hay từng câu) đều xếp hàng: 1 câu / GPU
 _LOW_PRIO = {"creationflags": 0x00004000} if os.name == "nt" else {}   # BELOW_NORMAL: máy đỡ đơ khi đang đổi giọng
+
+
+_FP16 = None
+
+
+def seedvc_fp16() -> bool:
+    """fp16 nhanh hơn trên card có Tensor Core, nhưng card GTX 16xx/10xx/9xx, MX… tính fp16 ra NaN với Seed-VC
+    (tiếng rè kịch trần). SEEDVC_FP16=1/0 để ép; mặc định tự chọn theo card."""
+    global _FP16
+    if _FP16 is None:
+        env = os.getenv("SEEDVC_FP16", "auto").strip().lower()
+        if env in ("0", "1", "true", "false"):
+            _FP16 = env in ("1", "true")
+        else:
+            _FP16 = False
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    name = torch.cuda.get_device_name(0)
+                    major, _ = torch.cuda.get_device_capability(0)
+                    _FP16 = major >= 7 and not re.search(r"GTX\s?1[06]|GTX\s?9|\bMX\d|Quadro P|Tesla P", name, re.I)
+                    print(f"  Seed-VC: card {name} → {'fp16' if _FP16 else 'fp32 (card này tính fp16 hay ra NaN)'}",
+                          flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+    return _FP16
+
+
+def audio_broken(p: Path) -> str:
+    """'' nếu âm thanh bình thường; lý do nếu hỏng (NaN, hoặc gần như toàn bộ kịch trần = tiếng rè)."""
+    try:
+        a, _ = sf.read(p, dtype="float32")
+    except Exception as e:  # noqa: BLE001
+        return f"không đọc được ({e})"
+    if a.size == 0:
+        return "file rỗng"
+    if not np.isfinite(a).all():
+        return f"{int((~np.isfinite(a)).sum())}/{a.size} mẫu NaN"
+    if (np.abs(a) > 0.98).mean() > 0.2:
+        return "kịch trần (tiếng rè)"
+    return ""
+
+
+def short_ref(ref: Path) -> Path:
+    """Bản cắt SEEDVC_REF_SEC giây đầu của giọng mẫu (giọng mẫu ghép từ những câu tốt nhất nên đoạn đầu đã sạch).
+    Seed-VC xử lý giọng mẫu cùng câu nguồn ở MỌI bước khuếch tán → mẫu 12s thay bằng 5s nhẹ đi rất nhiều."""
+    if SEEDVC_REF_SEC <= 0 or duration(ref) <= SEEDVC_REF_SEC + 0.5:
+        return ref
+    import hashlib
+    tag = hashlib.md5(str(ref.resolve()).encode()).hexdigest()[:10]
+    out = portable.ROOT / "cache" / "seedvc_refs" / f"{ref.stem}_{tag}_{SEEDVC_REF_SEC:g}s.wav"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with _REF_LOCK:                                     # nhiều câu song song cùng cần 1 giọng mẫu → cắt đúng 1 lần
+        if not out.exists() or out.stat().st_mtime < ref.stat().st_mtime:
+            tmp = out.with_suffix(".tmp.wav")
+            sh(["ffmpeg", "-y", "-loglevel", "error", "-i", ref, "-t", f"{SEEDVC_REF_SEC:g}", tmp])
+            os.replace(tmp, out)
+    return out
 
 
 class SeedVCRequestError(RuntimeError):
@@ -1090,14 +1166,15 @@ class _SeedVCWorker:
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def convert(self, src: Path, ref: Path, odir: Path, steps: int) -> Path:
+    def convert(self, src: Path, ref: Path, odir: Path, steps: int, fp16: bool = True) -> Path:
         """Gọi khi đã giữ _GPU_LOCK."""
         while True:
             try:
                 if not self._alive():
                     self._start()
                 self.proc.stdin.write(json.dumps({"source": str(src.resolve()), "target": str(ref.resolve()),
-                                                  "output": str(odir.resolve()), "steps": steps}) + "\n")
+                                                  "output": str(odir.resolve()), "steps": steps,
+                                                  "fp16": fp16}) + "\n")
                 self.proc.stdin.flush()
                 wav = json.loads(self._wait("@@DONE"))["wav"]
                 if not wav:
@@ -1127,38 +1204,55 @@ class _SeedVCWorker:
 _VC = _SeedVCWorker()
 
 
-def _seed_vc_once(wav_src: Path, ref: Path, odir: Path, steps: int) -> Path:
-    """Cách cũ: 1 tiến trình cho 1 câu (nạp lại model mỗi lần — chậm). Chỉ dùng khi chế độ thường trực hỏng."""
-    cmd = [_seedvc_python(), "inference.py", "--source", wav_src.resolve(), "--target", ref.resolve(),
-           "--output", odir.resolve(), "--diffusion-steps", steps, "--length-adjust", "1.0",
-           "--inference-cfg-rate", "0.7", "--f0-condition", "True", "--auto-f0-adjust", "True",
-           "--semi-tone-shift", "0", "--fp16", "True"]
-    subprocess.run(list(map(str, cmd)), check=True, cwd=SEEDVC_DIR, **_LOW_PRIO)
-    return max((p for p in odir.glob("*.wav") if p.name != "src.wav"), key=lambda p: p.stat().st_mtime)
+def _seed_vc_once(wav_src: Path, ref: Path, odir: Path, steps: int, fp16: bool) -> Path:
+    """Dự phòng khi chế độ thường trực hỏng: 1 tiến trình Seed-VC riêng cho đúng 1 câu (nạp lại model — chậm)."""
+    w = _SeedVCWorker()
+    w.MAX_RESTARTS = 0
+    try:
+        return w.convert(wav_src, ref, odir, steps, fp16)
+    finally:
+        w.close()
 
 
 def _seed_vc(src: Path, ref: Path, out: Path, steps: int | None = None):
     """Giữ nguyên nội dung + đường cao độ của câu tiếng Việt (f0-condition) → không làm sai thanh điệu,
     chỉ thay âm sắc thành giọng trong ref. auto-f0-adjust đưa cao độ về đúng tầm giọng người gốc."""
+    global _FP16
     steps = steps or SEEDVC_STEPS
     if not ref.exists():
         raise FileNotFoundError(f"Chưa có giọng mẫu: {ref} — chạy bước voices trước")
+    ref = short_ref(ref)
     odir = Path(str(out) + "_vc")
-    odir.mkdir(exist_ok=True)
+    shutil.rmtree(odir, ignore_errors=True)            # thư mục tạm sót từ lần chạy bị ngắt → trùng tên file
+    odir.mkdir()
     wav_src = odir / "src.wav"
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "22050", wav_src])
     with _GPU_LOCK:                                     # cả 2 cách đều chỉ 1 câu chiếm GPU tại 1 thời điểm
-        result = None
-        if not _VC.broken:
-            try:
-                result = _VC.convert(wav_src, ref, odir, steps)
-            except SeedVCRequestError as e:
-                print(f"  ! Seed-VC lỗi ở câu {out.name} ({e}) → thử lại riêng câu này", flush=True)
-            except Exception as e:  # noqa: BLE001
-                print(f"  ! Seed-VC thường trực hỏng sau {_VC.MAX_RESTARTS} lần khởi động lại ({str(e)[-200:]})"
-                      " → chuyển sang chạy từng câu (chậm hơn)", flush=True)
-        if result is None:
-            result = _seed_vc_once(wav_src, ref, odir, steps)
+        for attempt in (1, 2):
+            fp16 = seedvc_fp16()
+            result = None
+            if not _VC.broken:
+                try:
+                    result = _VC.convert(wav_src, ref, odir, steps, fp16)
+                except SeedVCRequestError as e:
+                    print(f"  ! Seed-VC lỗi ở câu {out.name} ({e}) → thử lại riêng câu này", flush=True)
+                except Exception as e:  # noqa: BLE001
+                    print(f"  ! Seed-VC thường trực hỏng sau {_VC.MAX_RESTARTS} lần khởi động lại ({str(e)[-200:]})"
+                          " → chuyển sang chạy từng câu (chậm hơn)", flush=True)
+            if result is None:
+                result = _seed_vc_once(wav_src, ref, odir, steps, fp16)
+            bad = audio_broken(result)
+            if not bad:
+                break
+            if fp16 and attempt == 1:
+                _FP16 = False                           # card này không chịu fp16 → mọi câu sau chạy fp32
+                print(f"  ! Seed-VC ra âm thanh hỏng ({bad}) với fp16 → chuyển sang fp32 và làm lại", flush=True)
+                for f in odir.glob("*.wav"):
+                    if f.name != "src.wav":
+                        f.unlink()
+                continue
+            raise RuntimeError(f"Seed-VC ra âm thanh hỏng ở câu {out.name} ({bad}) dù đã chạy fp32. "
+                               "Thử cập nhật driver NVIDIA, hoặc đổi giọng sang Edge.")
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", result, "-f", "wav", out])
     shutil.rmtree(odir)
 

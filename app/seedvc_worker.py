@@ -71,9 +71,41 @@ class _MemoModule:
         return getattr(self._m, name)
 
 
+_FORCE_FP32 = {"on": False}
+
+
+def _patch_whisper():
+    """inference.py luôn nạp Whisper ở float16 (bất kể --fp16) → trên GTX 16xx ra NaN. Khi tắt fp16, ép float32."""
+    try:
+        import torch
+        import transformers
+    except ImportError:
+        return
+    orig = transformers.WhisperModel.from_pretrained.__func__
+
+    def from_pretrained(cls, *a, **kw):
+        if _FORCE_FP32["on"]:
+            kw["torch_dtype"] = torch.float32
+        return orig(cls, *a, **kw)
+    transformers.WhisperModel.from_pretrained = classmethod(from_pretrained)
+
+
+_patch_whisper()
+
+
 def _cached_load(args):
     key = (bool(args.f0_condition), args.checkpoint, args.config, bool(args.fp16))
     if key not in _cache:
+        if _cache:                                     # đổi fp16 ↔ fp32: bỏ bộ model cũ, GPU 6GB không chứa nổi 2 bộ
+            _cache.clear()
+            try:
+                import gc
+                import torch
+                gc.collect()
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+        _FORCE_FP32["on"] = not args.fp16
         model, semantic_fn, f0_fn, vocoder_fn, campplus, mel_fn, mel_args = _orig_load(args)
         _cache[key] = (model, _memo(semantic_fn), _memo(f0_fn) if f0_fn else f0_fn,
                        vocoder_fn, _MemoModule(campplus), mel_fn, mel_args)
@@ -89,7 +121,7 @@ def run(req: dict):
     args = Namespace(source=req["source"], target=req["target"], output=req["output"],
                      diffusion_steps=int(req.get("steps", 30)), length_adjust=1.0, inference_cfg_rate=0.7,
                      f0_condition=True, auto_f0_adjust=True, semi_tone_shift=0,
-                     checkpoint=None, config=None, fp16=True)
+                     checkpoint=None, config=None, fp16=bool(req.get("fp16", True)))
     inference.main(args)
     new = [f for f in os.listdir(req["output"]) if f.endswith(".wav") and f not in before]
     return os.path.join(req["output"], new[0]) if new else None
