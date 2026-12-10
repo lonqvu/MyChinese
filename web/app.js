@@ -278,18 +278,19 @@ function voiceOptions(selected, { inherit = "" } = {}) {
 function closeSheet() { $$(".scrim, .sheet").forEach((n) => n.remove()); }
 
 function openNewSheet({ file, url }) {
+  stopPreview();
+  closeSheet();                                            // không bao giờ mở chồng 2 bảng
   const st = STATUS || {};
   const last = store.get("dd-options", {});
   const seed = st.addons?.seedvc, eleven = st.eleven, vieneu = st.addons?.vieneu;
   const o = { tts: seed ? "vc" : "edge", voice: "", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
   if (seed && (!last.tts || (last.tts === "edge" && !last.tts_manual))) o.tts = "vc";        // có Seed-VC thì mặc định giọng người gốc
   if ((o.tts === "vc" && !seed) || (o.tts === "eleven" && !eleven) || (o.tts === "clone" && !vieneu)) o.tts = "edge";
-  if (o.voice) o.tts = "lib";                                // lần trước chọn giọng trong thư viện
+  // 1 danh sách giọng duy nhất: "auto" = Microsoft nam/nữ luân phiên theo người nói; vc/eleven/clone = cách đọc riêng
+  const ENGINE_OK = { vc: seed, eleven, clone: vieneu };
+  let pick = o.voice || (["vc", "eleven", "clone"].includes(o.tts) ? o.tts : seed ? "vc" : "auto");
+  if (ENGINE_OK[pick] === false) pick = "auto";
   const llmReady = st.llm?.ready || st.llm?.checking;          // đang kiểm tra: vẫn cho dịch, lỗi thật sẽ báo rõ ở bước dịch
-
-  const voice = (v, title, desc, ok = true, need = "") => `
-    <label class="choice"><input type="radio" name="tts" value="${v}" ${o.tts === v ? "checked" : ""} ${ok ? "" : "disabled"}>
-      <b>${title}</b><span>${desc}</span>${ok ? "" : `<span class="need">${need}</span>`}</label>`;
 
   const scrim = el(`<div class="scrim"></div>`);
   const sheet = el(`<form class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
@@ -301,22 +302,10 @@ function openNewSheet({ file, url }) {
       <div class="file-chip">${ICON.film}<div><b>${esc(file ? file.name : url)}</b>
         <span class="muted">${file ? `${(file.size / 1048576).toFixed(1)} MB` : "Tải từ link khi bắt đầu"}</span></div></div>
 
-      <div class="group"><h3>Giọng đọc tiếng Việt</h3>
-        <div class="choice-grid">
-          ${voice("edge", "Giọng có sẵn", "Microsoft, nhanh, miễn phí")}
-          ${voice("vc", "Giống người gốc", "Seed-VC, chạy trên GPU của bạn", seed, "Cần cài trong Thành phần")}
-          ${voice("eleven", "Giống người gốc (ElevenLabs)", "Tự nhiên nhất, trả phí theo ký tự", eleven, "Cần API key trong Cài đặt")}
-          ${voice("lib", "Chọn giọng khác…", "Bé gái, chị Google, ông cụ… nghe thử rồi chọn")}
-        </div>
-        <div class="voice-lib" id="voiceLib" hidden>
-          <label class="field">Câu nghe thử<input type="text" id="sampleText" maxlength="200"></label>
-          <div class="voice-list" id="voiceList" role="radiogroup" aria-label="Thư viện giọng"><p class="muted">Đang tải danh sách giọng…</p></div>
-        </div>
-        <details class="more"><summary>Giọng khác</summary>
-          <div class="choice-grid" style="margin-top:10px">
-            ${voice("clone", "Clone VieNeu", "Clone giọng, chạy trên GPU", vieneu, "Cần cài trong Thành phần")}
-            ${voice("piper", "Piper", "Chạy offline, giọng máy hơn")}
-          </div></details>
+      <div class="group voice-group"><h3>Giọng đọc tiếng Việt</h3>
+        <p class="muted">Bấm ▶ để nghe thử rồi chọn. Đổi giọng riêng cho từng nhân vật được ở tab Người nói sau khi dịch.</p>
+        <label class="field sample">Câu nghe thử<input type="text" id="sampleText" maxlength="200"></label>
+        <div class="voice-list" id="voiceList" role="radiogroup" aria-label="Giọng đọc"><p class="muted">Đang tải danh sách giọng…</p></div>
       </div>
 
       <div class="group"><h3>Kiểu âm thanh</h3>
@@ -362,26 +351,22 @@ function openNewSheet({ file, url }) {
   document.addEventListener("keydown", onKey);
   scrim.onclick = close;
   $$("[data-close]", sheet).forEach((b) => (b.onclick = close));
-  $("input[name=tts]:checked", sheet)?.focus();
+  $("[data-close]", sheet)?.focus();
 
-  // thư viện giọng: hiện khi chọn "Chọn giọng khác…"
-  const lib = $("#voiceLib", sheet);
-  const showLib = async () => {
-    lib.hidden = $("input[name=tts]:checked", sheet)?.value !== "lib";
-    if (lib.hidden || lib.dataset.loaded) return;
+  // danh sách giọng (tải từ server, kèm nút nghe thử)
+  (async () => {
     try {
       const v = await loadVoices();
-      lib.dataset.loaded = 1;
       $("#sampleText", sheet).value = v.sample;
-      const pick = o.voice || "preset:be-gai";
-      $("#voiceList", sheet).innerHTML = v.groups.map((g) => {
-        const rows = g.voices.filter((x) => !["vc", "eleven", "clone"].includes(x.id));   // 3 giọng này đã có ô riêng ở trên
-        return rows.length ? `<div class="vgroup"><h4>${esc(g.group)}</h4>${rows.map((x) => `
-          <label class="vrow${x.ok ? "" : " off"}"><input type="radio" name="voice" value="${esc(x.id)}" ${x.id === pick ? "checked" : ""} ${x.ok ? "" : "disabled"}>
-            <span class="vtext"><b>${esc(x.name)}</b><span class="muted">${esc(x.ok ? x.desc : x.need)}</span></span>
-            <button type="button" class="play" data-try="${esc(x.id)}" aria-label="Nghe thử ${esc(x.name)}" ${x.ok ? "" : "disabled"}>${ICON.play}</button>
-          </label>`).join("")}</div>` : "";
-      }).join("");
+      const row = (x) => `
+        <label class="vrow${x.ok ? "" : " off"}"><input type="radio" name="voice" value="${esc(x.id)}" ${x.id === pick ? "checked" : ""} ${x.ok ? "" : "disabled"}>
+          <span class="vtext"><b>${esc(x.name)}</b><span class="muted">${esc(x.ok ? x.desc : x.need)}</span></span>
+          ${x.id === "auto" || ["vc", "eleven", "clone"].includes(x.id) ? "<span></span>"
+            : `<button type="button" class="play" data-try="${esc(x.id)}" aria-label="Nghe thử ${esc(x.name)}" ${x.ok ? "" : "disabled"}>${ICON.play}</button>`}
+        </label>`;
+      const auto = { id: "auto", name: "Tự động (Microsoft)", desc: "Giọng nữ HoaiMy và nam NamMinh luân phiên theo từng nhân vật", ok: true };
+      const groups = v.groups.map((g) => g.group === "Giống người gốc" ? { ...g, group: "Gợi ý", voices: [auto, ...g.voices] } : g);
+      $("#voiceList", sheet).innerHTML = groups.map((g) => `<div class="vgroup"><h4>${esc(g.group)}</h4><div class="vgrid">${g.voices.map(row).join("")}</div></div>`).join("");
       $$("[data-try]", sheet).forEach((b) => (b.onclick = (e) => {
         e.preventDefault();
         const r = b.closest(".vrow").querySelector("input");
@@ -389,9 +374,7 @@ function openNewSheet({ file, url }) {
         previewVoice(b, b.dataset.try, { text: $("#sampleText", sheet).value });
       }));
     } catch (err) { $("#voiceList", sheet).innerHTML = `<p class="muted">Không tải được danh sách giọng: ${esc(err.message)}</p>`; }
-  };
-  $$("input[name=tts]", sheet).forEach((r) => r.addEventListener("change", showLib));
-  showLib();
+  })();
 
   const modeHelp = () => {
     const dub = $("input[name=mode]:checked", sheet).value === "dub";
@@ -405,12 +388,12 @@ function openNewSheet({ file, url }) {
   sheet.onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(sheet);
-    const useLib = f.get("tts") === "lib";
-    if (useLib && !f.get("voice")) { toast("Chọn một giọng trong danh sách", true); return; }
+    const v = f.get("voice") || pick;
+    const engine = ["vc", "eleven", "clone"].includes(v) ? v : "edge";
     stopPreview();
     const opts = {
-      tts: useLib ? "edge" : f.get("tts"), voice: useLib ? f.get("voice") : "",
-      tts_manual: (f.get("tts") === "edge" && seed) || useLib, mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
+      tts: engine, voice: engine === "edge" && v !== "auto" ? v : "",
+      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
       style: f.get("style") || "tu_nhien", notes: (f.get("notes") || "").trim(),
     };
