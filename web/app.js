@@ -963,7 +963,8 @@ async function viewProject(main, id) {
 const SRC_LABEL = { default: "Mặc định", custom: "Đã sửa", project: "Riêng dự án này" };
 const VAR_HELP = {
   style: "Văn phong đã chọn", notes: "Ghi chú riêng của video", rules: "Quy tắc chia vế (prompt dùng chung)",
-  terms: "Bảng tên riêng", context: "Câu trước đó", items: "Dữ liệu các câu (JSON)", transcript: "Toàn bộ lời thoại",
+  van_noi: "Quy tắc văn nói (prompt dùng chung)", sheet: "Bộ quy ước: ai là ai, xưng hô từng cặp (sheet.json)",
+  terms: "Bảng tên riêng", context: "Đoạn trước đó (đã dịch)", items: "Dữ liệu các câu (JSON)", transcript: "Toàn bộ lời thoại",
   name: "Tên video", script: "Lời thoại tiếng Việt",
 };
 

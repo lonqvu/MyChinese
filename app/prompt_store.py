@@ -5,7 +5,7 @@ Thứ tự ưu tiên khi lấy 1 prompt:
   2. prompts_custom/<tên>.md         — bạn sửa trên trang "Prompt AI", dùng cho mọi dự án
   3. prompts/<tên>.md                — mặc định đi kèm app (không sửa file này, cập nhật app sẽ ghi đè)
 
-Trong prompt dùng {{biến}}: style, notes, rules, terms, context, items, transcript, name, script.
+Trong prompt dùng {{biến}}: style, notes, rules, van_noi, sheet, terms, context, items, transcript, name, script.
 Phần yêu cầu định dạng trả về (JSON) do code tự gắn vào cuối (FORMAT) để sửa prompt không làm hỏng việc đọc kết quả.
 """
 from __future__ import annotations
@@ -19,15 +19,20 @@ DEFAULT_DIR = HERE / "prompts"
 CUSTOM_DIR = HERE / "prompts_custom"
 
 FORMAT = {
-    "terms": 'Chỉ trả JSON array: [{"zh": "...", "vi": "...", "note": "giải thích ngắn"}]',
+    "terms": ('Chỉ trả về JSON object: {"summary": "...", "tone": "...", '
+              '"speakers": [{"spk": 0, "who": "..."}], '
+              '"address": [{"from": 0, "to": 1, "self": "...", "other": "..."}], '
+              '"terms": [{"zh": "...", "vi": "...", "note": "giải thích ngắn"}]}'),
     "translate": 'Chỉ trả về JSON array: [{"id": <id>, "parts": ["vế 1", "vế 2", ...]}]',
     "review": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "repair_counts": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
-    "shorten": 'Chỉ trả JSON array: [{"key": "...", "vi": "..."}]',
+    "shorten": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "sync_rewrite": 'Chỉ trả JSON array: [{"key": <key>, "vi": "..."}]',
     "package": 'Chỉ trả về JSON object: {"titles": [...], "description": "...", "hashtags": [...]}',
     "rules": "",
+    "van_noi": "",
 }
+SHARED = ("rules", "van_noi")        # prompt dùng chung, tự chèn vào chỗ {{tên}}
 DEFAULT_STYLE = "tu_nhien"
 
 
@@ -76,14 +81,37 @@ def ai_style(wd: Path | None) -> dict:
     return {"style": st.get("style_text") or s["text"], "notes": (st.get("notes") or "").strip()}
 
 
+def sheet_text(sh: dict) -> str:
+    """Bộ quy ước (sheet.json) → chữ để chèn vào chỗ {{sheet}}: nội dung, giọng điệu, ai là ai, xưng hô từng cặp."""
+    if not sh:
+        return "(chưa có — tự giữ xưng hô nhất quán giữa các câu)"
+    lines = []
+    if sh.get("summary"):
+        lines.append(f"  Nội dung: {sh['summary']}")
+    if sh.get("tone"):
+        lines.append(f"  Giọng điệu: {sh['tone']}")
+    for sp in sh.get("speakers") or []:
+        lines.append(f"  spk{sp.get('spk')}: {sp.get('who', '')}")
+    for a in sh.get("address") or []:
+        to = a.get("to")
+        to = "khán giả" if to in ("khán giả", "audience", None, "") else f"spk{to}"
+        lines.append(f"  spk{a.get('from')} nói với {to}: xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
+    return "\n".join(lines)
+
+
 def render(name: str, wd: Path | None = None, /, **vars) -> str:
     tpl, _ = source(name, wd)
     sty = ai_style(wd)
     vals = {"style": sty["style"],
             "notes": f"- Ghi chú riêng cho video này (ưu tiên làm theo): {sty['notes']}" if sty["notes"] else "",
             **{k: (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)) for k, v in vars.items()}}
-    if "{{rules}}" in tpl and "rules" not in vars:
-        vals["rules"] = source("rules", wd)[0].strip()
+    for k in SHARED:
+        if "{{" + k + "}}" in tpl and k not in vars:
+            vals[k] = source(k, wd)[0].strip()
+    sheet = vals.get("sheet", "")
+    if sheet and "{{sheet}}" not in tpl:     # prompt đã sửa từ bản cũ (chưa có {{sheet}}) → vẫn gắn bộ quy ước
+        tpl = tpl.replace("{{items}}", "Bộ quy ước của video:\n{{sheet}}\n\n{{items}}") \
+            if "{{items}}" in tpl else tpl + "\n\nBộ quy ước của video:\n{{sheet}}"
     out = re.sub(r"\{\{\s*(\w+)\s*\}\}", lambda m: vals.get(m.group(1), m.group(0)), tpl)
     out = re.sub(r"\n{3,}", "\n\n", out).strip()
     fmt = FORMAT.get(name, "")

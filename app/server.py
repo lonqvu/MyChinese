@@ -1027,7 +1027,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "TTS_WORKERS"]
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -1168,7 +1168,8 @@ def preview_prompt(name: str, body: dict):
         items = [{"id": x["id"], "spk": x.get("spk", 0),
                   "parts_zh": [c["zh"] for c in (x.get("clauses") or [{"zh": x["zh"]}])],
                   **({"parts_vi": x["vi_parts"]} if name == "review" and x.get("vi_parts") else {})} for x in segs[:3]]
-        sample = {"terms": terms, "items": items, "context": "(không có)",
+        sheet = ps.sheet_text(read_json(wd / "sheet.json", {}) or {})
+        sample = {"terms": terms, "sheet": sheet, "items": items, "context": "(không có)",
                   "transcript": "\n".join(f"[spk{x.get('spk', 0)}] {x['zh']}" for x in segs[:5]),
                   "script": "\n".join(x.get("vi", "") for x in segs[:5]),
                   "name": read_json(wd / "state.json", {}).get("name", "")}

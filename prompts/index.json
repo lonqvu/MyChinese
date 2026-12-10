@@ -1,10 +1,11 @@
 {
-  "translate":     {"title": "Dịch (lượt 1)", "desc": "Dịch nháp từng câu, chia theo vế để khớp thời gian.", "vars": ["style", "notes", "rules", "terms", "context", "items"], "ai": "chính"},
-  "review":        {"title": "Soát bản dịch (lượt 2)", "desc": "Đọc lại cả đoạn như hội thoại, sửa nghĩa, xưng hô, văn phong, độ dài.", "vars": ["style", "notes", "rules", "terms", "items"], "ai": "chính"},
-  "terms":         {"title": "Bảng tên riêng", "desc": "Trích tên người, địa danh, xưng hô từ toàn bộ lời thoại để dịch nhất quán.", "vars": ["style", "notes", "transcript"], "ai": "chính"},
-  "sync_rewrite":  {"title": "Sửa đồng bộ thời gian", "desc": "Viết lại vế đọc quá dài / quá ngắn so với lúc người gốc nói.", "vars": ["style", "terms", "items"], "ai": "chính"},
-  "repair_counts": {"title": "Sửa số vế", "desc": "Hỏi lại khi AI trả sai số vế của câu.", "vars": ["style", "rules", "terms", "items"], "ai": "chính"},
-  "shorten":       {"title": "Rút gọn vế quá dài", "desc": "Rút gọn vế vượt số ký tự tối đa.", "vars": ["style", "items"], "ai": "chính"},
-  "package":       {"title": "Tiêu đề, mô tả, hashtag", "desc": "Viết 3 tiêu đề, mô tả và hashtag để đăng video.", "vars": ["style", "notes", "name", "terms", "script"], "ai": "phụ"},
-  "rules":         {"title": "Quy tắc chia vế (dùng chung)", "desc": "Được chèn vào chỗ {{rules}} của các prompt dịch.", "vars": [], "ai": ""}
+  "translate":    {"title": "Dịch (lượt 1)", "desc": "Dịch cả bài (video dài thì từng đoạn nối tiếp), theo bộ quy ước xưng hô, chia vế để khớp thời gian.", "vars": ["style", "notes", "sheet", "rules", "van_noi", "terms", "context", "items"], "ai": "chính"},
+  "review":       {"title": "Soát bản dịch (lượt 2)", "desc": "Đọc lại toàn bộ kịch bản như hội thoại liền, chỉ sửa câu sai nghĩa, lệch xưng hô, giọng máy, độ dài.", "vars": ["style", "notes", "sheet", "rules", "van_noi", "terms", "context", "items"], "ai": "chính"},
+  "terms":        {"title": "Bộ quy ước & tên riêng", "desc": "Đọc toàn bộ lời thoại: tóm tắt, ai là ai, xưng hô từng cặp người nói, tên riêng — để cả bài dịch nhất quán.", "vars": ["style", "notes", "transcript"], "ai": "chính"},
+  "sync_rewrite": {"title": "Sửa đồng bộ thời gian", "desc": "Viết lại vế đọc quá dài / quá ngắn so với lúc người gốc nói.", "vars": ["style", "sheet", "terms", "items"], "ai": "chính"},
+  "repair_counts":{"title": "Sửa số vế", "desc": "Hỏi lại khi AI trả sai số vế của câu.", "vars": ["style", "sheet", "rules", "terms", "items"], "ai": "chính"},
+  "shorten":      {"title": "Rút gọn vế quá dài", "desc": "Rút gọn câu dài quá thời gian đọc.", "vars": ["style", "sheet", "items"], "ai": "chính"},
+  "package":      {"title": "Tiêu đề, mô tả, hashtag", "desc": "Viết 3 tiêu đề, mô tả và hashtag để đăng video.", "vars": ["style", "notes", "name", "terms", "script"], "ai": "phụ"},
+  "rules":        {"title": "Quy tắc chia vế & độ dài (dùng chung)", "desc": "Được chèn vào chỗ {{rules}} của các prompt dịch.", "vars": [], "ai": ""},
+  "van_noi":      {"title": "Quy tắc văn nói (dùng chung)", "desc": "Được chèn vào chỗ {{van_noi}}: cách nói tự nhiên + ví dụ dịch máy → dịch tự nhiên.", "vars": [], "ai": ""}
 }

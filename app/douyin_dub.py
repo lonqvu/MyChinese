@@ -5,8 +5,8 @@ Luồng:
   [1] lấy video (file mp4 hoặc URL qua yt-dlp)
   [2] tách giọng / nhạc nền (Demucs)
   [3] nhận dạng tiếng Trung + timestamp + người nói (FunASR Paraformer)
-  [3b] AI trích tên riêng / thuật ngữ / xưng hô → terms.json (sửa tay được)
-  [4] dịch 2 lượt bằng LLM: dịch nháp → soát lại cả đoạn → rút gọn câu quá dài
+  [3b] AI đọc cả bài → sheet.json (tóm tắt, ai là ai, xưng hô từng cặp) + terms.json (tên riêng) — sửa tay được
+  [4] dịch 2 lượt bằng LLM: dịch cả bài theo bộ quy ước → soát lại cả bài (chỉ sửa câu sai) → rút gọn câu quá dài
   [5] xuất phụ đề vi.srt
   [6] TTS tiếng Việt (edge-tts), co giãn cho khớp thời lượng
   [7] trộn: nhạc nền + giọng Việt (+ giọng gốc nhỏ kiểu thuyết minh)
@@ -620,6 +620,13 @@ def parse_json_array(text: str) -> list:
     return json.loads(m.group(0))
 
 
+def parse_json_object(text: str) -> dict:
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError("LLM không trả JSON object:\n" + text[:500])
+    return json.loads(m.group(0))
+
+
 def max_chars(s: dict) -> int:
     """(Giữ cho tương thích) giới hạn ký tự cho cả câu theo tốc độ mặc định."""
     return max(6, int((s["end"] - s["start"]) * VI_CHARS_PER_SEC))
@@ -768,21 +775,63 @@ def load_prosody(wd: Path) -> dict:
 
 
 # ---------------------------------------------------------------- [3b] terms
-def step_terms(wd: Path, user_glossary: dict, force=False):
-    """AI đọc toàn bộ transcript → bảng tên riêng / thuật ngữ / xưng hô. Sửa tay được ở terms.json."""
-    print("[3b] Trích thuật ngữ, tên riêng (glossary)")
-    if done(wd, "terms.json", force=force):
-        return
+def _ask_terms(wd: Path) -> tuple[dict, dict]:
+    """AI đọc toàn bộ transcript 1 lần → (thuật ngữ, bộ quy ước: tóm tắt / giọng điệu / ai là ai / xưng hô)."""
     segs = read_json(wd / "segments.zh.json")
     attach_ocr(wd, segs)
     transcript = "\n".join(f"[spk{s['spk']}] {s['zh']}" + (f"   (phụ đề gốc: {s['ocr']})" if s.get("ocr") else "")
                            for s in segs)[:30000]
-    prompt = prompt_store.render("terms", WD, transcript=transcript)
-    items = parse_json_array(llm(prompt))
-    terms = {t["zh"]: t["vi"] for t in items if t.get("zh") and t.get("vi")}
+    text = llm(prompt_store.render("terms", WD, transcript=transcript))
+    try:
+        obj = parse_json_object(text)
+        items = obj.get("terms") or []
+    except (ValueError, json.JSONDecodeError):      # prompt cũ chỉ trả danh sách thuật ngữ
+        obj, items = {}, parse_json_array(text)
+    terms = {t["zh"]: t["vi"] for t in items if isinstance(t, dict) and t.get("zh") and t.get("vi")}
+    sheet = {k: obj[k] for k in ("summary", "tone", "speakers", "address") if obj.get(k)}
+    return terms, sheet
+
+
+def _print_sheet(sheet: dict):
+    for a in sheet.get("address", []):
+        to = a.get("to")
+        to = to if to == "khán giả" else f"spk{to}"
+        print(f"    spk{a.get('from')} → {to}: xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
+
+
+def step_terms(wd: Path, user_glossary: dict, force=False):
+    """AI đọc toàn bộ transcript → terms.json (tên riêng, thuật ngữ) + sheet.json (bộ quy ước xưng hô).
+    Sửa tay được cả 2 file rồi chạy lại bước dịch."""
+    print("[3b] Bộ quy ước xưng hô + thuật ngữ, tên riêng")
+    if done(wd, "terms.json", force=force):
+        return
+    terms, sheet = _ask_terms(wd)
     terms.update(user_glossary)                       # glossary bạn tự nhập luôn ưu tiên hơn
+    write_json(wd / "sheet.json", sheet)
     write_json(wd / "terms.json", terms)
-    print(f"  → {len(terms)} mục (sửa tay ở terms.json rồi chạy lại: --only translate --force)")
+    print(f"  → {len(terms)} thuật ngữ; {len(sheet.get('speakers', []))} người nói, "
+          f"{len(sheet.get('address', []))} cặp xưng hô (sửa tay sheet.json / terms.json rồi dịch lại)")
+    _print_sheet(sheet)
+
+
+def ensure_sheet(wd: Path):
+    """Dự án làm từ bản cũ (có terms.json nhưng chưa có sheet.json) → hỏi AI lấy bộ quy ước, GIỮ terms.json cũ."""
+    if (wd / "sheet.json").exists():
+        return
+    print("  dự án cũ chưa có bộ quy ước xưng hô → tạo thêm (giữ nguyên bảng thuật ngữ đang có)")
+    try:
+        _, sheet = _ask_terms(wd)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! không tạo được bộ quy ước ({str(e)[:160]}) — dịch không có nó")
+        return
+    write_json(wd / "sheet.json", sheet)
+    _print_sheet(sheet)
+
+
+def load_sheet(wd: Path) -> str:
+    """Bộ quy ước (sheet.json) dạng chữ để chèn vào prompt."""
+    p = wd / "sheet.json"
+    return prompt_store.sheet_text(read_json(p) if p.exists() else {})
 
 
 # ---------------------------------------------------------------- [4] translate (2 lượt, theo từng vế)
@@ -816,12 +865,19 @@ def seg_clauses(s: dict) -> list[dict]:
     return s.get("clauses") or [whole_clause(s["zh"], s["start"], s["end"])]
 
 
+def sent_len(cl: list[dict], cps: float) -> list[int]:
+    """[min, max] số ký tự cho CẢ CÂU (tổng các vế) — các vế được co giãn qua lại với nhau."""
+    lens = [clause_len(c, cps) for c in cl]
+    return [sum(lo for lo, _ in lens), sum(hi for _, hi in lens)]
+
+
 def _items(segs, cps, prosody=None, parts=None):
     out = []
     for s in segs:
         cl = seg_clauses(s)
         it = {"id": s["id"], "spk": s["spk"], "parts_zh": [c["zh"] for c in cl],
-              "parts_len": [clause_len(c, cps) for c in cl]}
+              "parts_sec": [round(max(c["speech_end"] - c["start"], 0.4), 1) for c in cl],
+              "len": sent_len(cl, cps)}
         if s.get("ocr"):
             it["zh_ocr"] = s["ocr"]
         emo = (prosody or {}).get(s["id"], {}).get("emotion")
@@ -840,25 +896,30 @@ def _collect(text: str, segs_by_id: dict, out: dict):
             out[sid] = parts
 
 
-RULES = """- Mỗi câu gồm nhiều vế (parts_zh) — mỗi vế được người gốc nói ở một thời điểm riêng.
-  Trả "parts" có ĐÚNG SỐ PHẦN TỬ như parts_zh, vế thứ i dịch ý của vế thứ i (được đảo chút ít cho xuôi tiếng Việt),
-  ghép các vế lại phải thành câu tiếng Việt liền mạch.
-- Độ dài mỗi vế nằm trong khoảng parts_len[i] = [tối thiểu, tối đa] ký tự: đủ dài để đọc lấp thời gian người gốc nói,
-  không vượt tối đa. Ngắn quá thì diễn đạt đầy đủ hơn, dài quá thì rút gọn.
-- "zh_ocr" (nếu có) là phụ đề tiếng Trung in sẵn trên video, thường đúng chữ hơn parts_zh (nhận dạng giọng nói
-  hay nghe nhầm từ đồng âm). Hai bên khác nhau thì hiểu nghĩa theo zh_ocr, nhưng vẫn chia vế theo parts_zh."""
+LLM_PARALLEL = int(os.getenv("LLM_PARALLEL", "3"))   # số lượt gọi AI cùng lúc khi soát video dài nhiều đoạn (Pro chịu được 2-3)
 
 
-LLM_PARALLEL = int(os.getenv("LLM_PARALLEL", "3"))   # số lượt gọi AI cùng lúc khi dịch/soát (gói Pro chịu được 2-3)
+TRANSLATE_WHOLE = int(os.getenv("TRANSLATE_WHOLE", "80"))   # ≤ số câu này: dịch/soát cả bài trong 1 lượt gọi AI
+TRANSLATE_CHUNK = int(os.getenv("TRANSLATE_CHUNK", "50"))   # video dài hơn: chia đoạn cỡ này, dịch nối tiếp
+CONTEXT_LINES = 10                                          # số câu đã dịch ngay trước, gửi kèm làm ngữ cảnh
 
 
-def _batches(segs, batch=30) -> list[tuple[int, int]]:
-    """Chia câu thành các nhóm để gọi AI SONG SONG: thời gian trả lời tỉ lệ với độ dài câu trả lời,
-    nên 3 nhóm 8 câu chạy cùng lúc xong nhanh hơn ~2-3 lần so với 1 nhóm 24 câu."""
-    n = len(segs)
-    if LLM_PARALLEL > 1:
-        batch = min(batch, max(8, -(-n // LLM_PARALLEL)))
-    return [(i, min(i + batch, n)) for i in range(0, n, batch)]
+def _chunks(n: int) -> list[tuple[int, int]]:
+    """Cả bài 1 đoạn nếu ngắn; dài thì chia đều thành các đoạn ≤ TRANSLATE_CHUNK câu."""
+    if n <= TRANSLATE_WHOLE:
+        return [(0, n)] if n else []
+    k = -(-n // TRANSLATE_CHUNK)
+    size = -(-n // k)
+    return [(i, min(i + size, n)) for i in range(0, n, size)]
+
+
+def _context(segs, i0: int, vi: dict) -> str:
+    """CONTEXT_LINES câu ngay trước đoạn: tiếng Trung + bản dịch tiếng Việt (để nối mạch, giữ xưng hô)."""
+    rows = []
+    for s in segs[max(0, i0 - CONTEXT_LINES):i0]:
+        v = " ".join(vi.get(s["id"], [])) or "(chưa dịch)"
+        rows.append(f"[spk{s['spk']}] {s['zh']} → {v}")
+    return ("\n" + "\n".join(rows)) if rows else "(không có — đây là đầu video)"
 
 
 def _run_batches(label, jobs, frac0, frac1, segs_total):
@@ -876,53 +937,64 @@ def _run_batches(label, jobs, frac0, frac1, segs_total):
     return [res[k] for k in sorted(res)]
 
 
-def _translate_pass(segs, terms, cps, batch=30, prosody=None) -> dict[int, list[str]]:
-    """Lượt 1: dịch nháp theo nhóm (các nhóm chạy song song), theo từng vế, có ngữ cảnh + cảm xúc.
-    Mỗi nhóm kèm 10 câu tiếng Trung đứng trước làm ngữ cảnh → nhóm sau không cần chờ nhóm trước dịch xong."""
+def _translate_pass(segs, terms, cps, sheet, prosody=None) -> dict[int, list[str]]:
+    """Lượt 1: dịch cả bài trong 1 lượt (video ngắn) để xưng hô, mạch văn đồng bộ.
+    Video dài: chia đoạn, dịch LẦN LƯỢT — đoạn sau nhận bản dịch tiếng Việt cuối đoạn trước làm ngữ cảnh."""
     out, by_id = {}, {s["id"]: s for s in segs}
-    jobs = []
-    for i0, i1 in _batches(segs, batch):
-        context = " ".join(s["zh"] for s in segs[max(0, i0 - 10):i0])
-        jobs.append((i0, i1, prompt_store.render("translate", WD, terms=terms, context=context or "(không có)",
-                                                 items=_items(segs[i0:i1], cps, prosody))))
-    for _, _, text in _run_batches("lượt 1 (dịch)", jobs, 0.0, 0.5, len(segs)):
-        _collect(text, by_id, out)
+    chunks = _chunks(len(segs))
+    for n_, (i0, i1) in enumerate(chunks, 1):
+        prompt = prompt_store.render("translate", WD, terms=terms, sheet=sheet, context=_context(segs, i0, out),
+                                     items=_items(segs[i0:i1], cps, prosody))
+        _collect(llm(prompt), by_id, out)
+        print(f"  lượt 1 (dịch): {i1}/{len(segs)} câu" + (f" — đoạn {n_}/{len(chunks)}" if len(chunks) > 1 else ""),
+              flush=True)
+        progress(0.5 * i1 / max(len(segs), 1))
     return out
 
 
-def _review_pass(segs, draft, terms, cps, batch=30) -> dict[int, list[str]]:
-    """Lượt 2: soát bản nháp (các nhóm chạy song song)."""
+def _review_pass(segs, draft, terms, cps, sheet) -> dict[int, list[str]]:
+    """Lượt 2: đọc lại toàn bộ kịch bản như hội thoại liền, AI chỉ trả câu cần sửa.
+    Video dài: các đoạn soát song song (đã có bản nháp đầy đủ để làm ngữ cảnh nối đoạn)."""
     out, by_id = dict(draft), {s["id"]: s for s in segs}
-    jobs = [(i0, i1, prompt_store.render("review", WD, terms=terms, items=_items(segs[i0:i1], cps, parts=draft)))
-            for i0, i1 in _batches(segs, batch)]
+    jobs = [(i0, i1, prompt_store.render("review", WD, terms=terms, sheet=sheet, context=_context(segs, i0, draft),
+                                         items=_items(segs[i0:i1], cps, parts=draft)))
+            for i0, i1 in _chunks(len(segs))]
+    fixed = {}
     for _, _, text in _run_batches("lượt 2 (soát)", jobs, 0.5, 0.9, len(segs)):
-        _collect(text, by_id, out)
+        _collect(text, by_id, fixed)
+    out.update(fixed)
     return out
 
 
-def _fix_lengths(segs, final, cps) -> int:
-    """Vế nào dài quá tối đa thì gọi riêng 1 lần để rút gọn."""
+def _fix_lengths(segs, final, cps, sheet) -> int:
+    """Câu nào tổng độ dài vượt quá 120% mức tối đa thì gọi riêng 1 lần để rút gọn cả câu (giữ số vế)."""
     bad = []
     for s in segs:
-        for j, (c, p) in enumerate(zip(seg_clauses(s), final.get(s["id"], []))):
-            lo, hi = clause_len(c, cps)
-            if len(p) > hi * 1.15:
-                bad.append({"key": f"{s['id']}:{j}", "vi": p, "max": hi})
+        cl, parts = seg_clauses(s), final.get(s["id"], [])
+        if len(parts) != len(cl):
+            continue
+        hi = sent_len(cl, cps)[1]
+        if sum(len(p) for p in parts) > hi * 1.2:
+            bad.append({"id": s["id"], "spk": s["spk"], "parts_zh": [c["zh"] for c in cl], "parts": parts, "max": hi})
     if not bad:
         return 0
-    prompt = prompt_store.render("shorten", WD, items=bad)
-    for t in parse_json_array(llm(prompt)):
-        sid, j = map(int, t["key"].split(":"))
-        final[sid][j] = t["vi"].strip()
-    return len(bad)
+    prompt = prompt_store.render("shorten", WD, sheet=sheet, items=bad)
+    fixed = {}
+    _collect(llm(prompt), {b["id"]: b for b in bad}, fixed)
+    n = 0
+    for b in bad:
+        if len(fixed.get(b["id"], [])) == len(b["parts"]):   # sai số vế thì giữ bản cũ
+            final[b["id"]] = fixed[b["id"]]
+            n += 1
+    return n
 
 
-def _repair_counts(segs, final, terms, cps) -> int:
+def _repair_counts(segs, final, terms, cps, sheet) -> int:
     """Câu nào LLM trả số vế khác số vế gốc → hỏi lại riêng 1 lần (rồi mới đành gộp cả câu)."""
     bad = [s for s in segs if len(final.get(s["id"], [])) != len(seg_clauses(s))]
     if not bad:
         return 0
-    prompt = prompt_store.render("repair_counts", WD, terms=terms, items=_items(bad, cps, parts=final))
+    prompt = prompt_store.render("repair_counts", WD, terms=terms, sheet=sheet, items=_items(bad, cps, parts=final))
     _collect(llm(prompt), {s["id"]: s for s in bad}, final)
     return len(bad)
 
@@ -946,14 +1018,18 @@ def step_translate(wd: Path, review: bool = True, force=False):
         print(f"  dùng phụ đề gốc trên video để đối chiếu ({sum('ocr' in s for s in segs)}/{len(segs)} câu)")
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
     cps = calibrate_cps(wd)
-    draft = _translate_pass(segs, terms, cps, prosody=load_prosody(wd))
-    final = _review_pass(segs, draft, terms, cps) if review else {k: list(v) for k, v in draft.items()}
-    n = _repair_counts(segs, final, terms, cps)
+    ensure_sheet(wd)
+    sheet = load_sheet(wd)
+    chunks = _chunks(len(segs))
+    print(f"  dịch {'cả bài trong 1 lượt' if len(chunks) == 1 else f'{len(chunks)} đoạn nối tiếp'} ({len(segs)} câu)")
+    draft = _translate_pass(segs, terms, cps, sheet, prosody=load_prosody(wd))
+    final = _review_pass(segs, draft, terms, cps, sheet) if review else {k: list(v) for k, v in draft.items()}
+    n = _repair_counts(segs, final, terms, cps, sheet)
     if n:
         print(f"  hỏi lại {n} câu bị trả sai số vế")
-    n = _fix_lengths(segs, final, cps)
+    n = _fix_lengths(segs, final, cps, sheet)
     if n:
-        print(f"  rút gọn thêm {n} vế quá dài")
+        print(f"  rút gọn thêm {n} câu quá dài")
     for s in segs:
         d_ = _assemble(dict(s), draft.get(s["id"], []))
         f_ = _assemble(s, final.get(s["id"], []))
@@ -1749,7 +1825,7 @@ def _sync_status(m: dict) -> str:
     return "ok"
 
 
-def _sync_rewrite(bad: list[dict], rows: list, terms: dict) -> dict[int, str]:
+def _sync_rewrite(bad: list[dict], rows: list, terms: dict, sheet: str = "") -> dict[int, str]:
     """AI reviewer: viết lại các vế lệch thời gian cho đúng số ký tự cần, giữ nghĩa, nối mạch với vế trước/sau."""
     items = []
     for k, m in bad:
@@ -1757,11 +1833,11 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict) -> dict[int, str]:
         # số ký tự cần: theo tốc độ đọc thật của chính vế này (raw), nhắm lấp ~90% thời gian gốc
         cps = len(text) / max(m.get("raw_speech") or m["raw_dur"], 0.2)   # chỉ tính phần có tiếng
         want = 0.9 * m["target"] if m["status"] == "ngắn" else min(0.9 * m["target"], m["avail"] * MAX_SPEEDUP * 0.95)
-        items.append({"key": k, "zh": c["zh"], "vi": text, "len_now": len(text),
+        items.append({"key": k, "spk": s["spk"], "zh": c["zh"], "vi": text, "len_now": len(text),
                       "len_target": max(3, int(want * cps)),
                       "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
                       "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})
-    prompt = prompt_store.render("sync_rewrite", WD, terms=terms, items=items)
+    prompt = prompt_store.render("sync_rewrite", WD, terms=terms, sheet=sheet or "(chưa có)", items=items)
     return {int(t["key"]): t["vi"].strip() for t in parse_json_array(llm(prompt, kind="fast")) if t.get("vi")}
 
 
@@ -1804,7 +1880,7 @@ def step_sync(wd: Path, force=False):
             break
         if rnd == SYNC_ROUNDS:
             break
-        new = _sync_rewrite(bad, rows, terms)
+        new = _sync_rewrite(bad, rows, terms, load_sheet(wd))
         trial = json.loads(json.dumps(segs))                 # đọc thử câu mới trước, chưa ghi vào bản dịch
         for k, text in new.items():
             s, j, c, _ = rows[k]
