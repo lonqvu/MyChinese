@@ -104,7 +104,18 @@ def read_json(p):
 
 
 def write_json(p, data):
-    Path(p).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    """Ghi qua file tạm rồi thay 1 lần → bên đọc (bước chạy song song, giao diện web) không bao giờ thấy file ghi dở."""
+    p = Path(p)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    for i in range(20):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:                  # Windows: file đang được mở đọc ở nơi khác → chờ chút rồi thử lại
+            time.sleep(0.05 * (i + 1))
+    p.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- [1] ingest
@@ -437,9 +448,19 @@ def claude_cli() -> str | None:
     return None
 
 
-def _llm_claude_code(prompt: str) -> str:
+_CC_LEAN = {"ok": True}       # bản Claude Code cũ không hiểu các tuỳ chọn gọn nhẹ → tự tắt, gọi kiểu cũ
+_CC_DIR = None
+
+
+def _llm_claude_code(prompt: str, model: str | None = None) -> str:
     """Dịch bằng gói Claude Pro/Max qua Claude Code (`claude -p`), không cần API key.
-    Tính vào hạn mức của gói (giới hạn theo 5 giờ và theo tuần)."""
+    Tính vào hạn mức của gói (giới hạn theo 5 giờ và theo tuần).
+    Gọi kiểu gọn nhẹ: không cấp công cụ (chỉ cần trả lời chữ), bỏ qua MCP, không lưu phiên, chạy trong
+    thư mục trống (khỏi đọc CLAUDE.md / code của app) → khởi động nhanh hơn mỗi lần gọi."""
+    global _CC_DIR
+    if _CC_DIR is None:
+        _CC_DIR = portable.ROOT / "cache" / "claude_empty"
+        _CC_DIR.mkdir(parents=True, exist_ok=True)
     exe = claude_cli()
     if not exe:
         raise RuntimeError("Chưa cài Claude Code. Cài ở mục Thành phần rồi đăng nhập bằng tài khoản Claude.")
@@ -447,10 +468,20 @@ def _llm_claude_code(prompt: str) -> str:
     for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         env.pop(k, None)                      # có các biến này thì Claude Code dùng API (tính tiền) thay vì gói Pro
     cmd = [exe, "-p", "--output-format", "text"]
-    if os.getenv("LLM_MODEL"):
-        cmd += ["--model", os.environ["LLM_MODEL"]]
-    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", env=env, timeout=900)
+    model = model or os.getenv("LLM_MODEL")
+    if model:
+        cmd += ["--model", model]
+    lean = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+
+    def go(extra):
+        return subprocess.run(cmd + extra, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=env, timeout=900, cwd=_CC_DIR)
+    r = go(lean if _CC_LEAN["ok"] else [])
+    if _CC_LEAN["ok"] and r.returncode != 0 and re.search(r"unknown option|unknown argument|unrecognized",
+                                                          (r.stderr or "") + (r.stdout or ""), re.I):
+        _CC_LEAN["ok"] = False
+        print("  · Claude Code bản cũ: không dùng được chế độ gọn nhẹ → gọi kiểu thường", flush=True)
+        r = go([])
     out = (r.stdout or "").strip()
     if r.returncode != 0 or not out:
         msg = (r.stderr or out or "").strip()[-400:]
@@ -524,11 +555,20 @@ def _call(provider: str, prompt: str) -> str:
     return r.content[0].text
 
 
+LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "")   # vd haiku: viết lại câu cho vừa thời gian nhanh hơn (mặc định tắt: câu này là lời lồng tiếng cuối)
+
+
 def llm(prompt: str, kind: str = "main") -> str:
     """kind="main": việc quan trọng (thuật ngữ, dịch, soát, đồng bộ) → LLM_PROVIDER (vd Claude Pro).
     kind="light": việc phụ (tiêu đề, mô tả, hashtag, chấm điểm) → LLM_LIGHT_PROVIDER (vd codex = ChatGPT Go),
+    kind="fast": việc đơn giản → AI chính nhưng model nhanh (LLM_FAST_MODEL, chỉ áp dụng cho Claude Code).
     lỗi hoặc hết hạn mức thì tự chuyển sang AI chính."""
     main = os.getenv("LLM_PROVIDER", "anthropic")
+    if kind == "fast" and main == "claude_code" and LLM_FAST_MODEL:
+        try:
+            return _logged_call(main, prompt, model=LLM_FAST_MODEL)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! Model nhanh ({LLM_FAST_MODEL}) lỗi: {str(e)[:160]} — dùng model thường", flush=True)
     light = os.getenv("LLM_LIGHT_PROVIDER", "")
     if kind == "light" and light and light != main:
         try:
@@ -538,15 +578,15 @@ def llm(prompt: str, kind: str = "main") -> str:
     return _logged_call(main, prompt)
 
 
-def _logged_call(provider: str, prompt: str) -> str:
+def _logged_call(provider: str, prompt: str, model: str | None = None) -> str:
     """Ghi nhật ký mỗi lần gọi AI: nhà cung cấp, độ dài, thời gian — để biết bước nào chậm / lỗi vì AI."""
     t0 = time.time()
     try:
-        out = _call(provider, prompt)
+        out = _llm_claude_code(prompt, model) if model and provider == "claude_code" else _call(provider, prompt)
     except Exception as e:
         print(f"  · AI {provider}: LỖI sau {time.time() - t0:.0f}s — {type(e).__name__}: {str(e)[:300]}", flush=True)
         raise
-    print(f"  · AI {provider}: gửi {len(prompt)} ký tự, nhận {len(out)} ký tự, {time.time() - t0:.0f}s", flush=True)
+    print(f"  · AI {provider}{'/' + model if model else ''}: gửi {len(prompt)} ký tự, nhận {len(out)} ký tự, {time.time() - t0:.0f}s", flush=True)
     return out
 
 
@@ -786,27 +826,54 @@ RULES = """- Mỗi câu gồm nhiều vế (parts_zh) — mỗi vế được ng
   hay nghe nhầm từ đồng âm). Hai bên khác nhau thì hiểu nghĩa theo zh_ocr, nhưng vẫn chia vế theo parts_zh."""
 
 
+LLM_PARALLEL = int(os.getenv("LLM_PARALLEL", "3"))   # số lượt gọi AI cùng lúc khi dịch/soát (gói Pro chịu được 2-3)
+
+
+def _batches(segs, batch=30) -> list[tuple[int, int]]:
+    """Chia câu thành các nhóm để gọi AI SONG SONG: thời gian trả lời tỉ lệ với độ dài câu trả lời,
+    nên 3 nhóm 8 câu chạy cùng lúc xong nhanh hơn ~2-3 lần so với 1 nhóm 24 câu."""
+    n = len(segs)
+    if LLM_PARALLEL > 1:
+        batch = min(batch, max(8, -(-n // LLM_PARALLEL)))
+    return [(i, min(i + batch, n)) for i in range(0, n, batch)]
+
+
+def _run_batches(label, jobs, frac0, frac1, segs_total):
+    """jobs: [(i0, i1, prompt)] → gọi AI song song (≤ LLM_PARALLEL), trả [(i0, i1, text)] theo thứ tự."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    res, done_n = {}, 0
+    with ThreadPoolExecutor(max(1, min(LLM_PARALLEL, len(jobs)))) as ex:
+        futs = {ex.submit(llm, prompt): (i0, i1) for i0, i1, prompt in jobs}
+        for f in as_completed(futs):
+            i0, i1 = futs[f]
+            res[i0] = (i0, i1, f.result())
+            done_n += i1 - i0
+            print(f"  {label}: {done_n}/{segs_total}", flush=True)
+            progress(frac0 + (frac1 - frac0) * done_n / max(segs_total, 1))
+    return [res[k] for k in sorted(res)]
+
+
 def _translate_pass(segs, terms, cps, batch=30, prosody=None) -> dict[int, list[str]]:
-    """Lượt 1: dịch nháp theo lô, theo từng vế, có ngữ cảnh + cảm xúc."""
+    """Lượt 1: dịch nháp theo nhóm (các nhóm chạy song song), theo từng vế, có ngữ cảnh + cảm xúc.
+    Mỗi nhóm kèm 10 câu tiếng Trung đứng trước làm ngữ cảnh → nhóm sau không cần chờ nhóm trước dịch xong."""
     out, by_id = {}, {s["id"]: s for s in segs}
-    for i in range(0, len(segs), batch):
-        context = " ".join(s["zh"] for s in segs[max(0, i - 10):i])
-        prompt = prompt_store.render("translate", WD, terms=terms, context=context or "(không có)",
-                                     items=_items(segs[i:i + batch], cps, prosody))
-        _collect(llm(prompt), by_id, out)
-        print(f"  lượt 1 (dịch): {min(i + batch, len(segs))}/{len(segs)}")
-        progress(0.5 * min(i + batch, len(segs)) / len(segs))
+    jobs = []
+    for i0, i1 in _batches(segs, batch):
+        context = " ".join(s["zh"] for s in segs[max(0, i0 - 10):i0])
+        jobs.append((i0, i1, prompt_store.render("translate", WD, terms=terms, context=context or "(không có)",
+                                                 items=_items(segs[i0:i1], cps, prosody))))
+    for _, _, text in _run_batches("lượt 1 (dịch)", jobs, 0.0, 0.5, len(segs)):
+        _collect(text, by_id, out)
     return out
 
 
 def _review_pass(segs, draft, terms, cps, batch=30) -> dict[int, list[str]]:
-    """Lượt 2: đọc lại cả đoạn, sửa nghĩa / xưng hô / độ dài / độ tự nhiên, giữ số vế."""
+    """Lượt 2: soát bản nháp (các nhóm chạy song song)."""
     out, by_id = dict(draft), {s["id"]: s for s in segs}
-    for i in range(0, len(segs), batch):
-        prompt = prompt_store.render("review", WD, terms=terms, items=_items(segs[i:i + batch], cps, parts=draft))
-        _collect(llm(prompt), by_id, out)
-        print(f"  lượt 2 (soát): {min(i + batch, len(segs))}/{len(segs)}")
-        progress(0.5 + 0.4 * min(i + batch, len(segs)) / len(segs))
+    jobs = [(i0, i1, prompt_store.render("review", WD, terms=terms, items=_items(segs[i0:i1], cps, parts=draft)))
+            for i0, i1 in _batches(segs, batch)]
+    for _, _, text in _run_batches("lượt 2 (soát)", jobs, 0.5, 0.9, len(segs)):
+        _collect(text, by_id, out)
     return out
 
 
@@ -1377,6 +1444,16 @@ def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float, draft: bool
     raw, wav = wd / f"tts/{name}.mp3", wd / f"tts/{name}.wav"
     p = pros.get(s["id"], {})
     synth(wd, text, s["spk"], raw, p.get("rate_pct", 0), p.get("pitch_st", 0.0), draft=draft)
+    return measure_part(wd, rows, k, pros, total, draft)
+
+
+def measure_part(wd: Path, rows: list, k: int, pros: dict, total: float, draft: bool = False) -> dict:
+    """File tts/<vế>.mp3 đã có → khớp vào chỗ trống (tốc độ, âm lượng) thành .wav và đo độ khớp."""
+    s, j, c, text = rows[k]
+    c = dict(c, speech_end=real_speech_end(wd, c))
+    name = f"{s['id']:04}_{j}"
+    raw, wav = wd / f"tts/{name}.mp3", wd / f"tts/{name}.wav"
+    p = pros.get(s["id"], {})
     nxt = rows[k + 1][2]["start"] if k + 1 < len(rows) else total
     avail = max(nxt - c["start"] - 0.05, 0.3)
     target = max(c["speech_end"] - c["start"], 0.3)
@@ -1436,8 +1513,74 @@ def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, rep
     return out
 
 
+SEEDVC_BATCH = int(os.getenv("SEEDVC_BATCH", "5"))          # số vế gộp vào 1 lần chạy Seed-VC (1 = tắt gộp)
+SEEDVC_BATCH_SEC = float(os.getenv("SEEDVC_BATCH_SEC", "20"))  # tổng độ dài tối đa 1 lô (+ giọng mẫu ≤ 30s cửa sổ Seed-VC)
+_BATCH_GAP = 0.35                                            # khoảng lặng chèn giữa các vế trong lô
+
+
+def _load_mono(path: Path, sr: int = 22050) -> np.ndarray:
+    tmp = Path(str(path) + ".22k.wav")
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-ac", "1", "-ar", str(sr), tmp])
+    x, _ = sf.read(tmp, dtype="float32")
+    tmp.unlink()
+    return x
+
+
+def _vc_groups(wd: Path, rows: list, ks: list[int]) -> list[list[int]]:
+    """Gom các vế liền nhau cùng giọng mẫu thành lô ≤ SEEDVC_BATCH vế và ≤ SEEDVC_BATCH_SEC giây."""
+    groups, cur, cur_ref, cur_sec = [], [], None, 0.0
+    for k in ks:
+        s, j, *_ = rows[k]
+        ref = voice_ref(wd, resolve_spk(wd, s["spk"]))
+        sec = duration(wd / f"tts/{s['id']:04}_{j}.mp3") + _BATCH_GAP
+        if cur and (ref != cur_ref or len(cur) >= SEEDVC_BATCH or cur_sec + sec > SEEDVC_BATCH_SEC):
+            groups.append(cur)
+            cur, cur_sec = [], 0.0
+        cur.append(k)
+        cur_ref, cur_sec = ref, cur_sec + sec
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _vc_batch(wd: Path, rows: list, group: list[int]):
+    """Đổi giọng cả lô trong 1 lần chạy Seed-VC: nối các vế (cách nhau khoảng lặng) → Seed-VC → cắt trả từng vế.
+    Seed-VC giữ nguyên độ dài nên cắt theo mốc thời gian (có hiệu chỉnh tỉ lệ cho sai số vài ms)."""
+    sr = 22050
+    s0, j0, *_ = rows[group[0]]
+    tmp = wd / f"tts/_lo_{s0['id']:04}_{j0}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    gap = np.zeros(int(_BATCH_GAP * sr), np.float32)
+    pieces, spans, t = [], [], 0.0
+    for k in group:
+        s, j, *_ = rows[k]
+        x = _load_mono(wd / f"tts/{s['id']:04}_{j}.mp3", sr)
+        spans.append((t, t + len(x) / sr))
+        pieces += [x, gap]
+        t += (len(x) + len(gap)) / sr
+    cat = np.concatenate(pieces)
+    sf.write(tmp / "lo.wav", cat, sr)
+    _seed_vc(tmp / "lo.wav", voice_ref(wd, resolve_spk(wd, s0["spk"])), tmp / "vc.wav")
+    y, ysr = sf.read(tmp / "vc.wav", dtype="float32")
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    scale = (len(y) / ysr) / (len(cat) / sr)
+    fade = int(0.005 * ysr)
+    for k, (a, b) in zip(group, spans):
+        s, j, *_ = rows[k]
+        piece = y[int(a * scale * ysr):int(b * scale * ysr)].copy()
+        if len(piece) > 2 * fade:
+            ramp = np.linspace(0, 1, fade, dtype=np.float32)
+            piece[:fade] *= ramp
+            piece[-fade:] *= ramp[::-1]
+        sf.write(str(wd / f"tts/{s['id']:04}_{j}.mp3"), piece, ysr, format="WAV")   # cùng tên file như vế lẻ
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def finalize_voices(wd: Path, span: tuple[float, float] = (0.0, 1.0)) -> int:
     """Chế độ vc: các vế đang là giọng nháp Edge (đã khớp thời gian xong) → đổi giọng Seed-VC, MỖI VẾ ĐÚNG 1 LẦN.
+    Gộp SEEDVC_BATCH vế liền nhau vào 1 lần chạy (giọng mẫu chỉ phải xử lý 1 lần cho cả lô → nhanh hơn ~2 lần).
     Seed-VC giữ nguyên độ dài câu nên thời gian đã khớp vẫn giữ. Trả số vế đã đổi."""
     mp = wd / "tts/manifest.json"
     if TTS_ENGINE != "vc" or not mp.exists():
@@ -1451,11 +1594,45 @@ def finalize_voices(wd: Path, span: tuple[float, float] = (0.0, 1.0)) -> int:
         raise RuntimeError("segments.vi.json và tts/manifest.json lệch số vế — chạy lại bước tts")
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     t0 = time.time()
-    print(f"  đổi giọng Seed-VC cho {len(ks)} vế (mỗi vế 1 lần, sau khi đã khớp thời gian)…", flush=True)
-    for k, m in tts_parts(wd, rows, ks, pros, total, span=span).items():
-        manifest[k] = m
-    write_json(mp, manifest)
-    print(f"  ({len(ks)} vế đổi giọng trong {time.time() - t0:.0f}s)", flush=True)
+    for k in ks:                                 # bản nháp Edge phải còn (vd bị xoá tay) — thiếu thì đọc lại
+        s, j, c, text = rows[k]
+        if not (wd / f"tts/{s['id']:04}_{j}.mp3").exists():
+            p = pros.get(s["id"], {})
+            synth(wd, text, s["spk"], wd / f"tts/{s['id']:04}_{j}.mp3", p.get("rate_pct", 0), 0.0, draft=True)
+    groups = _vc_groups(wd, rows, ks) if SEEDVC_BATCH > 1 else [[k] for k in ks]
+    print(f"  đổi giọng Seed-VC cho {len(ks)} vế trong {len(groups)} lần chạy "
+          f"(gộp ≤{SEEDVC_BATCH} vế/lần, sau khi đã khớp thời gian)…", flush=True)
+    lo, hi = span
+    runs, n, queue = 0, 0, list(groups)
+
+    def one(k):
+        s, j, *_ = rows[k]
+        raw = wd / f"tts/{s['id']:04}_{j}.mp3"
+        src = raw.with_suffix(".edge.mp3")
+        shutil.copy(raw, src)
+        _seed_vc(src, voice_ref(wd, resolve_spk(wd, s["spk"])), raw)
+        src.unlink()
+
+    while queue:
+        g = queue.pop(0)
+        if len(g) > 1:
+            try:
+                _vc_batch(wd, rows, g)
+                runs += 1
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! Gộp vế lỗi ({type(e).__name__}: {str(e)[:160]}) → đổi giọng từng vế cho phần còn lại",
+                      flush=True)
+                queue = [[k] for k in g] + [[k] for grp in queue for k in grp]
+                continue
+        else:
+            one(g[0])
+            runs += 1
+        for k in g:
+            manifest[k] = measure_part(wd, rows, k, pros, total, draft=False)
+        write_json(mp, manifest)                  # dừng giữa chừng → lần sau chỉ đổi các vế còn nháp
+        n += len(g)
+        progress(lo + (hi - lo) * n / len(ks))
+    print(f"  ({len(ks)} vế đổi giọng trong {time.time() - t0:.0f}s, {runs} lần chạy Seed-VC)", flush=True)
     return len(ks)
 
 
@@ -1505,7 +1682,7 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict) -> dict[int, str]:
                       "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
                       "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})
     prompt = prompt_store.render("sync_rewrite", WD, terms=terms, items=items)
-    return {int(t["key"]): t["vi"].strip() for t in parse_json_array(llm(prompt)) if t.get("vi")}
+    return {int(t["key"]): t["vi"].strip() for t in parse_json_array(llm(prompt, kind="fast")) if t.get("vi")}
 
 
 def _apply_text(segs: list, s_id: int, j: int, text: str):
@@ -1735,7 +1912,8 @@ def parallel_plan(names: list[str]) -> tuple[list[str], dict]:
     """Thứ tự chạy + bước nào chạy nền, bắt đầu sau bước nào (None = ngay từ đầu).
     - hardsub (OCR, CPU) chạy cùng lúc separate + asr (GPU); dời điểm chờ xuống sau asr.
     - terms (gọi Claude qua mạng) chạy cùng lúc prosody + voices (GPU/CPU); chờ trước translate.
-      (translate không song song được với prosody: bản dịch dùng nhãn cảm xúc của prosody.)"""
+      (translate không song song được với prosody: bản dịch dùng nhãn cảm xúc của prosody.)
+    - package (AI phụ viết tiêu đề) chạy ngay sau translate, cùng lúc tts → render."""
     order, bg = list(names), {}
     if os.getenv("PARALLEL_STEPS", "1") == "0":
         return order, bg
@@ -1748,6 +1926,8 @@ def parallel_plan(names: list[str]) -> tuple[list[str], dict]:
         order.insert(order.index("translate") if "translate" in order else len(order), "terms")
         deps = [x for x in ("asr", "hardsub") if x in order and order.index(x) < order.index("prosody")]
         bg["terms"] = max(deps, key=order.index) if deps else None
+    if "package" in order and "translate" in order and order.index("translate") < order.index("package"):
+        bg["package"] = "translate"              # tiêu đề/mô tả chỉ cần bản dịch → viết trong lúc lồng tiếng, xuất video
     return order, bg
 
 
