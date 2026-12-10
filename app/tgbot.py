@@ -275,6 +275,7 @@ def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     S.start_new_job(d, name, src, o, is_file=is_file, run=False)
     k = key(d.name)
     mode = {"dub": "lồng tiếng", "subs": "chỉ phụ đề"}.get(o.get("mode"), "thuyết minh")
+    mode += {"screen": ", lời lấy từ chữ trên video", "speech": ", lời lấy từ giọng nói"}.get(o.get("text_from"), "")
     sty = prompt_store.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
     say(f"Đã nhận: <b>{esc(name)}</b>\nTuỳ chọn: {mode}, giọng {esc(o.get('tts', 'edge'))}"
         f"{', in phụ đề' if o.get('burn_subs', True) else ''}, văn phong <b>{esc(sty)}</b>."

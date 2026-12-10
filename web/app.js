@@ -84,7 +84,7 @@ async function loadStatus() {
   return STATUS;
 }
 
-const STEP_NAME_BY_TAG = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò phụ đề Trung", "3": "Nhận dạng lời thoại",
+const STEP_NAME_BY_TAG = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò phụ đề Trung", "3": "Nhận dạng lời thoại", "3e": "Nguồn lời",
   "3c": "Đo ngữ điệu", "3d": "Giọng mẫu", "3b": "Bảng tên riêng", "4": "Dịch", "6": "Đọc tiếng Việt",
   "6b": "Kiểm tra đồng bộ", "5": "Phụ đề", "7": "Trộn âm", "8": "Xuất video", "9": "Tiêu đề, mô tả" };
 
@@ -309,6 +309,15 @@ function openNewSheet({ file, url }) {
         <label class="switch"><input type="checkbox" name="single_speaker" ${o.single_speaker ? "checked" : ""}>Chỉ có 1 người nói — bỏ qua phân tích nhân vật, cả video dùng 1 giọng</label>
       </div>
 
+      <div class="group"><h3>Lấy lời để dịch từ</h3>
+        <div class="segmented" role="radiogroup" aria-label="Lấy lời để dịch từ">
+          <label><input type="radio" name="text_from" value="auto" ${!["speech", "screen"].includes(o.text_from) ? "checked" : ""}>Tự động</label>
+          <label><input type="radio" name="text_from" value="speech" ${o.text_from === "speech" ? "checked" : ""}>Giọng nói</label>
+          <label><input type="radio" name="text_from" value="screen" ${o.text_from === "screen" ? "checked" : ""}>Chữ trên video</label>
+        </div>
+        <p class="muted" id="textFromHelp"></p>
+      </div>
+
       <div class="group"><h3>Kiểu âm thanh</h3>
         <div class="segmented" role="radiogroup" aria-label="Kiểu âm thanh">
           <label><input type="radio" name="mode" value="narrate" ${!["dub", "subs"].includes(o.mode) ? "checked" : ""}>Thuyết minh</label>
@@ -361,7 +370,7 @@ function openNewSheet({ file, url }) {
       const v = await loadVoices();
       $("#sampleText", sheet).value = v.sample;
       const row = (x) => `
-        <label class="vrow${x.ok ? "" : " off"}"><input type="radio" name="voice" value="${esc(x.id)}" ${x.id === pick ? "checked" : ""} ${x.ok ? "" : "disabled"}>
+        <label class="vrow${x.ok ? "" : " off"}"><input type="radio" name="voice" value="${esc(x.id)}" ${x.id === pick ? "checked" : ""} ${x.ok ? "" : 'disabled data-off="1"'}>
           <span class="vtext"><b>${esc(x.name)}</b><span class="muted">${esc(x.ok ? x.desc : x.need)}</span></span>
           ${x.id === "auto" || ["vc", "eleven", "clone"].includes(x.id) ? "<span></span>"
             : `<button type="button" class="play" data-try="${esc(x.id)}" aria-label="Nghe thử ${esc(x.name)}" ${x.ok ? "" : "disabled"}>${ICON.play}</button>`}
@@ -375,6 +384,7 @@ function openNewSheet({ file, url }) {
         if (!r.disabled) r.checked = true;
         previewVoice(b, b.dataset.try, { text: $("#sampleText", sheet).value });
       }));
+      textFromHelp();                              // chọn "Chữ trên video" thì khoá các giọng bắt chước người gốc
     } catch (err) { $("#voiceList", sheet).innerHTML = `<p class="muted">Không tải được danh sách giọng: ${esc(err.message)}</p>`; }
   })();
 
@@ -392,6 +402,21 @@ function openNewSheet({ file, url }) {
   };
   $$("input[name=mode]", sheet).forEach((r) => (r.onchange = modeHelp));
   modeHelp();
+  const textFromHelp = () => {
+    const tf = $("input[name=text_from]:checked", sheet).value;
+    $("#textFromHelp", sheet).textContent = {
+      speech: "Nghe lời người nói trong video. Chữ Trung in sẵn (nếu có) chỉ dùng để sửa lỗi nghe nhầm và được che đi.",
+      screen: "Video không có người nói, chỉ có chữ Trung: đọc chữ trên video làm lời, dịch rồi in tiếng Việt đè lên chỗ chữ Trung đã che. Lồng tiếng thì đọc bằng giọng trong thư viện (không có giọng người gốc để bắt chước).",
+    }[tf] || "Nghe lời người nói; video gần như không có lời nói mà có chữ Trung thì tự chuyển sang đọc chữ trên video.";
+    const noOrig = tf === "screen";                // không có giọng người gốc → bỏ các cách đọc bắt chước giọng
+    $$("#voiceList input[name=voice]", sheet).forEach((r) => {
+      if (!["vc", "eleven", "clone"].includes(r.value)) return;
+      r.disabled = noOrig || r.dataset.off === "1";
+      if (noOrig && r.checked) { const a = $("#voiceList input[name=voice][value=auto]", sheet); if (a) a.checked = true; }
+    });
+  };
+  $$("input[name=text_from]", sheet).forEach((r) => (r.onchange = textFromHelp));
+  textFromHelp();
   $("input[name=orig_vol]", sheet).oninput = (e) => ($("#volOut", sheet).textContent = `${Math.round(e.target.value * 100)}%`);
 
   sheet.onsubmit = async (e) => {
@@ -402,7 +427,7 @@ function openNewSheet({ file, url }) {
     stopPreview();
     const opts = {
       tts: engine, voice: engine === "edge" && v !== "auto" ? v : "",
-      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), single_speaker: !!f.get("single_speaker"), review: !!f.get("review"),
+      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), text_from: f.get("text_from") || "auto", burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), single_speaker: !!f.get("single_speaker"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
       style: f.get("style") || "tu_nhien", notes: (f.get("notes") || "").trim(),
     };
@@ -427,7 +452,7 @@ function openNewSheet({ file, url }) {
 // ================================================================== 1 DỰ ÁN
 const PHASES = [
   { key: "prepare", name: "Chuẩn bị", steps: ["1", "2", "2b"] },
-  { key: "listen", name: "Nghe", steps: ["3", "3c", "3d"] },
+  { key: "listen", name: "Nghe", steps: ["3", "3e", "3c", "3d"] },
   { key: "translate", name: "Dịch", steps: ["3b", "4"] },
   { key: "voice", name: "Lồng tiếng", steps: ["6", "6b"] },
   { key: "export", name: "Xuất video", steps: ["5", "7", "8"] },
@@ -824,7 +849,7 @@ async function viewProject(main, id) {
   }
 
   // ---------------- chi tiết kỹ thuật: nhật ký chia theo từng bước
-  const STEP_NAME = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò phụ đề Trung", "3": "Nhận lời thoại",
+  const STEP_NAME = { "1": "Lấy video", "2": "Tách giọng", "2b": "Dò phụ đề Trung", "3": "Nhận lời thoại", "3e": "Nguồn lời",
     "3c": "Đo ngữ điệu", "3d": "Giọng mẫu", "3b": "Bảng tên riêng", "4": "Dịch", "6": "Đọc tiếng Việt",
     "6b": "Kiểm tra đồng bộ", "5": "Phụ đề", "7": "Trộn âm", "8": "Xuất video", "9": "Tiêu đề, mô tả" };
   const BAD = /✖|Traceback|Error|Exception|LỖI|lỗi|^\s*!|failed|not found/i;
@@ -887,6 +912,7 @@ async function viewProject(main, id) {
         <h3>Thông số</h3>
         <p class="muted">${o.mode === "subs" ? "" : `Giọng: ${esc(o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || o.tts || "—"))}. `}Kiểu: ${(MODE_NAME[o.mode] || "Thuyết minh").toLowerCase()}.
           Phụ đề: ${o.burn_subs === false ? "không in" : "in vào video"}.
+          Lời lấy từ: ${S.job.text_source === "screen" ? "chữ trên video" : S.job.text_source === "speech" ? "giọng nói" : ({ screen: "chữ trên video", speech: "giọng nói" }[o.text_from] || "tự động")}.
           ${sync ? `Đồng bộ: ${sync.ok}/${sync.parts} đoạn khớp.` : ""} Thư mục: jobs/${esc(id)}</p>
         ${slow ? `<p class="muted">Bước lâu nhất: ${esc(slow)}</p>` : ""}
       </div>

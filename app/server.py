@@ -44,22 +44,22 @@ IS_WIN = platform.system() == "Windows"
 # 13 bước kỹ thuật → 5 giai đoạn người dùng hiểu được
 PHASES = [
     {"key": "prepare", "name": "Chuẩn bị", "steps": ["1", "2", "2b"]},
-    {"key": "listen", "name": "Nghe", "steps": ["3", "3c", "3d"]},
+    {"key": "listen", "name": "Nghe", "steps": ["3", "3e", "3c", "3d"]},
     {"key": "translate", "name": "Dịch", "steps": ["3b", "4"]},
     {"key": "voice", "name": "Lồng tiếng", "steps": ["6", "6b"]},
     {"key": "export", "name": "Xuất video", "steps": ["5", "7", "8", "9"]},
 ]
 STEP_LABEL = {"1": "Lấy video", "2": "Tách giọng khỏi nhạc nền", "2b": "Dò phụ đề Trung in sẵn",
-              "3": "Nhận dạng lời thoại", "3c": "Đo ngữ điệu", "3d": "Lấy giọng mẫu từng người",
+              "3": "Nhận dạng lời thoại", "3e": "Chọn nguồn lời (giọng nói / chữ)", "3c": "Đo ngữ điệu", "3d": "Lấy giọng mẫu từng người",
               "3b": "Lập bảng tên riêng", "4": "Dịch sang tiếng Việt", "6": "Đọc tiếng Việt",
               "6b": "Kiểm tra đồng bộ", "5": "Tạo phụ đề", "7": "Trộn âm thanh", "8": "Xuất video",
               "9": "Viết tiêu đề, mô tả"}
 STEP_PHASE = {s: p["key"] for p in PHASES for s in p["steps"]}
-NAME_TAG = {"ingest": "1", "separate": "2", "hardsub": "2b", "asr": "3", "prosody": "3c", "voices": "3d",
+NAME_TAG = {"ingest": "1", "separate": "2", "hardsub": "2b", "asr": "3", "screen": "3e", "prosody": "3c", "voices": "3d",
             "terms": "3b", "translate": "4", "tts": "6", "sync": "6b", "subtitle": "5", "mix": "7",
             "render": "8", "package": "9"}
 # thời gian tương đối mỗi bước (ước lượng trên máy có GPU) → quy ra % tổng
-WEIGHT = {"1": 6, "2": 14, "2b": 5, "3": 12, "3c": 4, "3d": 2, "3b": 5, "4": 16, "6": 14, "6b": 10,
+WEIGHT = {"1": 6, "2": 14, "2b": 5, "3": 12, "3e": 1, "3c": 4, "3d": 2, "3b": 5, "4": 16, "6": 14, "6b": 10,
           "5": 1, "7": 2, "8": 8, "9": 3}
 GENERIC_PCT = re.compile(r"(?:^\[download\]\s+|\s)(\d{1,3}(?:\.\d)?)%")
 
@@ -470,6 +470,7 @@ def job_summary(d: Path) -> dict:
         "review": st.get("review"), "package": read_json(d / "package.json"),
         "step_times": st.get("step_times", {}),
         "error_detail": st.get("error_detail", ""),
+        "text_source": (read_json(d / "text_source.json", {}) or {}).get("source"),
         "error_keys": error_key_lines(st.get("error_detail", "")) if st.get("status") == "failed" else [], "failed_step": st.get("failed_step"),
         "last_task": next((tk.id for tk in reversed(list(TASKS.values())) if tk.job_id == d.name), None),
     }
@@ -498,6 +499,8 @@ def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
             "--orig-voice-vol", str(0.0 if o.get("mode") == "dub" else o.get("orig_vol", 0.12))]
     if o.get("single_speaker"):                  # 1 người nói: bỏ phân tích nhân vật, 1 giọng cho cả video
         args.append("--single-speaker")
+    if o.get("text_from") in ("speech", "screen"):   # lấy lời từ giọng nói / chữ trên video (mặc định tự chọn)
+        args += ["--text-from", o["text_from"]]
     if o.get("mode") == "subs":                  # chỉ phụ đề: không lồng tiếng, luôn in phụ đề
         args.append("--subs-only")
     if o.get("burn_subs", True) or o.get("mode") == "subs":
@@ -1027,7 +1030,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK"]
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
