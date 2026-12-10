@@ -984,17 +984,25 @@ def step_subtitle(wd: Path, force=False):
 MIN_SLOWDOWN = 0.85            # giãn chậm tối đa (đọc chậm hơn 15% vẫn tự nhiên)
 
 
+EDGE_RETRY_WAITS = [float(x) for x in os.getenv("EDGE_RETRY_WAITS", "5,15,30,60").split(",")]
+
+
 async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
     import edge_tts
     pitch_hz = int(round(pitch_st * 8))           # ~8Hz mỗi semitone ở giọng nói thường
-    for attempt in range(4):                       # đọc song song dễ gặp lỗi mạng/giới hạn tạm thời → thử lại
+    import random
+    waits = EDGE_RETRY_WAITS
+    for attempt in range(len(waits) + 1):          # Microsoft hay chặn tạm khi gọi dồn (lỗi 1006) → chờ lâu dần rồi thử lại
         try:
             await edge_tts.Communicate(text, voice, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz").save(str(out))
             return
-        except Exception:  # noqa: BLE001
-            if attempt == 3:
+        except Exception as e:  # noqa: BLE001
+            if attempt == len(waits):
                 raise
-            await asyncio.sleep(1.5 * (attempt + 1))
+            w = waits[attempt] * random.uniform(0.8, 1.2)
+            print(f"  ! Edge TTS từ chối ({type(e).__name__}) → chờ {w:.0f}s rồi thử lại "
+                  f"(lần {attempt + 1}/{len(waits)})", flush=True)
+            await asyncio.sleep(w)
 
 
 # ---------------------------------------------------------------- giọng theo từng người nói
@@ -1443,7 +1451,12 @@ def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float, draft: bool
     name = f"{s['id']:04}_{j}"
     raw, wav = wd / f"tts/{name}.mp3", wd / f"tts/{name}.wav"
     p = pros.get(s["id"], {})
-    synth(wd, text, s["spk"], raw, p.get("rate_pct", 0), p.get("pitch_st", 0.0), draft=draft)
+    tmp = raw.with_name(raw.stem + ".new.mp3")
+    try:
+        synth(wd, text, s["spk"], tmp, p.get("rate_pct", 0), p.get("pitch_st", 0.0), draft=draft)
+        os.replace(tmp, raw)                       # chỉ thay khi đọc xong trọn vẹn → lỗi thì âm thanh cũ còn nguyên
+    finally:
+        tmp.unlink(missing_ok=True)
     return measure_part(wd, rows, k, pros, total, draft)
 
 
@@ -1491,15 +1504,25 @@ def tts_workers() -> int:
 
 
 def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, report: bool = True,
-              draft: bool = False, span: tuple[float, float] = (0.0, 1.0)) -> dict[int, dict]:
+              draft: bool = False, span: tuple[float, float] = (0.0, 1.0), keep: list | None = None) -> dict[int, dict]:
     """Đọc nhiều vế cùng lúc (mỗi vế độc lập: chỉ cần mốc bắt đầu của vế sau).
-    span: khoảng % của bước dành cho việc này (vd bước sync: 0.3→1.0 là phần đổi giọng)."""
-    n = 6 if draft and TTS_ENGINE == "vc" else tts_workers()      # nháp chỉ gọi Edge qua mạng → nhiều luồng
+    span: khoảng % của bước dành cho việc này (vd bước sync: 0.3→1.0 là phần đổi giọng).
+    keep: manifest cũ — vế nào đọc lại lỗi thì GIỮ bản cũ (đánh dấu tts_error) thay vì làm dừng cả bước."""
+
+    def got(k, f):
+        try:
+            return f()
+        except Exception as e:  # noqa: BLE001
+            if keep is None or k >= len(keep):
+                raise
+            print(f"  ! Không đọc lại được vế {k + 1} ({type(e).__name__}: {str(e)[:120]}) → giữ bản cũ", flush=True)
+            return dict(keep[k], tts_error=f"{type(e).__name__}: {str(e)[:200]}")
+    n = tts_workers()                              # nháp vc = 3 luồng: 6 luồng gọi dồn bị Microsoft chặn (lỗi 1006)
     lo, hi = span
     out = {}
     if n == 1 or len(ks) < 2:
         for k in ks:
-            out[k] = tts_part(wd, rows, k, pros, total, draft)
+            out[k] = got(k, lambda: tts_part(wd, rows, k, pros, total, draft))
             if report:
                 progress(lo + (hi - lo) * len(out) / len(ks))
         return out
@@ -1507,7 +1530,7 @@ def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, rep
     with ThreadPoolExecutor(n) as ex:
         futs = {ex.submit(tts_part, wd, rows, k, pros, total, draft): k for k in ks}
         for f in as_completed(futs):
-            out[futs[f]] = f.result()
+            out[futs[f]] = got(futs[f], f.result)
             if report:
                 progress(lo + (hi - lo) * len(out) / len(ks))
     return out
@@ -1628,7 +1651,10 @@ def finalize_voices(wd: Path, span: tuple[float, float] = (0.0, 1.0)) -> int:
             one(g[0])
             runs += 1
         for k in g:
+            old = manifest[k]
             manifest[k] = measure_part(wd, rows, k, pros, total, draft=False)
+            if old.get("tts_error"):              # giữ dấu "không đọc lại được" để hiện trong danh sách cần xem
+                manifest[k]["tts_error"] = old["tts_error"]
         write_json(mp, manifest)                  # dừng giữa chừng → lần sau chỉ đổi các vế còn nháp
         n += len(g)
         progress(lo + (hi - lo) * n / len(ks))
@@ -1650,7 +1676,7 @@ def step_tts(wd: Path, force=False):
     done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total, draft=draft)
     manifest = [done_[k] for k in range(len(rows))]
     write_json(wd / "tts/manifest.json", manifest)
-    print(f"  ({len(rows)} vế trong {time.time() - t0:.0f}s, {6 if draft else tts_workers()} luồng)")
+    print(f"  ({len(rows)} vế trong {time.time() - t0:.0f}s, {tts_workers()} luồng)")
     print(f"  → {len(manifest)} vế, giọng Việt lấp trung bình "
           f"{np.mean([m['fill'] for m in manifest]) * 100:.0f}% thời gian người gốc nói")
 
@@ -1725,13 +1751,20 @@ def step_sync(wd: Path, force=False):
         if rnd == SYNC_ROUNDS:
             break
         new = _sync_rewrite(bad, rows, terms)
+        trial = json.loads(json.dumps(segs))                 # đọc thử câu mới trước, chưa ghi vào bản dịch
         for k, text in new.items():
             s, j, c, _ = rows[k]
-            _apply_text(segs, s["id"], j, text)
-        write_json(wd / "segments.vi.json", segs)
-        rows = list(iter_parts(segs))
-        for k, m in tts_parts(wd, rows, list(new), pros, total, report=False, draft=draft).items():
+            _apply_text(trial, s["id"], j, text)
+        res = tts_parts(wd, list(iter_parts(trial)), list(new), pros, total, report=False, draft=draft,
+                        keep=manifest)
+        for k, m in res.items():
+            if m.get("tts_error"):                           # đọc lỗi → giữ cả chữ lẫn âm thanh cũ (luôn khớp nhau)
+                manifest[k] = m
+                continue
+            s, j, c, _ = rows[k]
+            _apply_text(segs, s["id"], j, new[k])
             manifest[k] = m
+        write_json(wd / "segments.vi.json", segs)
         write_json(wd / "tts/manifest.json", manifest)
     write_json(wd / "tts/manifest.json", manifest)
     if finalize_voices(wd, span=(hi, 1.0)):
@@ -1740,8 +1773,9 @@ def step_sync(wd: Path, force=False):
         m["status"] = _sync_status(m)
     write_json(wd / "tts/manifest.json", manifest)
     review = [{"id": m["id"], "part": m["part"], "start": m["start"], "text": m["text"],
-               "status": m["status"], "fill": m["fill"], "overflow": m["overflow"]}
-              for m in manifest if m["status"] != "ok"]
+               "status": m["status"] if m["status"] != "ok" else "không đọc lại được",
+               "fill": m["fill"], "overflow": m["overflow"], **({"tts_error": m["tts_error"]} if m.get("tts_error") else {})}
+              for m in manifest if m["status"] != "ok" or m.get("tts_error")]
     fills = np.array([m["fill"] for m in manifest])
     report = {"rounds": history, "parts": len(manifest), "ok": len(manifest) - len(review),
               "fill_mean": round(float(fills.mean()), 2), "needs_review": review}
