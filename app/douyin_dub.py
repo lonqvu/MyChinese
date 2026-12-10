@@ -1874,12 +1874,17 @@ def video_encoder() -> list[str]:
 _ENC = None
 
 
-def step_render(wd: Path, burn_subs: bool, force=False):
-    print("[8] Xuất video")
+def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False):
+    print("[8] Xuất video" + (" (chỉ phụ đề, giữ nguyên tiếng gốc)" if subs_only else ""))
     if done(wd, "output.mp4", force=force):
         return
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-i", wd / "audio/final.wav",
-           "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    if subs_only:                               # không lồng tiếng: tiếng gốc giữ nguyên, phụ đề Việt in vào hình
+        burn_subs = True
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4",
+               "-map", "0:v", "-map", "0:a?", "-c:a", "copy"]
+    else:
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-i", wd / "audio/final.wav",
+               "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-shortest"]
     if burn_subs:
         w, h = map(int, subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
@@ -1999,6 +2004,7 @@ def parallel_plan(names: list[str]) -> tuple[list[str], dict]:
 
 STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate", "tts", "sync", "subtitle", "mix", "render", "package"]
 REBUILD = ["tts", "sync", "subtitle", "mix", "render"]     # chạy lại sau khi sửa tay segments.vi.json
+SUBS_SKIP = {"voices", "tts", "sync", "mix"}             # --subs-only: chỉ phụ đề, không lồng tiếng
 
 
 def main():
@@ -2018,6 +2024,8 @@ def main():
                    help="sau khi sửa tay segments.vi.json: làm lại phụ đề + TTS + mix + render")
     p.add_argument("--no-review", action="store_true", help="bỏ lượt soát bản dịch (rẻ hơn, kém hơn)")
     p.add_argument("--no-sync", action="store_true", help="bỏ bước AI kiểm tra & sửa đồng bộ thời gian")
+    p.add_argument("--subs-only", action="store_true",
+                   help="chỉ dịch + in phụ đề tiếng Việt, giữ nguyên tiếng gốc (bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm)")
     p.add_argument("--tts", choices=["edge", "piper", "clone", "eleven", "vc"], default="edge",
                    help="edge: giọng Microsoft | piper: offline | clone: VieNeu clone giọng từng người | "
                         "eleven: ElevenLabs clone giọng từng người (cần ELEVENLABS_API_KEY) | "
@@ -2051,7 +2059,7 @@ def main():
         "tts":       lambda f: step_tts(wd, f),
         "sync":      lambda f: None if a.no_sync else step_sync(wd, f),
         "mix":       lambda f: step_mix(wd, a.orig_voice_vol, f),
-        "render":    lambda f: step_render(wd, a.burn_subs, f),
+        "render":    lambda f: step_render(wd, a.burn_subs, f, a.subs_only),
         "package":   lambda f: step_package(wd, f),
     }
     log_environment(a)
@@ -2126,9 +2134,14 @@ def main():
             launch(name)
         return timings
 
+    def plan(names: list[str]) -> list[str]:
+        return [n for n in names if n not in SUBS_SKIP] if a.subs_only else names
+
+    if a.subs_only:
+        print("ℹ Chế độ chỉ phụ đề: bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm — giữ nguyên tiếng gốc", flush=True)
     if a.rebuild:
-        timings = run_steps(REBUILD, True)
-        names = REBUILD
+        names = plan(REBUILD)
+        timings = run_steps(names, True)
     else:
         if a.only:
             names = [a.only]
@@ -2139,6 +2152,9 @@ def main():
             names = [x for x in STEPS if x in a.steps.split(",")]          # luôn chạy theo đúng thứ tự
         else:
             names = STEPS[:STEPS.index(a.until) + 1] if a.until else STEPS
+        names = plan(names)
+        if not names:
+            raise SystemExit("Chế độ chỉ phụ đề không có bước nào trong số đã chọn để chạy.")
         timings = run_steps(names, a.force)
     slow = [f"{n} {t:.0f}s" for n, t in timings if t >= 1]
     if slow:

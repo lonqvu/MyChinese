@@ -496,7 +496,9 @@ def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
         o = dict(o, tts="edge", tts_manual=True)  # giọng thư viện: không tự nâng lên Seed-VC
     args = [src, "--out", str(d), "--tts", pick_tts(o), *(["--voice", voice] if voice else []),
             "--orig-voice-vol", str(0.0 if o.get("mode") == "dub" else o.get("orig_vol", 0.12))]
-    if o.get("burn_subs", True):
+    if o.get("mode") == "subs":                  # chỉ phụ đề: không lồng tiếng, luôn in phụ đề
+        args.append("--subs-only")
+    if o.get("burn_subs", True) or o.get("mode") == "subs":
         args.append("--burn-subs")
     if not o.get("review", True):
         args.append("--no-review")

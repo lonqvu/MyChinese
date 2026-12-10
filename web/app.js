@@ -310,8 +310,9 @@ function openNewSheet({ file, url }) {
 
       <div class="group"><h3>Kiểu âm thanh</h3>
         <div class="segmented" role="radiogroup" aria-label="Kiểu âm thanh">
-          <label><input type="radio" name="mode" value="narrate" ${o.mode !== "dub" ? "checked" : ""}>Thuyết minh</label>
+          <label><input type="radio" name="mode" value="narrate" ${!["dub", "subs"].includes(o.mode) ? "checked" : ""}>Thuyết minh</label>
           <label><input type="radio" name="mode" value="dub" ${o.mode === "dub" ? "checked" : ""}>Lồng tiếng</label>
+          <label><input type="radio" name="mode" value="subs" ${o.mode === "subs" ? "checked" : ""}>Chỉ phụ đề</label>
         </div>
         <p class="muted" id="modeHelp"></p>
       </div>
@@ -377,9 +378,16 @@ function openNewSheet({ file, url }) {
   })();
 
   const modeHelp = () => {
-    const dub = $("input[name=mode]:checked", sheet).value === "dub";
-    $("#modeHelp", sheet).textContent = dub ? "Bỏ hẳn giọng gốc, chỉ còn giọng Việt và nhạc nền." : "Giữ giọng gốc rất nhỏ phía sau giọng Việt, như phim thuyết minh.";
-    $("#volField", sheet).hidden = dub;
+    const mode = $("input[name=mode]:checked", sheet).value;
+    $("#modeHelp", sheet).textContent = {
+      dub: "Bỏ hẳn giọng gốc, chỉ còn giọng Việt và nhạc nền.",
+      subs: "Không lồng tiếng: giữ nguyên tiếng gốc, chỉ in phụ đề tiếng Việt vào video. Nhanh hơn nhiều, không cần GPU cho giọng.",
+    }[mode] || "Giữ giọng gốc rất nhỏ phía sau giọng Việt, như phim thuyết minh.";
+    $("#volField", sheet).hidden = mode !== "narrate";
+    $(".voice-group", sheet).hidden = mode === "subs";
+    const burn = $("input[name=burn_subs]", sheet);
+    if (mode === "subs") { burn.dataset.was = burn.checked ? "1" : ""; burn.checked = true; burn.disabled = true; }
+    else if (burn.disabled) { burn.disabled = false; burn.checked = burn.dataset.was !== ""; }
   };
   $$("input[name=mode]", sheet).forEach((r) => (r.onchange = modeHelp));
   modeHelp();
@@ -393,7 +401,7 @@ function openNewSheet({ file, url }) {
     stopPreview();
     const opts = {
       tts: engine, voice: engine === "edge" && v !== "auto" ? v : "",
-      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
+      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
       style: f.get("style") || "tu_nhien", notes: (f.get("notes") || "").trim(),
     };
@@ -423,6 +431,7 @@ const PHASES = [
   { key: "voice", name: "Lồng tiếng", steps: ["6", "6b"] },
   { key: "export", name: "Xuất video", steps: ["5", "7", "8"] },
 ];
+const MODE_NAME = { narrate: "Thuyết minh", dub: "Lồng tiếng", subs: "Chỉ phụ đề" };
 const TTS_NAME = { edge: "Giọng có sẵn", vc: "Giống người gốc (Seed-VC)", eleven: "ElevenLabs", clone: "VieNeu", piper: "Piper" };
 
 async function viewProject(main, id) {
@@ -466,7 +475,7 @@ async function viewProject(main, id) {
   function renderHead() {
     const j = S.job;
     const o = j.options || {};
-    $("#sub", page).textContent = [j.duration ? fmtTime(j.duration) : "", o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || ""), o.mode === "dub" ? "Lồng tiếng" : "Thuyết minh"]
+    $("#sub", page).textContent = [j.duration ? fmtTime(j.duration) : "", o.mode === "subs" ? "" : o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || ""), MODE_NAME[o.mode] || "Thuyết minh"]
       .filter(Boolean).join(", ");
     const running = j.status === "running" || j.status === "queued";
     const a = $("#actions", page);
@@ -875,7 +884,7 @@ async function viewProject(main, id) {
       .map(([k, v]) => `${STEP_NAME[k] || k} ${fmtTime(v)}`).join(", ");
     box.innerHTML = `<div class="panel section">
         <h3>Thông số</h3>
-        <p class="muted">Giọng: ${esc(o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || o.tts || "—"))}. Kiểu: ${o.mode === "dub" ? "lồng tiếng" : "thuyết minh"}.
+        <p class="muted">${o.mode === "subs" ? "" : `Giọng: ${esc(o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || o.tts || "—"))}. `}Kiểu: ${(MODE_NAME[o.mode] || "Thuyết minh").toLowerCase()}.
           Phụ đề: ${o.burn_subs === false ? "không in" : "in vào video"}.
           ${sync ? `Đồng bộ: ${sync.ok}/${sync.parts} đoạn khớp.` : ""} Thư mục: jobs/${esc(id)}</p>
         ${slow ? `<p class="muted">Bước lâu nhất: ${esc(slow)}</p>` : ""}
