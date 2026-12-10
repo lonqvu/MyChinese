@@ -227,6 +227,53 @@ async function viewProjects(main) {
   onCleanup(() => clearInterval(timer));
 }
 
+// ------------------------------------------------------------------ thư viện giọng: danh mục + nghe thử
+let VOICES = null;
+async function loadVoices() {
+  if (!VOICES) VOICES = await api("/voices");
+  return VOICES;
+}
+function voiceName(id) {
+  for (const g of VOICES?.groups || []) for (const v of g.voices) if (v.id === id) return v.name;
+  return id;
+}
+let PREVIEW = null;                      // 1 file nghe thử phát tại 1 thời điểm
+// Dừng hẳn 1 trình phát: chỉ pause() thì trình duyệt vẫn giữ kết nối tải âm thanh — nghe thử vài lần là đủ
+// 6 kết nối tối đa tới máy chủ, mọi thao tác khác (lưu, chạy) phải xếp hàng chờ như bị treo.
+function releaseAudio(a) {
+  if (!a) return;
+  a.pause();
+  a.removeAttribute("src");
+  a.load();
+}
+function stopPreview() {
+  if (PREVIEW) { releaseAudio(PREVIEW.audio); PREVIEW.btn.innerHTML = ICON.play; PREVIEW.btn.classList.remove("busy"); PREVIEW = null; }
+}
+async function previewVoice(btn, voice, extra = {}) {
+  const same = PREVIEW && PREVIEW.btn === btn;
+  stopPreview();
+  if (same) return;
+  const me = (PREVIEW = { btn });
+  btn.classList.add("busy"); btn.innerHTML = ICON.stop;
+  btn.setAttribute("aria-label", "Dừng nghe thử");
+  try {
+    const r = await api("/voices/preview", { method: "POST", body: { voice, ...extra } });
+    if (PREVIEW !== me) return;                       // đã bấm nút khác trong lúc chờ
+    btn.classList.remove("busy");
+    me.audio = new Audio(r.url);
+    me.audio.onended = () => { if (PREVIEW === me) stopPreview(); else releaseAudio(me.audio); };
+    await me.audio.play();
+    if (r.note) toast(r.note);
+  } catch (err) {
+    if (PREVIEW === me) stopPreview();
+    toast(err.message, true);
+  } finally { btn.setAttribute("aria-label", "Nghe thử"); }
+}
+function voiceOptions(selected, { inherit = "" } = {}) {
+  return (inherit ? `<option value="">${esc(inherit)}</option>` : "") + (VOICES?.groups || []).map((g) =>
+    `<optgroup label="${esc(g.group)}">${g.voices.map((v) => `<option value="${esc(v.id)}" ${v.ok ? "" : "disabled"} ${v.id === selected ? "selected" : ""}>${esc(v.name)}${v.ok ? "" : " — " + esc(v.need || "chưa dùng được")}</option>`).join("")}</optgroup>`).join("");
+}
+
 // ------------------------------------------------------------------ bảng tuỳ chọn khi thêm video
 function closeSheet() { $$(".scrim, .sheet").forEach((n) => n.remove()); }
 
@@ -234,9 +281,10 @@ function openNewSheet({ file, url }) {
   const st = STATUS || {};
   const last = store.get("dd-options", {});
   const seed = st.addons?.seedvc, eleven = st.eleven, vieneu = st.addons?.vieneu;
-  const o = { tts: seed ? "vc" : "edge", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
+  const o = { tts: seed ? "vc" : "edge", voice: "", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
   if (seed && (!last.tts || (last.tts === "edge" && !last.tts_manual))) o.tts = "vc";        // có Seed-VC thì mặc định giọng người gốc
   if ((o.tts === "vc" && !seed) || (o.tts === "eleven" && !eleven) || (o.tts === "clone" && !vieneu)) o.tts = "edge";
+  if (o.voice) o.tts = "lib";                                // lần trước chọn giọng trong thư viện
   const llmReady = st.llm?.ready || st.llm?.checking;          // đang kiểm tra: vẫn cho dịch, lỗi thật sẽ báo rõ ở bước dịch
 
   const voice = (v, title, desc, ok = true, need = "") => `
@@ -258,6 +306,11 @@ function openNewSheet({ file, url }) {
           ${voice("edge", "Giọng có sẵn", "Microsoft, nhanh, miễn phí")}
           ${voice("vc", "Giống người gốc", "Seed-VC, chạy trên GPU của bạn", seed, "Cần cài trong Thành phần")}
           ${voice("eleven", "Giống người gốc (ElevenLabs)", "Tự nhiên nhất, trả phí theo ký tự", eleven, "Cần API key trong Cài đặt")}
+          ${voice("lib", "Chọn giọng khác…", "Bé gái, chị Google, ông cụ… nghe thử rồi chọn")}
+        </div>
+        <div class="voice-lib" id="voiceLib" hidden>
+          <label class="field">Câu nghe thử<input type="text" id="sampleText" maxlength="200"></label>
+          <div class="voice-list" id="voiceList" role="radiogroup" aria-label="Thư viện giọng"><p class="muted">Đang tải danh sách giọng…</p></div>
         </div>
         <details class="more"><summary>Giọng khác</summary>
           <div class="choice-grid" style="margin-top:10px">
@@ -304,12 +357,41 @@ function openNewSheet({ file, url }) {
     </div>
   </form>`);
   document.body.append(scrim, sheet);
-  const close = () => { closeSheet(); document.removeEventListener("keydown", onKey); };
+  const close = () => { stopPreview(); closeSheet(); document.removeEventListener("keydown", onKey); };
   const onKey = (e) => { if (e.key === "Escape") close(); };
   document.addEventListener("keydown", onKey);
   scrim.onclick = close;
   $$("[data-close]", sheet).forEach((b) => (b.onclick = close));
   $("input[name=tts]:checked", sheet)?.focus();
+
+  // thư viện giọng: hiện khi chọn "Chọn giọng khác…"
+  const lib = $("#voiceLib", sheet);
+  const showLib = async () => {
+    lib.hidden = $("input[name=tts]:checked", sheet)?.value !== "lib";
+    if (lib.hidden || lib.dataset.loaded) return;
+    try {
+      const v = await loadVoices();
+      lib.dataset.loaded = 1;
+      $("#sampleText", sheet).value = v.sample;
+      const pick = o.voice || "preset:be-gai";
+      $("#voiceList", sheet).innerHTML = v.groups.map((g) => {
+        const rows = g.voices.filter((x) => !["vc", "eleven", "clone"].includes(x.id));   // 3 giọng này đã có ô riêng ở trên
+        return rows.length ? `<div class="vgroup"><h4>${esc(g.group)}</h4>${rows.map((x) => `
+          <label class="vrow${x.ok ? "" : " off"}"><input type="radio" name="voice" value="${esc(x.id)}" ${x.id === pick ? "checked" : ""} ${x.ok ? "" : "disabled"}>
+            <span class="vtext"><b>${esc(x.name)}</b><span class="muted">${esc(x.ok ? x.desc : x.need)}</span></span>
+            <button type="button" class="play" data-try="${esc(x.id)}" aria-label="Nghe thử ${esc(x.name)}" ${x.ok ? "" : "disabled"}>${ICON.play}</button>
+          </label>`).join("")}</div>` : "";
+      }).join("");
+      $$("[data-try]", sheet).forEach((b) => (b.onclick = (e) => {
+        e.preventDefault();
+        const r = b.closest(".vrow").querySelector("input");
+        if (!r.disabled) r.checked = true;
+        previewVoice(b, b.dataset.try, { text: $("#sampleText", sheet).value });
+      }));
+    } catch (err) { $("#voiceList", sheet).innerHTML = `<p class="muted">Không tải được danh sách giọng: ${esc(err.message)}</p>`; }
+  };
+  $$("input[name=tts]", sheet).forEach((r) => r.addEventListener("change", showLib));
+  showLib();
 
   const modeHelp = () => {
     const dub = $("input[name=mode]:checked", sheet).value === "dub";
@@ -323,8 +405,12 @@ function openNewSheet({ file, url }) {
   sheet.onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(sheet);
+    const useLib = f.get("tts") === "lib";
+    if (useLib && !f.get("voice")) { toast("Chọn một giọng trong danh sách", true); return; }
+    stopPreview();
     const opts = {
-      tts: f.get("tts"), tts_manual: f.get("tts") === "edge" && seed, mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
+      tts: useLib ? "edge" : f.get("tts"), voice: useLib ? f.get("voice") : "",
+      tts_manual: (f.get("tts") === "edge" && seed) || useLib, mode: f.get("mode"), burn_subs: !!f.get("burn_subs"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
       style: f.get("style") || "tu_nhien", notes: (f.get("notes") || "").trim(),
     };
@@ -358,6 +444,7 @@ const TTS_NAME = { edge: "Giọng có sẵn", vc: "Giống người gốc (Seed-
 
 async function viewProject(main, id) {
   let job;
+  await loadVoices().catch(() => {});                 // để hiện đúng tên giọng đã chọn
   try { job = await api(`/jobs/${id}`); } catch (e) {
     main.innerHTML = `<div class="page"><div class="empty">Không tìm thấy dự án này. <a href="#/">Về danh sách dự án</a></div></div>`;
     return;
@@ -396,7 +483,7 @@ async function viewProject(main, id) {
   function renderHead() {
     const j = S.job;
     const o = j.options || {};
-    $("#sub", page).textContent = [j.duration ? fmtTime(j.duration) : "", TTS_NAME[o.tts] || "", o.mode === "dub" ? "Lồng tiếng" : "Thuyết minh"]
+    $("#sub", page).textContent = [j.duration ? fmtTime(j.duration) : "", o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || ""), o.mode === "dub" ? "Lồng tiếng" : "Thuyết minh"]
       .filter(Boolean).join(", ");
     const running = j.status === "running" || j.status === "queued";
     const a = $("#actions", page);
@@ -612,10 +699,12 @@ async function viewProject(main, id) {
 
   let audio = null;
   function playLine(sid, btn) {
-    if (audio) { audio.pause(); $$(".play").forEach((b) => (b.innerHTML = ICON.play)); if (audio._sid === sid) { audio = null; return; } }
+    stopPreview();
+    if (audio) { const was = audio._sid; releaseAudio(audio); audio = null; $$(".play").forEach((b) => (b.innerHTML = ICON.play)); if (was === sid) return; }
     const parts = S.segs.find((x) => x.id === sid).parts.filter((p) => p.wav);
     let i = 0;
     const next = () => {
+      releaseAudio(audio);
       if (i >= parts.length) { btn.innerHTML = ICON.play; audio = null; return; }
       audio = new Audio(`/api/jobs/${id}/file/tts/${parts[i++].wav}`);
       audio._sid = sid;
@@ -625,7 +714,7 @@ async function viewProject(main, id) {
     btn.innerHTML = ICON.stop;
     next();
   }
-  onCleanup(() => audio && audio.pause());
+  onCleanup(() => releaseAudio(audio));
 
   function highlightNow() {
     if (!S.video || !S.segs.length) return;
@@ -672,37 +761,62 @@ async function viewProject(main, id) {
     const box = $("#tab-speakers", page);
     let sp = [];
     try { sp = await api(`/jobs/${id}/speakers`); } catch { /* chưa có */ }
+    try { await loadVoices(); } catch { /* không có danh mục: vẫn hiện tên, gộp người */ }
     if (!sp.length) { box.innerHTML = `<div class="empty">Danh sách người nói sẽ hiện sau bước Nghe.</div>`; return; }
-    const opts = (k) => `<option value="">Giọng riêng</option>` + sp.filter((x) => x.spk !== k).map((x) =>
+    const opts = (k) => `<option value="">Không gộp</option>` + sp.filter((x) => x.spk !== k).map((x) =>
       `<option value="${x.spk}">Cùng người với ${esc(x.name || `Người ${x.spk + 1}`)}</option>`).join("");
     box.innerHTML = `<p class="muted" style="margin-bottom:12px">Nghe giọng mẫu của từng người. Máy tách nhầm một người thành hai thì chọn “Cùng người với…”.</p>
-      <div class="speakers">${sp.map((x) => `
+      <div class="speakers">
+        <div class="spk-head" aria-hidden="true"><span></span><span>Tên</span><span></span><span>Tách nhầm?</span><span>Gốc</span><span>Giọng đọc tiếng Việt</span></div>
+        ${sp.map((x) => `
         <div class="spk-row" style="--spk:${spkColor(x.spk)}">
           <span class="sw" aria-hidden="true"></span>
-          <input type="text" data-name="${x.spk}" value="${esc(x.name)}" placeholder="Người ${x.spk + 1}" aria-label="Tên người nói ${x.spk + 1}">
-          <span class="muted">${x.lines} câu</span>
-          <select data-merge="${x.spk}" aria-label="Gộp người nói ${x.spk + 1}">${opts(x.spk)}</select>
-          ${x.sample ? `<button class="play" data-sample="${x.spk}" aria-label="Nghe giọng mẫu">${ICON.play}</button>` : "<span></span>"}
+          <input type="text" class="sname" data-name="${x.spk}" value="${esc(x.name)}" placeholder="Người ${x.spk + 1}" aria-label="Tên người nói ${x.spk + 1}">
+          <span class="muted cnt">${x.lines} câu</span>
+          <select class="smerge" data-merge="${x.spk}" aria-label="Gộp người nói ${x.spk + 1}">${opts(x.spk)}</select>
+          ${x.sample ? `<button class="play orig" data-sample="${x.spk}" aria-label="Nghe giọng gốc" title="Nghe giọng gốc">${ICON.play}</button>` : `<span class="orig"></span>`}
+          <div class="spk-voice">
+            <span class="vlabel">Giọng đọc</span>
+            <select data-voice="${x.spk}" aria-label="Giọng đọc của ${esc(x.name || `Người ${x.spk + 1}`)}">${voiceOptions(x.voice, { inherit: "Theo giọng chung của video" })}</select>
+            <button class="play" data-vtry="${x.spk}" aria-label="Nghe thử giọng đã chọn" title="Nghe thử bằng câu thoại của nhân vật">${ICON.play}</button>
+          </div>
         </div>`).join("")}</div>
       <div class="form-foot" style="margin-top:14px">
         <button class="btn" id="spkSave">Lưu tên</button>
-        <button class="btn dark" id="spkRedo">Lưu và làm lại giọng</button>
-        <span class="muted">Làm lại giọng sẽ tạo lại giọng mẫu rồi xuất video mới.</span>
+        <button class="btn dark" id="spkVoice">Lưu giọng và làm lại lồng tiếng</button>
+        <button class="btn" id="spkRedo">Tách lại giọng mẫu</button>
+        <span class="muted">Đổi giọng đọc: bấm “Lưu giọng…”, chỉ làm lại phần lồng tiếng và xuất video.</span>
       </div>`;
     sp.forEach((x) => { if (x.merged_into != null) $(`[data-merge="${x.spk}"]`, box).value = String(x.merged_into); });
     let sAudio = null;
     $$("[data-sample]", box).forEach((b) => (b.onclick = () => {
-      if (sAudio) { sAudio.pause(); $$("[data-sample]", box).forEach((x) => (x.innerHTML = ICON.play)); if (sAudio._k === b.dataset.sample) { sAudio = null; return; } }
+      stopPreview();
+      if (sAudio) { const k = sAudio._k; releaseAudio(sAudio); sAudio = null; $$("[data-sample]", box).forEach((x) => (x.innerHTML = ICON.play)); if (k === b.dataset.sample) return; }
       sAudio = new Audio(`/api/jobs/${id}/file/voices/spk${b.dataset.sample}.wav`);
       sAudio._k = b.dataset.sample;
-      sAudio.onended = () => { b.innerHTML = ICON.play; sAudio = null; };
+      sAudio.onended = () => { b.innerHTML = ICON.play; releaseAudio(sAudio); sAudio = null; };
       b.innerHTML = ICON.stop; sAudio.play();
     }));
-    onCleanup(() => sAudio && sAudio.pause());
+    onCleanup(() => releaseAudio(sAudio));
     const collect = () => ({
       names: Object.fromEntries($$("[data-name]", box).map((i) => [i.dataset.name, i.value.trim()])),
       merge: Object.fromEntries($$("[data-merge]", box).filter((s) => s.value !== "").map((s) => [s.dataset.merge, Number(s.value)])),
+      voices: Object.fromEntries($$("[data-voice]", box).map((s) => [s.dataset.voice, s.value])),
     });
+    const jo = (S.job || job || {}).options || {};
+    const jobVoice = jo.voice || ({ vc: "vc", eleven: "eleven", clone: "clone" })[jo.tts] || "";
+    $$("[data-vtry]", box).forEach((b) => (b.onclick = () => {
+      const k = Number(b.dataset.vtry), x = sp.find((y) => y.spk === k);
+      const v = $(`[data-voice="${k}"]`, box).value || jobVoice || "edge:vi-VN-HoaiMyNeural";
+      previewVoice(b, v, { text: x?.line || undefined, job: id, spk: k });
+    }));
+    onCleanup(stopPreview);
+    $("#spkVoice", box).onclick = async () => {
+      if (!confirm("Lưu giọng đã chọn và làm lại phần lồng tiếng + xuất video? Bản dịch giữ nguyên.")) return;
+      stopPreview();
+      await api(`/jobs/${id}/speakers`, { method: "PUT", body: collect() });
+      runMode("rebuild");
+    };
     $("#spkSave", box).onclick = async () => {
       await api(`/jobs/${id}/speakers`, { method: "PUT", body: collect() });
       toast("Đã lưu tên người nói");
@@ -778,7 +892,7 @@ async function viewProject(main, id) {
       .map(([k, v]) => `${STEP_NAME[k] || k} ${fmtTime(v)}`).join(", ");
     box.innerHTML = `<div class="panel section">
         <h3>Thông số</h3>
-        <p class="muted">Giọng: ${esc(TTS_NAME[o.tts] || o.tts || "—")}. Kiểu: ${o.mode === "dub" ? "lồng tiếng" : "thuyết minh"}.
+        <p class="muted">Giọng: ${esc(o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || o.tts || "—"))}. Kiểu: ${o.mode === "dub" ? "lồng tiếng" : "thuyết minh"}.
           Phụ đề: ${o.burn_subs === false ? "không in" : "in vào video"}.
           ${sync ? `Đồng bộ: ${sync.ok}/${sync.parts} đoạn khớp.` : ""} Thư mục: jobs/${esc(id)}</p>
         ${slow ? `<p class="muted">Bước lâu nhất: ${esc(slow)}</p>` : ""}

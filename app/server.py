@@ -31,6 +31,7 @@ import notify
 import tgbot
 import publish
 import prompt_store as ps
+import voices_lib
 
 HERE = portable.ROOT                 # thư mục gốc (.env, jobs/, web/)
 APP = portable.APP                   # thư mục code
@@ -487,7 +488,13 @@ def pick_tts(o: dict) -> str:
 
 
 def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
-    args = [src, "--out", str(d), "--tts", pick_tts(o),
+    voice = o.get("voice") or ""
+    if voice in ("vc", "clone", "eleven"):        # chọn trong thư viện giọng nhưng là 1 cách đọc riêng
+        o = dict(o, tts=voice, tts_manual=True)
+        voice = ""
+    elif voice:
+        o = dict(o, tts="edge", tts_manual=True)  # giọng thư viện: không tự nâng lên Seed-VC
+    args = [src, "--out", str(d), "--tts", pick_tts(o), *(["--voice", voice] if voice else []),
             "--orig-voice-vol", str(0.0 if o.get("mode") == "dub" else o.get("orig_vol", 0.12))]
     if o.get("burn_subs", True):
         args.append("--burn-subs")
@@ -690,8 +697,13 @@ def get_speakers(job_id: str):
     counts: dict[int, int] = {}
     for s in segs:
         counts[s.get("spk", 0)] = counts.get(s.get("spk", 0), 0) + 1
+    first = {}
+    for s in read_json(d / "segments.vi.json", []):
+        if s.get("vi") and s.get("spk", 0) not in first:
+            first[s.get("spk", 0)] = s["vi"]
     return [{"spk": k, "name": sp.get("names", {}).get(str(k), ""), "lines": counts[k],
-             "merged_into": sp.get("merge", {}).get(str(k)),
+             "merged_into": sp.get("merge", {}).get(str(k)), "voice": sp.get("tts", {}).get(str(k), ""),
+             "line": first.get(k, ""),
              "sample": (d / f"voices/spk{k}.wav").exists(), "seconds": (idx.get(str(k)) or {}).get("seconds")}
             for k in sorted(counts)]
 
@@ -702,8 +714,50 @@ def save_speakers(job_id: str, body: dict):
     sp = read_json(d / "speakers.json", {"merge": {}, "voice": {}, "names": {}})
     sp["names"] = {str(k): v for k, v in (body.get("names") or {}).items() if v}
     sp["merge"] = {str(k): int(v) for k, v in (body.get("merge") or {}).items() if v is not None and str(v) != str(k)}
+    if "voices" in body:                          # giọng riêng từng người ("" = theo giọng chung của video)
+        sp["tts"] = {str(k): v for k, v in (body.get("voices") or {}).items() if v}
     write_json(d / "speakers.json", sp)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- thư viện giọng (chọn + nghe thử)
+def _addons_state() -> dict:
+    return {"seedvc": ins.seedvc_installed(), "vieneu": ins.vieneu_installed(),
+            "eleven": bool(env_values().get("ELEVENLABS_API_KEY"))}
+
+
+@app.get("/api/voices")
+def list_voices():
+    return {"groups": voices_lib.catalog(_addons_state()), "sample": voices_lib.SAMPLE_TEXT}
+
+
+@app.post("/api/voices/preview")
+def preview_voice(body: dict):
+    """{voice, text?, job?, spk?} → {url}. "Giống người gốc" thì nghe chính giọng mẫu của nhân vật đó."""
+    voice = (body.get("voice") or "").strip()
+    if voice in ("vc", "clone", "eleven"):
+        job, spk = body.get("job"), body.get("spk")
+        if job is not None and spk is not None and (job_dir(job) / f"voices/spk{int(spk)}.wav").exists():
+            return {"url": f"/api/jobs/{job}/file/voices/spk{int(spk)}.wav", "note": "Giọng gốc của nhân vật — giọng lồng sẽ mang âm sắc này"}
+        raise HTTPException(400, "Giọng này nhại theo giọng nhân vật gốc: mở một video đã qua bước Nghe, vào tab Người nói để nghe thử.")
+    if not voice or not voices_lib.known(voice):
+        raise HTTPException(400, "Không có giọng này")
+    try:
+        f = voices_lib.preview(voice, body.get("text"))
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        if re.search(r"1006|NoAudio|ConnectionClosed|translate\.google|ConnectTimeout|Max retries|getaddrinfo", msg):
+            msg = "Không kết nối được dịch vụ giọng đọc (mạng chặn hoặc bị giới hạn tạm thời). Thử lại sau ít phút hoặc đổi VPN. " + msg[:200]
+        raise HTTPException(502, f"Không đọc thử được: {msg[:400]}")
+    return {"url": f"/api/voices/file/{f.name}"}
+
+
+@app.get("/api/voices/file/{name}")
+def voice_file(name: str):
+    f = voices_lib.PREVIEW_DIR / name
+    if not re.fullmatch(r"[0-9a-f]{16}\.mp3", name) or not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f, media_type="audio/mpeg")
 
 
 ALLOWED = re.compile(r"^(input\.mp4|output\.mp4|thumb\.jpg|voices/spk\d+\.wav|tts/[\w\-]+\.wav)$")

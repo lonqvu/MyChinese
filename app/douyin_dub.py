@@ -20,6 +20,7 @@ Ví dụ:
 """
 import portable  # model, cache, file tạm, ffmpeg nằm trong thư mục app
 import prompt_store
+import voices_lib
 import argparse
 import asyncio
 import json
@@ -1017,7 +1018,8 @@ def load_speakers(wd: Path) -> dict:
     """speakers.json (sửa tay được):
        merge: gộp người bị tách nhầm, vd {"3": 1} → người 3 thực ra là người 1
        voice: chỉ định file giọng mẫu riêng cho 1 người, vd {"0": "giong_thuyet_minh.wav"}
-       names: tên hiển thị cho dễ nhớ"""
+       names: tên hiển thị cho dễ nhớ
+       tts:   giọng đọc riêng từng người (mã voices_lib), vd {"0": "preset:be-gai", "1": "vc"}"""
     p = wd / "speakers.json"
     return read_json(p) if p.exists() else {"merge": {}, "voice": {}, "names": {}}
 
@@ -1031,6 +1033,26 @@ def resolve_spk(wd: Path, spk: int) -> int:
     return spk
 
 
+DEFAULT_VOICE: str | None = None    # --voice: giọng chung cho cả video (mã trong voices_lib), None = theo --tts
+
+
+def spk_voice(wd: Path, spk: int) -> str | None:
+    """Giọng đã chọn cho người nói (tab Người nói → speakers.json "tts"), không có thì giọng chung của video."""
+    return load_speakers(wd).get("tts", {}).get(str(spk)) or DEFAULT_VOICE
+
+
+def voice_for(wd: Path, spk: int) -> tuple[str, str | None]:
+    """(cách đọc, mã giọng): cách đọc là edge/piper/clone/eleven/vc như cũ, hoặc "lib" = giọng trong voices_lib."""
+    v = spk_voice(wd, resolve_spk(wd, spk))
+    if not v:
+        return TTS_ENGINE, None
+    if v in ("vc", "clone", "eleven"):
+        if v == "vc" and _seedvc_python() == sys.executable:
+            return "edge", None                     # chọn giống người gốc mà chưa cài Seed-VC → giọng thường
+        return v, None
+    return "lib", v
+
+
 def voice_ref(wd: Path, spk: int) -> Path:
     custom = load_speakers(wd).get("voice", {}).get(str(spk))
     return Path(custom) if custom else wd / f"voices/spk{spk}.wav"
@@ -1039,12 +1061,15 @@ def voice_ref(wd: Path, spk: int) -> Path:
 def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st: float = 0.0, draft: bool = False):
     """Đọc 1 câu bằng giọng của người nói spk, theo engine đang chọn.
     draft=True (chỉ ý nghĩa với vc): đọc giọng Edge, CHƯA đổi giọng — để đo/khớp thời gian cho nhanh."""
+    eng, lib_voice = voice_for(wd, spk)
     spk = resolve_spk(wd, spk)
-    if TTS_ENGINE == "edge":
+    if eng == "lib":                                 # giọng chọn trong thư viện giọng (nghe thử trên web)
+        voices_lib.synth(lib_voice, text, out, rate_pct, pitch_st)
+    elif eng == "edge":
         # edge-tts chỉ có 2 giọng Việt → người thứ 3+ phân biệt thêm bằng độ cao giọng
         extra = [0, 0, 2, 2, -2, -2, 4, 4][spk % 8]
         asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, pitch_st + extra))
-    elif TTS_ENGINE == "piper":
+    elif eng == "piper":
         import wave
         from piper import PiperVoice, SynthesisConfig
         with _ENGINE_LOCK:
@@ -1057,7 +1082,7 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
         sh(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-af", f"rubberband=pitch={2 ** (shift / 12):.4f}",
             "-f", "wav", out])
         tmp.unlink()
-    elif TTS_ENGINE == "clone":
+    elif eng == "clone":
         # Clone giọng thật của từng người từ voices/spk{N}.wav (bước voices tạo ra)
         from vieneu import Vieneu
         with _ENGINE_LOCK:
@@ -1073,9 +1098,9 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
         f = f"atempo={1 + rate_pct / 100:.3f}" if rate_pct else "anull"
         sh(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-af", f, "-f", "wav", out])
         tmp.unlink()
-    elif TTS_ENGINE == "eleven":
+    elif eng == "eleven":
         _eleven_tts(wd, text, spk, out, rate_pct)
-    elif TTS_ENGINE == "vc":
+    elif eng == "vc":
         # đọc bằng giọng TTS thường (giữ đúng thanh điệu tiếng Việt) → Seed-VC đổi âm sắc sang giọng người gốc
         if draft:
             asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, 0.0))
@@ -1085,7 +1110,7 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
         _seed_vc(base, voice_ref(wd, spk), out)
         base.unlink()
     else:
-        raise ValueError(f"TTS engine không hỗ trợ: {TTS_ENGINE}")
+        raise ValueError(f"TTS engine không hỗ trợ: {eng}")
 
 
 # ---------------------------------------------------------------- ElevenLabs: clone giọng từng người
@@ -1445,8 +1470,8 @@ def real_speech_end(wd: Path, c: dict) -> float:
 
 def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float, draft: bool = False) -> dict:
     """Đọc 1 vế, khớp thời lượng, trả thông tin đo được (dùng cho cả step_tts và step_sync)."""
-    draft = draft and TTS_ENGINE == "vc"
     s, j, c, text = rows[k]
+    draft = draft and voice_for(wd, s["spk"])[0] == "vc"     # chỉ người nói dùng Seed-VC mới có bản nháp
     c = dict(c, speech_end=real_speech_end(wd, c))
     name = f"{s['id']:04}_{j}"
     raw, wav = wd / f"tts/{name}.mp3", wd / f"tts/{name}.wav"
@@ -1494,13 +1519,17 @@ def free_gpu():
         pass
 
 
+def any_vc(wd: Path, rows: list) -> bool:
+    return any(voice_for(wd, r[0]["spk"])[0] == "vc" for r in rows)
+
+
 def tts_workers() -> int:
     """Số vế đọc song song: giọng gọi qua mạng (edge, ElevenLabs) chạy nhiều luồng; vc đọc bản gốc edge song song,
     phần đổi giọng trên GPU tự xếp hàng; Piper/VieNeu chạy trên máy nên giữ 1 luồng."""
     env = os.getenv("TTS_WORKERS")
     if env:
         return max(1, int(env))
-    return {"edge": 6, "eleven": 3, "vc": 3, "piper": 3}.get(TTS_ENGINE, 1)
+    return {"edge": 3, "eleven": 3, "vc": 3, "piper": 3}.get(TTS_ENGINE, 1)   # Edge gọi dồn > 3 luồng hay bị chặn (1006)
 
 
 def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, report: bool = True,
@@ -1606,7 +1635,7 @@ def finalize_voices(wd: Path, span: tuple[float, float] = (0.0, 1.0)) -> int:
     Gộp SEEDVC_BATCH vế liền nhau vào 1 lần chạy (giọng mẫu chỉ phải xử lý 1 lần cho cả lô → nhanh hơn ~2 lần).
     Seed-VC giữ nguyên độ dài câu nên thời gian đã khớp vẫn giữ. Trả số vế đã đổi."""
     mp = wd / "tts/manifest.json"
-    if TTS_ENGINE != "vc" or not mp.exists():
+    if not mp.exists():
         return 0
     manifest = read_json(mp)
     ks = [k for k, m in enumerate(manifest) if m.get("draft")]
@@ -1670,9 +1699,12 @@ def step_tts(wd: Path, force=False):
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     t0 = time.time()
-    draft = TTS_ENGINE == "vc"
+    draft = any_vc(wd, rows)
     if draft:
         print("  đọc nháp bằng giọng Edge để khớp thời gian; đổi giọng Seed-VC làm 1 lần ở cuối bước 6b")
+    voices = {resolve_spk(wd, r[0]["spk"]): spk_voice(wd, resolve_spk(wd, r[0]["spk"])) for r in rows}
+    if any(voices.values()):
+        print("  giọng: " + ", ".join(f"người {k + 1} → {v or TTS_ENGINE}" for k, v in sorted(voices.items())))
     done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total, draft=draft)
     manifest = [done_[k] for k in range(len(rows))]
     write_json(wd / "tts/manifest.json", manifest)
@@ -1730,7 +1762,7 @@ def step_sync(wd: Path, force=False):
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     manifest = read_json(wd / "tts/manifest.json")
     history = []
-    draft = TTS_ENGINE == "vc"
+    draft = any_vc(wd, list(iter_parts(read_json(wd / "segments.vi.json"))))
     hi = 0.3 if draft else 1.0                               # vc: 30% đầu là khớp thời gian (nhanh), 70% là đổi giọng
     for rnd in range(1, SYNC_ROUNDS + 1):
         segs = read_json(wd / "segments.vi.json")
@@ -1910,7 +1942,7 @@ def log_environment(a):
         info.append(v.replace("ffmpeg version", "ffmpeg").split(" Copyright")[0])
     except Exception:  # noqa: BLE001
         info.append("ffmpeg: KHÔNG TÌM THẤY")
-    info.append(f"Giọng: {TTS_ENGINE} · AI chính: {os.getenv('LLM_PROVIDER', 'anthropic')}"
+    info.append(f"Giọng: {TTS_ENGINE}{' / ' + a.voice if getattr(a, 'voice', None) else ''} · AI chính: {os.getenv('LLM_PROVIDER', 'anthropic')}"
                 + (f" · AI phụ: {os.getenv('LLM_LIGHT_PROVIDER')}" if os.getenv("LLM_LIGHT_PROVIDER") else ""))
     info.append(f"Tuỳ chọn: {' '.join(sys.argv[2:])}")
     print("ℹ " + "\nℹ ".join(info), flush=True)
@@ -1990,9 +2022,12 @@ def main():
                    help="edge: giọng Microsoft | piper: offline | clone: VieNeu clone giọng từng người | "
                         "eleven: ElevenLabs clone giọng từng người (cần ELEVENLABS_API_KEY) | "
                         "vc: TTS + Seed-VC đổi sang giọng người gốc (cần GPU)")
+    p.add_argument("--voice", help="giọng chung cho cả video, mã trong voices_lib (vd preset:be-gai, google, "
+                                   "edge:vi-VN-HoaiMyNeural). Giọng riêng từng người: speakers.json → \"tts\"")
     a = p.parse_args()
-    global TTS_ENGINE
+    global TTS_ENGINE, DEFAULT_VOICE
     TTS_ENGINE = a.tts
+    DEFAULT_VOICE = a.voice or None
     if TTS_ENGINE == "vc" and _seedvc_python() == sys.executable:      # không thấy venv của Seed-VC
         print("! Chưa cài Seed-VC (mục Thành phần) → tạm dùng giọng edge. Cài xong bấm Làm lại giọng + video.")
         TTS_ENGINE = "edge"
