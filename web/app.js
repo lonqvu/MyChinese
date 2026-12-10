@@ -306,6 +306,7 @@ function openNewSheet({ file, url }) {
         <p class="muted">Bấm ▶ để nghe thử rồi chọn. Đổi giọng riêng cho từng nhân vật được ở tab Người nói sau khi dịch.</p>
         <label class="field sample">Câu nghe thử<input type="text" id="sampleText" maxlength="200"></label>
         <div class="voice-list" id="voiceList" role="radiogroup" aria-label="Giọng đọc"><p class="muted">Đang tải danh sách giọng…</p></div>
+        <label class="switch"><input type="checkbox" name="single_speaker" ${o.single_speaker ? "checked" : ""}>Chỉ có 1 người nói — bỏ qua phân tích nhân vật, cả video dùng 1 giọng</label>
       </div>
 
       <div class="group"><h3>Kiểu âm thanh</h3>
@@ -401,7 +402,7 @@ function openNewSheet({ file, url }) {
     stopPreview();
     const opts = {
       tts: engine, voice: engine === "edge" && v !== "auto" ? v : "",
-      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), review: !!f.get("review"),
+      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), single_speaker: !!f.get("single_speaker"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
       style: f.get("style") || "tu_nhien", notes: (f.get("notes") || "").trim(),
     };

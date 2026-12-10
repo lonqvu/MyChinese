@@ -319,9 +319,31 @@ def local_model(name: str) -> str:
     return name if name in ("paraformer-zh", "fsmn-vad", "ct-punc", "cam++") else mid   # tên FunASR tự hiểu / mã đầy đủ
 
 
+SINGLE_SPEAKER = False      # --single-speaker: cả video coi là 1 người nói (bỏ kết quả phân tích nhân vật)
+
+
+def _one_speaker(wd: Path):
+    """Dự án đã nhận dạng xong trước đó rồi mới bật "1 người nói": đổi mọi câu về người 0 ở cả bản Trung lẫn
+    bản dịch (không gộp câu — giữ nguyên số thứ tự câu để bản dịch, lời đã sửa không bị lệch)."""
+    changed = False
+    for name in ("segments.zh.json", "segments.vi.json"):
+        p = wd / name
+        if p.exists():
+            segs = read_json(p)
+            if any(s.get("spk", 0) != 0 for s in segs):
+                for s in segs:
+                    s["spk"] = 0
+                write_json(p, segs)
+                changed = True
+    if changed:
+        print("  Chỉ 1 người nói: gộp mọi câu về cùng 1 người (bỏ kết quả phân tích nhân vật)", flush=True)
+
+
 def step_asr(wd: Path, force=False):
     print("[3] Nhận dạng tiếng Trung (FunASR)")
     if done(wd, "segments.zh.json", force=force):
+        if SINGLE_SPEAKER:
+            _one_speaker(wd)
         return
     from funasr import AutoModel
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "audio/vocals.wav",
@@ -351,7 +373,7 @@ def step_asr(wd: Path, force=False):
         st, en = s["start"] / 1000, s["end"] / 1000
         cts = chars_ts_from_funasr(text, s.get("timestamp") or [])
         segs.append({"id": len(segs), "start": round(st, 3), "end": round(en, 3),
-                     "spk": int(s.get("spk", 0)), "zh": text,
+                     "spk": 0 if SINGLE_SPEAKER else int(s.get("spk", 0)), "zh": text,
                      "clauses": split_clauses(cts, st, en) if cts else [whole_clause(text, st, en)]})
     merged = merge_segments(segs)
     write_json(wd / "segments.zh.json", merged)
@@ -2024,6 +2046,8 @@ def main():
                    help="sau khi sửa tay segments.vi.json: làm lại phụ đề + TTS + mix + render")
     p.add_argument("--no-review", action="store_true", help="bỏ lượt soát bản dịch (rẻ hơn, kém hơn)")
     p.add_argument("--no-sync", action="store_true", help="bỏ bước AI kiểm tra & sửa đồng bộ thời gian")
+    p.add_argument("--single-speaker", action="store_true",
+                   help="cả video chỉ 1 người nói: bỏ qua phân tích nhân vật, dùng 1 giọng cho mọi câu")
     p.add_argument("--subs-only", action="store_true",
                    help="chỉ dịch + in phụ đề tiếng Việt, giữ nguyên tiếng gốc (bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm)")
     p.add_argument("--tts", choices=["edge", "piper", "clone", "eleven", "vc"], default="edge",
@@ -2033,8 +2057,9 @@ def main():
     p.add_argument("--voice", help="giọng chung cho cả video, mã trong voices_lib (vd preset:be-gai, google, "
                                    "edge:vi-VN-HoaiMyNeural). Giọng riêng từng người: speakers.json → \"tts\"")
     a = p.parse_args()
-    global TTS_ENGINE, DEFAULT_VOICE
+    global TTS_ENGINE, DEFAULT_VOICE, SINGLE_SPEAKER
     TTS_ENGINE = a.tts
+    SINGLE_SPEAKER = a.single_speaker
     DEFAULT_VOICE = a.voice or None
     if TTS_ENGINE == "vc" and _seedvc_python() == sys.executable:      # không thấy venv của Seed-VC
         print("! Chưa cài Seed-VC (mục Thành phần) → tạm dùng giọng edge. Cài xong bấm Làm lại giọng + video.")
