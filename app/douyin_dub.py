@@ -74,6 +74,8 @@ _P = {"t": 0.0, "v": -1.0}
 
 def progress(frac: float):
     """Báo tiến độ TRONG bước hiện tại (0..1) cho app → thanh %. Dòng "@@P" không hiện trong nhật ký."""
+    if threading.current_thread() is not threading.main_thread():
+        return                                     # bước chạy nền (song song) không báo % kẻo lẫn với bước đang hiện
     frac = max(0.0, min(1.0, float(frac)))
     now = time.time()
     if frac < 1 and now - _P["t"] < 0.7 and frac - _P["v"] < 0.05:
@@ -959,8 +961,9 @@ def voice_ref(wd: Path, spk: int) -> Path:
     return Path(custom) if custom else wd / f"voices/spk{spk}.wav"
 
 
-def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
-    """Đọc 1 câu bằng giọng của người nói spk, theo engine đang chọn."""
+def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st: float = 0.0, draft: bool = False):
+    """Đọc 1 câu bằng giọng của người nói spk, theo engine đang chọn.
+    draft=True (chỉ ý nghĩa với vc): đọc giọng Edge, CHƯA đổi giọng — để đo/khớp thời gian cho nhanh."""
     spk = resolve_spk(wd, spk)
     if TTS_ENGINE == "edge":
         # edge-tts chỉ có 2 giọng Việt → người thứ 3+ phân biệt thêm bằng độ cao giọng
@@ -999,6 +1002,9 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
         _eleven_tts(wd, text, spk, out, rate_pct)
     elif TTS_ENGINE == "vc":
         # đọc bằng giọng TTS thường (giữ đúng thanh điệu tiếng Việt) → Seed-VC đổi âm sắc sang giọng người gốc
+        if draft:
+            asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, 0.0))
+            return
         base = Path(str(out) + ".base.mp3")
         asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], base, rate_pct, 0.0))
         _seed_vc(base, voice_ref(wd, spk), out)
@@ -1362,14 +1368,15 @@ def real_speech_end(wd: Path, c: dict) -> float:
     return float(np.clip(end, c["speech_end"], min(c["end"], c["speech_end"] + 0.8)))
 
 
-def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float) -> dict:
+def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float, draft: bool = False) -> dict:
     """Đọc 1 vế, khớp thời lượng, trả thông tin đo được (dùng cho cả step_tts và step_sync)."""
+    draft = draft and TTS_ENGINE == "vc"
     s, j, c, text = rows[k]
     c = dict(c, speech_end=real_speech_end(wd, c))
     name = f"{s['id']:04}_{j}"
     raw, wav = wd / f"tts/{name}.mp3", wd / f"tts/{name}.wav"
     p = pros.get(s["id"], {})
-    synth(wd, text, s["spk"], raw, p.get("rate_pct", 0), p.get("pitch_st", 0.0))
+    synth(wd, text, s["spk"], raw, p.get("rate_pct", 0), p.get("pitch_st", 0.0), draft=draft)
     nxt = rows[k + 1][2]["start"] if k + 1 < len(rows) else total
     avail = max(nxt - c["start"] - 0.05, 0.3)
     target = max(c["speech_end"] - c["start"], 0.3)
@@ -1381,7 +1388,7 @@ def tts_part(wd: Path, rows: list, k: int, pros: dict, total: float) -> dict:
             "raw_speech": round((b - a) * speed, 2),           # thời lượng có tiếng ở tốc độ gốc của TTS
             "target": round(target, 2),
             "avail": round(avail, 2), "speech": round(b - a, 2),
-            "fill": round((b - a) / target, 2), "overflow": round(max(b - avail, 0), 2)}
+            "fill": round((b - a) / target, 2), "overflow": round(max(b - avail, 0), 2), "draft": draft}
 
 
 def free_gpu():
@@ -1406,25 +1413,50 @@ def tts_workers() -> int:
     return {"edge": 6, "eleven": 3, "vc": 3, "piper": 3}.get(TTS_ENGINE, 1)
 
 
-def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, report: bool = True) -> dict[int, dict]:
-    """Đọc nhiều vế cùng lúc (mỗi vế độc lập: chỉ cần mốc bắt đầu của vế sau)."""
-    n = tts_workers()
+def tts_parts(wd: Path, rows: list, ks: list[int], pros: dict, total: float, report: bool = True,
+              draft: bool = False, span: tuple[float, float] = (0.0, 1.0)) -> dict[int, dict]:
+    """Đọc nhiều vế cùng lúc (mỗi vế độc lập: chỉ cần mốc bắt đầu của vế sau).
+    span: khoảng % của bước dành cho việc này (vd bước sync: 0.3→1.0 là phần đổi giọng)."""
+    n = 6 if draft and TTS_ENGINE == "vc" else tts_workers()      # nháp chỉ gọi Edge qua mạng → nhiều luồng
+    lo, hi = span
+    out = {}
     if n == 1 or len(ks) < 2:
-        out = {}
         for k in ks:
-            out[k] = tts_part(wd, rows, k, pros, total)
+            out[k] = tts_part(wd, rows, k, pros, total, draft)
             if report:
-                progress(len(out) / len(ks))
+                progress(lo + (hi - lo) * len(out) / len(ks))
         return out
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    out = {}
     with ThreadPoolExecutor(n) as ex:
-        futs = {ex.submit(tts_part, wd, rows, k, pros, total): k for k in ks}
+        futs = {ex.submit(tts_part, wd, rows, k, pros, total, draft): k for k in ks}
         for f in as_completed(futs):
             out[futs[f]] = f.result()
             if report:
-                progress(len(out) / len(ks))
+                progress(lo + (hi - lo) * len(out) / len(ks))
     return out
+
+
+def finalize_voices(wd: Path, span: tuple[float, float] = (0.0, 1.0)) -> int:
+    """Chế độ vc: các vế đang là giọng nháp Edge (đã khớp thời gian xong) → đổi giọng Seed-VC, MỖI VẾ ĐÚNG 1 LẦN.
+    Seed-VC giữ nguyên độ dài câu nên thời gian đã khớp vẫn giữ. Trả số vế đã đổi."""
+    mp = wd / "tts/manifest.json"
+    if TTS_ENGINE != "vc" or not mp.exists():
+        return 0
+    manifest = read_json(mp)
+    ks = [k for k, m in enumerate(manifest) if m.get("draft")]
+    if not ks:
+        return 0
+    rows = list(iter_parts(read_json(wd / "segments.vi.json")))
+    if len(rows) != len(manifest):
+        raise RuntimeError("segments.vi.json và tts/manifest.json lệch số vế — chạy lại bước tts")
+    total, pros = duration(wd / "input.mp4"), load_prosody(wd)
+    t0 = time.time()
+    print(f"  đổi giọng Seed-VC cho {len(ks)} vế (mỗi vế 1 lần, sau khi đã khớp thời gian)…", flush=True)
+    for k, m in tts_parts(wd, rows, ks, pros, total, span=span).items():
+        manifest[k] = m
+    write_json(mp, manifest)
+    print(f"  ({len(ks)} vế đổi giọng trong {time.time() - t0:.0f}s)", flush=True)
+    return len(ks)
 
 
 def step_tts(wd: Path, force=False):
@@ -1435,10 +1467,13 @@ def step_tts(wd: Path, force=False):
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     t0 = time.time()
-    done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total)
+    draft = TTS_ENGINE == "vc"
+    if draft:
+        print("  đọc nháp bằng giọng Edge để khớp thời gian; đổi giọng Seed-VC làm 1 lần ở cuối bước 6b")
+    done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total, draft=draft)
     manifest = [done_[k] for k in range(len(rows))]
     write_json(wd / "tts/manifest.json", manifest)
-    print(f"  ({len(rows)} vế trong {time.time() - t0:.0f}s, {tts_workers()} luồng)")
+    print(f"  ({len(rows)} vế trong {time.time() - t0:.0f}s, {6 if draft else tts_workers()} luồng)")
     print(f"  → {len(manifest)} vế, giọng Việt lấp trung bình "
           f"{np.mean([m['fill'] for m in manifest]) * 100:.0f}% thời gian người gốc nói")
 
@@ -1492,17 +1527,19 @@ def step_sync(wd: Path, force=False):
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     manifest = read_json(wd / "tts/manifest.json")
     history = []
+    draft = TTS_ENGINE == "vc"
+    hi = 0.3 if draft else 1.0                               # vc: 30% đầu là khớp thời gian (nhanh), 70% là đổi giọng
     for rnd in range(1, SYNC_ROUNDS + 1):
         segs = read_json(wd / "segments.vi.json")
         rows = list(iter_parts(segs))
         if len(rows) != len(manifest):                       # dữ liệu đổi từ ngoài → đọc lại toàn bộ
-            done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total)
+            done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total, report=False, draft=draft)
             manifest = [done_[k] for k in range(len(rows))]
         for m in manifest:
             m["status"] = _sync_status(m)
         bad = [(k, m) for k, m in enumerate(manifest) if m["status"] != "ok"]
         history.append({"round": rnd, "bad": len(bad), "total": len(manifest)})
-        progress(rnd / (SYNC_ROUNDS + 0.5))
+        progress(hi * rnd / (SYNC_ROUNDS + 0.5))
         print(f"  vòng {rnd}: {len(manifest) - len(bad)}/{len(manifest)} vế khớp"
               + (f" — sửa {len(bad)} vế ({sum(m['status'] == 'ngắn' for _, m in bad)} ngắn, "
                  f"{sum(m['status'] == 'dài' for _, m in bad)} dài)" if bad else ""))
@@ -1516,9 +1553,12 @@ def step_sync(wd: Path, force=False):
             _apply_text(segs, s["id"], j, text)
         write_json(wd / "segments.vi.json", segs)
         rows = list(iter_parts(segs))
-        for k, m in tts_parts(wd, rows, list(new), pros, total, report=False).items():
+        for k, m in tts_parts(wd, rows, list(new), pros, total, report=False, draft=draft).items():
             manifest[k] = m
         write_json(wd / "tts/manifest.json", manifest)
+    write_json(wd / "tts/manifest.json", manifest)
+    if finalize_voices(wd, span=(hi, 1.0)):
+        manifest = read_json(wd / "tts/manifest.json")       # độ dài sau đổi giọng (gần như y nguyên bản nháp)
     for m in manifest:
         m["status"] = _sync_status(m)
     write_json(wd / "tts/manifest.json", manifest)
@@ -1551,6 +1591,8 @@ def build_voice_track(wd: Path, total: float) -> Path:
 
 def step_mix(wd: Path, orig_voice_vol: float, force=False):
     print("[7] Trộn audio")
+    if finalize_voices(wd):                      # còn vế giọng nháp (vd tắt bước sync) → đổi giọng trước khi trộn
+        force = True
     if done(wd, "audio/final.wav", force=force):
         return
     voice = build_voice_track(wd, duration(wd / "input.mp4"))
@@ -1663,6 +1705,52 @@ def log_environment(a):
     print("ℹ " + "\nℹ ".join(info), flush=True)
 
 
+# ---------------------------------------------------------------- chạy song song các bước không phụ thuộc nhau
+_TL = threading.local()
+
+
+class _SplitOut:
+    """stdout dùng chung: luồng chạy nền ghi vào bộ đệm riêng (in ra lúc tới lượt bước đó), luồng chính in thẳng.
+    → nhật ký và thanh % vẫn theo đúng thứ tự từng bước."""
+
+    def __init__(self, real):
+        self.real = real
+
+    def write(self, text):
+        buf = getattr(_TL, "buf", None)
+        if buf is not None:
+            buf.append(text)
+            return len(text)
+        return self.real.write(text)
+
+    def flush(self):
+        if getattr(_TL, "buf", None) is None:
+            self.real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def parallel_plan(names: list[str]) -> tuple[list[str], dict]:
+    """Thứ tự chạy + bước nào chạy nền, bắt đầu sau bước nào (None = ngay từ đầu).
+    - hardsub (OCR, CPU) chạy cùng lúc separate + asr (GPU); dời điểm chờ xuống sau asr.
+    - terms (gọi Claude qua mạng) chạy cùng lúc prosody + voices (GPU/CPU); chờ trước translate.
+      (translate không song song được với prosody: bản dịch dùng nhãn cảm xúc của prosody.)"""
+    order, bg = list(names), {}
+    if os.getenv("PARALLEL_STEPS", "1") == "0":
+        return order, bg
+    if "hardsub" in order and "asr" in order and order.index("hardsub") < order.index("asr"):
+        order.remove("hardsub")
+        order.insert(order.index("asr") + 1, "hardsub")
+        bg["hardsub"] = "ingest" if "ingest" in order else None
+    if "terms" in order and "prosody" in order and order.index("prosody") < order.index("terms"):
+        order.remove("terms")
+        order.insert(order.index("translate") if "translate" in order else len(order), "terms")
+        deps = [x for x in ("asr", "hardsub") if x in order and order.index(x) < order.index("prosody")]
+        bg["terms"] = max(deps, key=order.index) if deps else None
+    return order, bg
+
+
 STEPS = ["ingest", "separate", "hardsub", "asr", "prosody", "voices", "terms", "translate", "tts", "sync", "subtitle", "mix", "render", "package"]
 REBUILD = ["tts", "sync", "subtitle", "mix", "render"]     # chạy lại sau khi sửa tay segments.vi.json
 
@@ -1725,23 +1813,68 @@ def main():
                          "Dọn bớt rồi chạy lại.")
 
     def run_steps(names: list[str], force: bool) -> list:
-        """Chạy lần lượt; mỗi bước ghi ✓ + thời gian, lỗi thì ghi ✖ + traceback đầy đủ rồi dừng."""
-        print("@@PLAN " + ",".join(names), flush=True)
-        timings = []
-        for name in names:
-            t0 = time.time()
-            _P["v"] = -1.0
+        """Chạy từng bước; mỗi bước ghi ✓ + thời gian, lỗi thì ghi ✖ + traceback đầy đủ rồi dừng.
+        Bước nào chạy được song song (parallel_plan) thì chạy nền, tới lượt mới in nhật ký của nó."""
+        import traceback
+        if a.only:
+            order, bg = list(names), {}
+        else:
+            order, bg = parallel_plan(names)
+        if bg and not isinstance(sys.stdout, _SplitOut):
+            sys.stdout = _SplitOut(sys.stdout)
+        print("@@PLAN " + ",".join(order), flush=True)
+        jobs = {}
+
+        def background(name, box):
+            _TL.buf = box["buf"]
             try:
                 run[name](force)
+            except BaseException as e:  # noqa: BLE001
+                box["err"] = (e, traceback.format_exc().rstrip())
+            box["t1"] = time.time()
+
+        def launch(after):
+            for name, trig in bg.items():
+                if trig == after and name not in jobs:
+                    box = {"buf": [], "err": None, "t0": time.time(), "t1": None}
+                    box["th"] = threading.Thread(target=background, args=(name, box), daemon=True, name=name)
+                    box["th"].start()
+                    jobs[name] = box
+
+        launch(None)
+        timings = []
+        for name in order:
+            t0 = time.time()
+            _P["v"] = -1.0
+            box = jobs.get(name)
+            try:
+                if box:
+                    box["th"].join()
+                    sys.stdout.real.write("".join(box["buf"]))
+                    sys.stdout.flush()
+                    if box["err"]:
+                        e, tb = box["err"]
+                        print(f"✖ LỖI ở bước {name} sau {box['t1'] - box['t0']:.0f}s: {type(e).__name__}: {e}", flush=True)
+                        print(tb, flush=True)
+                        raise SystemExit(1)
+                else:
+                    run[name](force)
             except KeyboardInterrupt:
                 raise
+            except SystemExit:
+                raise
             except BaseException as e:  # noqa: BLE001
-                import traceback
                 print(f"✖ LỖI ở bước {name} sau {time.time() - t0:.0f}s: {type(e).__name__}: {e}", flush=True)
                 print(traceback.format_exc().rstrip(), flush=True)
                 raise SystemExit(1)
-            timings.append((name, time.time() - t0))
-            print(f"✓ {name} xong ({time.time() - t0:.1f}s)", flush=True)
+            if box:
+                took, waited = box["t1"] - box["t0"], time.time() - t0
+                timings.append((name, took))
+                print(f"✓ {name} xong ({took:.1f}s, chạy song song — phải chờ thêm {waited:.1f}s)", flush=True)
+            else:
+                timings.append((name, time.time() - t0))
+                print(f"✓ {name} xong ({time.time() - t0:.1f}s)", flush=True)
+            launch(name)
         return timings
 
     if a.rebuild:
