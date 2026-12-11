@@ -300,11 +300,12 @@ def send_output(d: Path):
     out = d / "output.mp4"
     if not out.exists():
         return say("Dự án này chưa có video thành phẩm.")
-    if out.stat().st_size > notify.MAX_VIDEO:
-        return say(f"Video {out.stat().st_size >> 20}MB, quá giới hạn 50MB của Telegram. Lấy trên máy: {esc(out)}")
-    token, chat, proxy, _ = _cfg()
-    say("Đang gửi video…")
-    notify.send_video(token, chat, out, f"🎬 {esc(S.job_summary(d)['name'])}", proxy)
+    token, chat, proxy, e = _cfg()
+    say("Đang gửi video…" if out.stat().st_size <= notify.MAX_VIDEO else "Video quá 50MB, đang làm bản xem trước ngắn…")
+    vid, note = notify.video_for_telegram(out, e)
+    if not vid:
+        return say(note + f" Lấy trên máy: {esc(out)}")
+    notify.send_video(token, chat, vid, f"🎬 {esc(S.job_summary(d)['name'])}" + (f"\n{note}" if note else ""), proxy)
 
 
 def paused(d: Path, task):
@@ -358,15 +359,18 @@ def ask_approval(d: Path, task) -> bool:
     body = head + "\n\n" + package_text(d) + "\n\nXem video rồi bấm Duyệt thì mới được đăng."
     out = d / "output.mp4"
     try:
-        if e.get("TELEGRAM_SEND_VIDEO", "1") == "1" and out.stat().st_size <= notify.MAX_VIDEO:
-            with open(out, "rb") as fh:
-                api("sendVideo", files={"video": (out.name, fh, "video/mp4")}, http_timeout=600, chat_id=chat,
+        vid, note = notify.video_for_telegram(out, e) if e.get("TELEGRAM_SEND_VIDEO", "1") == "1" else (None, "")
+        if note:
+            body = head + "\n" + note + "\n\n" + package_text(d) + "\n\nXem video rồi bấm Duyệt thì mới được đăng."
+        if vid:
+            with open(vid, "rb") as fh:
+                api("sendVideo", files={"video": (vid.name, fh, "video/mp4")}, http_timeout=600, chat_id=chat,
                     caption=body[:1000], parse_mode="HTML", supports_streaming="true",
                     reply_markup={"inline_keyboard": approval_kb(d)})
             if len(body) > 1000:
                 say(package_text(d))
         else:
-            say(body + f"\n(Video {out.stat().st_size >> 20}MB, xem trên máy.)", approval_kb(d))
+            say(body, approval_kb(d))
         return True
     except Exception as err:  # noqa: BLE001
         print(f"[telegram] {err}")
