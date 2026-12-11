@@ -121,16 +121,49 @@ def write_json(p, data):
 
 
 # ---------------------------------------------------------------- [1] ingest
-def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False):
+def _valid_video(p: Path) -> bool:
+    try:
+        return p.exists() and duration(p) > 0.5
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, cookies_file: str | None = None):
     print("[1] Lấy video")
     if done(wd, "input.mp4", force=force):
         return
-    if re.match(r"https?://", src):
+    import fetch_video
+    if re.match(r"https?://", src) or re.search(r"https?://\S*douyin\.com", src):
+        src = fetch_video.find_url(src)
+        out = wd / "input.mp4"
+        if fetch_video.is_douyin(src):           # Douyin: tự tải trước (yt-dlp hay đòi cookie "fresh")
+            try:
+                info = fetch_video.douyin(src, out, cookies_file, on_progress=lambda f: progress(0.9 * f))
+                if _valid_video(out):
+                    if info.get("title"):
+                        print(f"  tiêu đề: {info['title'][:80]}" + (f" — {info['author']}" if info.get("author") else ""))
+                    return
+                out.unlink(missing_ok=True)
+                print("  ! file tải trực tiếp không mở được → thử yt-dlp")
+            except fetch_video.FetchError as e:
+                print(f"  ! tự tải Douyin không được: {e} → thử yt-dlp")
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! tự tải Douyin lỗi lạ: {type(e).__name__}: {str(e)[:160]} → thử yt-dlp")
         cmd = ["yt-dlp", "-f", "mp4/bestvideo+bestaudio/best", "--merge-output-format", "mp4",
-               "-o", wd / "input.mp4", src]
+               "-o", out, src]
+        ck = fetch_video.netscape_file(cookies_file, wd / "cookies.yt.txt") if cookies_file else None
+        if ck:                                    # yt-dlp ghi đè file cookie → đưa bản sao, không đưa file gốc
+            cmd[1:1] = ["--cookies", ck]
         if cookies_browser:
             cmd[1:1] = ["--cookies-from-browser", cookies_browser]
-        sh(cmd)
+        try:
+            sh(cmd)
+        except FileNotFoundError:
+            raise RuntimeError("Không tải được video từ link, máy chưa có yt-dlp để thử cách dự phòng "
+                               "(chạy lại cài đặt để cài)") from None
+        except subprocess.CalledProcessError:
+            raise RuntimeError("Không tải được video từ link (cả tự tải lẫn yt-dlp đều hỏng) — "
+                               "xem các dòng ! và ERROR: ở trên") from None
     else:
         shutil.copy(src, wd / "input.mp4")
 
@@ -2278,7 +2311,8 @@ def main():
     p.add_argument("--orig-voice-vol", type=float, default=0.12,
                    help="âm lượng giọng gốc (0 = bỏ hẳn, ~0.1-0.15 = kiểu thuyết minh)")
     p.add_argument("--burn-subs", action="store_true", help="in cứng phụ đề Việt vào video")
-    p.add_argument("--cookies-from-browser", help="vd: chrome — cần cho Douyin")
+    p.add_argument("--cookies-from-browser", help="vd: firefox — lấy cookie từ trình duyệt cho yt-dlp")
+    p.add_argument("--cookies", help="file cookies.txt (Netscape) hoặc chuỗi cookie — dùng khi tải Douyin")
     p.add_argument("--only", choices=STEPS, help="chỉ chạy 1 bước (để test từng phần)")
     p.add_argument("--steps", help="chạy các bước chỉ định, cách nhau dấu phẩy, vd: tts,sync,render")
     p.add_argument("--until", choices=STEPS, help="chạy từ đầu tới bước này rồi dừng (vd: translate để xem bản dịch trước)")
@@ -2317,7 +2351,7 @@ def main():
     glossary = read_json(Path(a.glossary)) if a.glossary else {}
 
     run = {
-        "ingest":    lambda f: step_ingest(a.src, wd, a.cookies_from_browser, f),
+        "ingest":    lambda f: step_ingest(a.src, wd, a.cookies_from_browser, f, a.cookies),
         "separate":  lambda f: step_separate(wd, f),
         "hardsub":   lambda f: step_hardsub(wd, f),
         "asr":       lambda f: (step_asr(wd, f), free_gpu()),

@@ -343,8 +343,8 @@ function openNewSheet({ file, url }) {
           <label class="switch"><input type="checkbox" name="sync" ${o.sync ? "checked" : ""}>Tự sửa câu đọc lệch thời gian</label>
           <label class="field" id="volField">Âm lượng giọng gốc khi thuyết minh: <output id="volOut">${Math.round(o.orig_vol * 100)}%</output>
             <input type="range" name="orig_vol" min="0" max="0.4" step="0.02" value="${o.orig_vol}"></label>
-          ${url ? `<label class="field">Lấy đăng nhập từ trình duyệt<span class="help">Douyin thường cần. Chọn trình duyệt bạn đã đăng nhập Douyin.</span>
-            <select name="cookies"><option value="">Không dùng</option><option value="chrome">Chrome</option><option value="edge">Edge</option><option value="firefox">Firefox</option></select></label>` : ""}
+          ${url ? `<label class="field">Lấy cookie từ trình duyệt (dự phòng)<span class="help">Thường không cần: app tự tải Douyin, và dùng cookie đã dán ở Cài đặt nếu có. Chrome/Edge phải tắt hẳn trình duyệt mới đọc được; Firefox ổn nhất.</span>
+            <select name="cookies"><option value="">Không dùng</option><option value="firefox">Firefox</option><option value="chrome">Chrome</option><option value="edge">Edge</option></select></label>` : ""}
           <label class="field">Tên riêng và xưng hô<span class="help">Mỗi dòng một cặp, ví dụ: 师父 = sư phụ</span>
             <textarea name="glossary" rows="3" placeholder="师父 = sư phụ&#10;小李 = Tiểu Lý"></textarea></label>
         </div>
@@ -1219,6 +1219,20 @@ async function viewSettings(main) {
           <button type="button" class="btn" id="tgTest" ${s.TELEGRAM_CHAT_ID ? "" : "disabled"}>Gửi thử</button>
           <span class="muted" id="tgState">${s.TELEGRAM_CHAT_ID ? "Đã kết nối." : ""}</span></div>
       </section>
+      <section class="panel section" id="dlck"><h2>Tải video Douyin</h2>
+        <p>App tự tải link Douyin, thường không cần gì thêm. Nếu vẫn báo không tải được, dán cookie Douyin vào đây: dùng cho mọi link, kể cả link gửi qua Telegram.</p>
+        <ol class="muted" style="margin:0;padding-left:20px;display:grid;gap:4px">
+          <li>Trên Chrome/Edge, cài extension <b>Get cookies.txt LOCALLY</b>.</li>
+          <li>Mở <b>douyin.com</b>, đợi trang tải xong (đăng nhập càng tốt, không bắt buộc).</li>
+          <li>Bấm biểu tượng extension → <b>Export</b> (định dạng Netscape), rồi chọn file đó ở dưới hoặc mở file, copy hết dán vào ô.</li>
+        </ol>
+        <p class="muted" id="ckState">Đang kiểm tra…</p>
+        <label class="field">Cookie<span class="help">Nội dung file cookies.txt, hoặc chuỗi cookie dạng ten=gia_tri; ten2=gia_tri2. Cookie chỉ lưu trên máy này.</span>
+          <textarea id="ckText" rows="4" placeholder="# Netscape HTTP Cookie File&#10;.douyin.com	TRUE	/	FALSE	…"></textarea></label>
+        <div class="form-foot"><label class="btn">Chọn file cookies.txt<input type="file" id="ckFile" accept=".txt,text/plain" hidden></label>
+          <button type="button" class="btn" id="ckSave">Lưu cookie</button>
+          <button type="button" class="btn" id="ckDel">Xoá cookie</button></div>
+      </section>
       <section class="panel section"><h2>Thiết bị</h2>
         <label class="field">Chạy model trên<select name="DEVICE">
           <option value="" ${!s.DEVICE ? "selected" : ""}>Tự chọn (GPU nếu có)</option>
@@ -1253,6 +1267,28 @@ async function viewSettings(main) {
     cc.disabled = false;
   };
   const tgOut = (msg, ok) => { const o = $("#tgState", f); o.textContent = msg; o.style.color = ok ? "var(--ok)" : "var(--err)"; };
+  const ckShow = (c) => {
+    $("#ckState", f).textContent = !c.set ? "Chưa có cookie. Vẫn tải được phần lớn video Douyin."
+      : `Đã lưu ${c.count} cookie${c.kind === "netscape" ? (c.douyin ? " (có cookie douyin.com)" : " — KHÔNG có cookie douyin.com, xuất lại khi đang mở douyin.com") : ""}`
+        + (c.updated ? `, cập nhật ${new Date(c.updated * 1000).toLocaleString("vi-VN")}.` : ".");
+    $("#ckDel", f).disabled = !c.set;
+  };
+  api("/cookies").then(ckShow).catch(() => ($("#ckState", f).textContent = ""));
+  $("#ckFile", f).onchange = async (ev) => {
+    const file = ev.target.files[0];
+    if (file) $("#ckText", f).value = await file.text();
+  };
+  $("#ckSave", f).onclick = async () => {
+    try {
+      ckShow(await api("/cookies", { method: "PUT", body: { text: $("#ckText", f).value } }));
+      $("#ckText", f).value = "";
+      toast("Đã lưu cookie Douyin");
+    } catch (err) { toast(err.message, true); }
+  };
+  $("#ckDel", f).onclick = async () => {
+    ckShow(await api("/cookies", { method: "DELETE" }));
+    toast("Đã xoá cookie");
+  };
   $("#tgConnect", f).onclick = async (ev) => {
     const b = ev.currentTarget; b.disabled = true; tgOut("Đang kết nối…", true);
     try {

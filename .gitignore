@@ -13,3 +13,4 @@ prompts_custom/
 tools/
 models/
 setup/lock/*.tmp
+cookies.txt

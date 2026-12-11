@@ -32,6 +32,7 @@ import tgbot
 import publish
 import prompt_store as ps
 import voices_lib
+import fetch_video
 
 HERE = portable.ROOT                 # thư mục gốc (.env, jobs/, web/)
 APP = portable.APP                   # thư mục code
@@ -39,6 +40,7 @@ JOBS = HERE / "jobs"
 JOBS.mkdir(exist_ok=True)
 WEB = HERE / "web"
 ENV_FILE = HERE / ".env"
+COOKIES_FILE = HERE / "cookies.txt"   # cookie Douyin dán trong Cài đặt — dùng cho mọi link (cả gửi qua Telegram)
 IS_WIN = platform.system() == "Windows"
 
 # 13 bước kỹ thuật → 5 giai đoạn người dùng hiểu được
@@ -328,9 +330,37 @@ def _telegram_job(task: "Task", d: Path):
                       f"http://127.0.0.1:{PORT}/#/p/{d.name}", log=task.log)
 
 
+def explain_ingest(text: str) -> str:
+    """Lỗi bước Lấy video: nói rõ vì sao (lấy dòng lỗi thật của bộ tự tải + yt-dlp) và cách xử lý."""
+    own = re.findall(r"tự tải Douyin (?:không được|lỗi lạ): (.+?) → thử yt-dlp", text)
+    yt = [l.strip() for l in text.splitlines() if l.strip().startswith("ERROR:")]
+    why = (f" Tự tải: {own[-1]}." if own else "") + (f" yt-dlp: {yt[-1][6:].strip()[:160]}" if yt else "")
+    fix = "Tải video về máy rồi thả file vào app (chắc chắn được)."
+    if re.search(r"Could not copy Chrome cookie database|Failed to decrypt|DPAPI|cookie database", text, re.I):
+        head = "Không đọc được cookie của Chrome/Edge (trình duyệt đang mở, hoặc Chrome mã hoá cookie kiểu mới yt-dlp chưa đọc được)."
+        fix = "Bỏ chọn cookie trình duyệt, dán cookie Douyin ở Cài đặt → Tải video Douyin; hoặc chọn Firefox. " + fix
+    elif re.search(r"Fresh cookies|cookies (are|is) needed|--cookies", text, re.I):
+        head = "Douyin đòi cookie mới được tải bằng yt-dlp."
+        fix = "Vào Cài đặt → Tải video Douyin, dán cookie (có hướng dẫn ở đó) rồi bấm Chạy lại. " + fix
+    elif re.search(r"bị xoá|riêng tư|404|not exist|Video unavailable|hết hạn", text, re.I):
+        head = "Video đã bị xoá, để riêng tư, hoặc link đã hết hạn."
+        fix = "Mở link trên điện thoại kiểm tra, lấy lại link chia sẻ mới. " + fix
+    elif re.search(r"Unsupported URL", text):
+        head = "Link này không phải link video mà app tải được."
+    elif re.search(r"chặn IP|ConnectTimeout|ConnectionError|timed out|SSLError|ProxyError", text):
+        head = "Không kết nối được tới Douyin (mạng chặn, hoặc VPN đang đổi IP sang nước ngoài bị Douyin chặn)."
+        fix = "Thử tắt VPN rồi bấm Chạy lại. " + fix
+    else:
+        head = "Không tải được video từ link."
+        fix = "Dán cookie Douyin ở Cài đặt → Tải video Douyin rồi bấm Chạy lại. " + fix
+    return f"{head}{why}\n{fix}"
+
+
 def explain_error(lines: list[str], step: str | None = None) -> str:
     """Rút lỗi thô thành 1 câu hướng dẫn sửa."""
     text = "\n".join(lines[-60:])
+    if step in ("1", "ingest"):                    # lỗi tải video xét riêng (kẻo "HTTP Error 401" bị hiểu là API key Claude)
+        return explain_ingest(text)
     rules = [
         (r"ANTHROPIC_API_KEY|authentication_error|401", "API key của Claude chưa đúng. Vào Cài đặt để kiểm tra."),
         (r"OPENAI_API_KEY|Incorrect API key", "API key của OpenAI chưa đúng. Vào Cài đặt để kiểm tra."),
@@ -338,7 +368,6 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
         (r"CUDA out of memory|OutOfMemoryError", "GPU hết bộ nhớ. Đóng bớt ứng dụng dùng GPU rồi chạy lại."),
         (r"Chưa có giọng mẫu", "Chưa có giọng mẫu cho một người nói. Mở dự án → Người nói để kiểm tra."),
         (r"No such filter: 'subtitles'|subtitles", "ffmpeg trên máy không in được phụ đề. Cài lại ffmpeg bản đầy đủ."),
-        (r"yt_dlp|Unsupported URL|HTTP Error 4\d\d", "Không tải được video từ link. Thử bật lấy cookie trình duyệt, hoặc tải video về rồi thả file vào."),
         (r"Connection refused.*11434|ollama", "Không kết nối được Ollama. Mở ứng dụng Ollama rồi chạy lại."),
         (r"Claude Code chưa đăng nhập", "Claude Code chưa đăng nhập. Mở PowerShell, gõ claude rồi /login bằng tài khoản Claude."),
         (r"hết hạn mức của gói Claude", "Đã hết hạn mức gói Claude lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp."),
@@ -511,6 +540,8 @@ def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
         args.append("--no-sync")
     if o.get("cookies"):
         args += ["--cookies-from-browser", o["cookies"]]
+    if COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size:
+        args += ["--cookies", str(COOKIES_FILE)]
     if (d / "glossary.json").exists():
         args += ["--glossary", str(d / "glossary.json")]
     return args + list(extra)
@@ -527,6 +558,8 @@ async def create_job(file: UploadFile | None = File(None), url: str = Form(""), 
     o = json.loads(options or "{}")
     if not file and not url.strip():
         raise HTTPException(400, "Chọn file video hoặc dán link")
+    if not file:                                   # dán cả đoạn chia sẻ Douyin ("复制打开抖音… https://v.douyin.com/…") → lấy link
+        url = fetch_video.find_url(url)
     name = Path(file.filename).stem if file else re.sub(r"^https?://(www\.)?", "", url.strip())[:60]
     d = new_job_dir(name)
     job_id = d.name
@@ -1056,6 +1089,34 @@ def put_settings(body: dict):
             e[k] = ""
     ENV_FILE.write_text("\n".join(f"{k}={v}" for k, v in e.items()) + "\n", encoding="utf-8")
     return {"ok": True, "llm": llm_state(e, fresh=True)}
+
+
+@app.get("/api/cookies")
+def get_cookies():
+    info = fetch_video.cookie_info(COOKIES_FILE)
+    info["updated"] = COOKIES_FILE.stat().st_mtime if COOKIES_FILE.exists() else 0
+    return info
+
+
+@app.put("/api/cookies")
+def put_cookies(body: dict):
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "Chưa dán cookie")
+    if "\t" not in text and "=" not in text:
+        raise HTTPException(400, "Không giống cookie: cần file cookies.txt (Netscape) hoặc chuỗi dạng ten=gia_tri; ten2=gia_tri2")
+    COOKIES_FILE.write_text(text + "\n", encoding="utf-8")
+    info = fetch_video.cookie_info(COOKIES_FILE)
+    if info["kind"] == "invalid":
+        COOKIES_FILE.unlink(missing_ok=True)
+        raise HTTPException(400, "File cookie không đọc được. Xuất lại bằng extension \"Get cookies.txt LOCALLY\" (định dạng Netscape)")
+    return get_cookies()
+
+
+@app.delete("/api/cookies")
+def del_cookies():
+    COOKIES_FILE.unlink(missing_ok=True)
+    return get_cookies()
 
 
 @app.post("/api/llm/light-check")
