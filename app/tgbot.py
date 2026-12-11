@@ -250,6 +250,74 @@ def start_steps(d: Path, steps: list[str], announce: bool = True):
         say(f"▶️ Chạy {len(steps)} bước: {', '.join(STEP_VI[s] for s in steps)}", [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
 
 
+MODE_WORDS = [                         # chữ gõ kèm link / sau /kieu → kiểu âm thanh
+    ("dub", r"lồng\s*tiếng|long\s*tieng|\bdub\b"),
+    ("subs", r"(?:chỉ\s*)?phụ\s*đề|(?:chi\s*)?phu\s*de|\bsubs?\b"),
+    ("narrate", r"thuyết\s*minh(?!\s*phim)|thuyet\s*minh(?!\s*phim)|\bnarrate\b"),
+]
+TEXT_WORDS = [                         # nguồn lời
+    ("screen", r"(?:lời\s*)?(?:từ\s*|tu\s*)?\bchữ(?!\w)(?:\s*trên\s*video)?|(?:tu\s*)?\bchu\s*tren\s*video"),
+    ("speech", r"(?:lời\s*)?(?:từ\s*)?giọng\s*nói|giong\s*noi"),
+]
+MODE_VI = {"dub": "lồng tiếng", "subs": "chỉ phụ đề", "narrate": "thuyết minh"}
+
+
+def kind_from_text(text: str) -> tuple[dict, str]:
+    """'link lồng tiếng, hài genz' → ({'mode': 'dub'}, 'hài genz'). Bỏ các chữ chỉ kiểu khỏi ghi chú."""
+    o, rest = {}, text
+    for val, pat in MODE_WORDS:
+        m = re.search(pat, rest, re.I)
+        if m and "mode" not in o:
+            o["mode"] = val
+            rest = rest[:m.start()] + " " + rest[m.end():]
+    for val, pat in TEXT_WORDS:
+        m = re.search(pat, rest, re.I)
+        if m and "text_from" not in o:
+            o["text_from"] = val
+            rest = rest[:m.start()] + " " + rest[m.end():]
+    if o.get("mode") == "subs":
+        o["burn_subs"] = True
+    return o, re.sub(r"\s{2,}", " ", rest).strip(" ,.;-|")
+
+
+def change_kind(d: Path, text: str):
+    """/kieu [dự án] lồng tiếng|thuyết minh|phụ đề → đổi kiểu âm thanh, chỉ làm lại phần cần (không dịch lại)."""
+    kind, _ = kind_from_text(text)
+    new = kind.get("mode")
+    if not new:
+        return say("Cú pháp: <code>/kieu [dự án] longtieng</code> — kiểu: <b>longtieng</b>, <b>thuyetminh</b>, <b>phude</b>")
+    if S.active_task(d.name):
+        return say("Dự án này đang chạy. Đợi xong hoặc /dung trước.")
+    if not (d / "segments.vi.json").exists():
+        return say("Dự án chưa dịch xong — đổi kiểu bằng cách gửi lại link kèm chữ "
+                   f"<code>{MODE_VI[new]}</code>, hoặc /tiep rồi đổi sau.")
+    st = S.read_json(d / "state.json", {}) or {}
+    old = (st.get("options") or {}).get("mode") or "narrate"
+    if new == old and (d / "output.mp4").exists():
+        return say(f"Dự án này đã là {MODE_VI[new]} rồi.")
+    if new == "subs":
+        steps = ["subtitle", "render"]                     # giữ tiếng gốc, chỉ in phụ đề
+    elif old != "subs" and (d / "manifest.json").exists():
+        steps = ["mix", "render"]                          # thuyết minh ↔ lồng tiếng: chỉ khác trộn tiếng gốc
+    else:
+        steps = ["voices", "tts", "sync", "subtitle", "mix", "render"]   # từ chỉ phụ đề → phải đọc tiếng Việt
+    opts = {"mode": new, **({"burn_subs": True} if new == "subs" else {})}
+    S.rerun(d, "custom", opts, extra=["--steps", ",".join(steps), "--force"])
+    say(f"🔁 Đổi sang <b>{MODE_VI[new]}</b>: {esc(S.job_summary(d)['name'])}\n"
+        f"Làm lại {len(steps)} bước: {', '.join(STEP_VI[x] for x in steps)} (không dịch lại).",
+        [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
+
+
+def share_notes(before: str, after: str) -> str:
+    """Bỏ phần chữ tự sinh khi bấm Chia sẻ trên Douyin ("9.71 复制打开抖音，看看【…】… https://v.douyin.com/… :4pm z@t.rr FuF:/"),
+    chỉ giữ chữ bạn tự gõ thêm."""
+    if re.search(r"复制打开抖音|打开抖音|复制此链接|抖音搜索", before + after):
+        before = ""
+        m = re.search(r"\S+:/", after)                   # mã chia sẻ kết thúc bằng "xxx:/"
+        after = after[m.end():] if m else (after if re.search(r"[a-zA-ZÀ-ỹ]{3,}\s+[a-zA-ZÀ-ỹ]{2,}", after) else "")
+    return (before + " " + after).strip()
+
+
 def style_from_text(text: str) -> tuple[str | None, str]:
     """'link + văn phong hài genz, nhân vật chính tên Tiểu Quất' → ('hai_genz', 'nhân vật chính tên Tiểu Quất')."""
     low = text.lower()
@@ -266,6 +334,10 @@ def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     o = dict(last[0]["options"]) if last else {}          # dùng lại tuỳ chọn của dự án gần nhất (giọng, chế độ…)
     o.pop("glossary", None)
     o["notes"] = ""
+    o.pop("text_from", None)                              # nguồn lời không kế thừa: mặc định tự chọn
+    if extra_text:
+        kind, extra_text = kind_from_text(extra_text)
+        o.update(kind)
     if extra_text:
         style, notes = style_from_text(extra_text)
         if style:
@@ -401,8 +473,10 @@ def approve(d: Path):
 # ------------------------------------------------------------------ xử lý tin nhắn
 HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới.
-  Gõ thêm chữ sau link = ghi chú cho AI, có tên văn phong thì tự chọn
-  (vd: <code>link hài hước genz, nhân vật chính tên Tiểu Quất</code>)
+  Gõ thêm chữ sau link: <b>lồng tiếng</b> / <b>thuyết minh</b> / <b>phụ đề</b> = kiểu âm thanh,
+  <b>chữ</b> = lấy lời từ chữ trên video; tên văn phong thì tự chọn; còn lại là ghi chú cho AI
+  (vd: <code>link lồng tiếng, hài hước genz, nhân vật chính tên Tiểu Quất</code>)
+  Không ghi kiểu thì dùng lại kiểu của dự án gần nhất.
 • /ds — 10 dự án gần nhất
 • /xem 2 — tình trạng dự án số 2 (bỏ số = mới nhất)
 • /tiep 2 — chạy tiếp phần còn dở
@@ -412,6 +486,7 @@ HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • /sua 2 5 lời mới cho câu 5
 • /cho — video đang chờ duyệt · /duyet 2 — duyệt đăng
 • /tieude 2 tiêu đề mới · /mota 2 mô tả mới
+• /kieu 2 longtieng — đổi kiểu (longtieng / thuyetminh / phude), không dịch lại
 • /dung 2 · /video 2
 Tên bước: lay, tach, phude, nghe, ngudieu, giong, thuatngu, dich, doc, dongbo, srt, tron, xuat, tieude
 Video làm xong sẽ <b>chờ bạn duyệt</b>, chưa duyệt thì không đăng."""
@@ -435,7 +510,7 @@ def on_message(m: dict):
     url = URL_RE.search(text)
     if url and not text.startswith("/"):
         name = re.sub(r"^https?://(www\.)?", "", url.group(0))[:60]
-        rest = (text[:url.start()] + " " + text[url.end():]).strip()
+        rest = share_notes(text[:url.start()], text[url.end():])
         return new_job_from(url.group(0), name, is_file=False, extra_text=rest)
     if not text.startswith("/"):
         return say("Gửi link hoặc video để dịch, gõ /help để xem lệnh.")
@@ -482,6 +557,8 @@ def on_message(m: dict):
         return say("⏹ Đã dừng.")
     if cmd == "/video":
         return send_output(d)
+    if cmd == "/kieu":
+        return change_kind(d, " ".join(args))
     if cmd == "/buoc":
         if not args:
             return say("Chọn bước:", pick_keyboard(d))
@@ -620,6 +697,7 @@ def _loop():
                     {"command": "buoc", "description": "Chạy các bước chỉ định"},
                     {"command": "lamlai", "description": "Làm lại giọng + video"},
                     {"command": "video", "description": "Gửi video thành phẩm"},
+                    {"command": "kieu", "description": "Đổi lồng tiếng / thuyết minh / phụ đề"},
                     {"command": "dung", "description": "Dừng"},
                     {"command": "help", "description": "Hướng dẫn"}])
                 announced = token
