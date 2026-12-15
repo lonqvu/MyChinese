@@ -964,6 +964,9 @@ def _cc_loop():
                 if time.time() - _CC["checked"] > ttl or not _CC.get("verified"):
                     _cc_check()
                     _CC["verified"] = True
+            if (e.get("LLM_PROVIDER") or "") == "codex" and ins.codex_path():
+                if time.time() - _CX["checked"] > (1800 if _CX["state"][0] else 120):
+                    _cx_check()
         except Exception as err:  # noqa: BLE001
             print(f"[claude-check] {err}")
         time.sleep(10)
@@ -985,9 +988,25 @@ def _probe_loop():
         time.sleep(20)
 
 
+def _migrate_llm_chatgpt():
+    """Chuyển 1 lần: dịch + soát + đồng bộ + tiêu đề đều dùng ChatGPT (Codex CLI, gói ChatGPT, không cần API key).
+    Sau lần này, bạn đổi lại trong Cài đặt thì app giữ nguyên lựa chọn của bạn."""
+    e = env_values()
+    if e.get("LLM_CHATGPT_DEFAULT"):
+        return
+    old = e.get("LLM_PROVIDER") or "anthropic"
+    e.update(LLM_PROVIDER="codex", LLM_LIGHT_PROVIDER="", LLM_CHATGPT_DEFAULT="1")
+    _save_env(e)
+    print(f"Đã chuyển AI dịch / soát sang ChatGPT (Codex) — trước đây: {old}. Đổi lại ở Cài đặt nếu muốn.")
+
+
 @app.on_event("startup")
 def _start_probe():
     import portable
+    try:
+        _migrate_llm_chatgpt()
+    except OSError as err:
+        print(f"[llm] không ghi được .env: {err}")
     n = portable.clean_tmp()
     if n:
         print(f"Đã dọn {n} file tạm cũ trong {portable.TMP}")
@@ -1016,10 +1035,33 @@ def disks() -> list[dict]:
 
 
 _CC = {"checked": 0, "state": (False, "")}
+_CX = {"checked": 0, "state": (False, ""), "running": False}    # ChatGPT qua Codex CLI
+
+
+def _cx_check():
+    """Thử gọi ChatGPT qua Codex 1 lần (có thể mất tới 3 phút) — chạy nền, /api/status chỉ đọc kết quả."""
+    if _CX["running"]:
+        return
+    _CX["running"] = True
+    try:
+        _CX["state"] = ins.codex_ready()
+    except Exception as err:  # noqa: BLE001
+        _CX["state"] = (False, f"Không kiểm tra được Codex: {err}")
+    finally:
+        _CX["checked"], _CX["running"] = time.time(), False
 
 
 def llm_state(e: dict, fresh: bool = False) -> dict:
     prov = e.get("LLM_PROVIDER") or "anthropic"
+    if prov == "codex":
+        if not ins.codex_path():
+            return {"provider": prov, "ready": False, "hint": "Cài Codex CLI ở mục Thành phần, rồi gõ codex login"}
+        if fresh:
+            _cx_check()
+        if not _CX["checked"]:
+            return {"provider": prov, "ready": False, "checking": True, "hint": "Đang kiểm tra ChatGPT (Codex)…"}
+        ok, hint = _CX["state"]
+        return {"provider": prov, "ready": ok, "hint": hint, "rechecking": _CX["running"]}
     if prov == "claude_code":
         if not ins.claude_code_path():
             return {"provider": prov, "ready": False, "hint": "Cài Claude Code ở mục Thành phần"}
@@ -1088,7 +1130,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC"]
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -1113,6 +1155,9 @@ def put_settings(body: dict):
         if body.get(f"clear_{k}"):
             e[k] = ""
     ENV_FILE.write_text("\n".join(f"{k}={v}" for k, v in e.items()) + "\n", encoding="utf-8")
+    if e.get("LLM_PROVIDER") == "codex":      # gọi thử ChatGPT mất tới vài phút → kiểm tra nền, không bắt chờ lúc Lưu
+        threading.Thread(target=_cx_check, daemon=True).start()
+        return {"ok": True, "llm": llm_state(e)}
     return {"ok": True, "llm": llm_state(e, fresh=True)}
 
 

@@ -69,7 +69,7 @@ let STATUS = null;
 async function loadStatus() {
   try { STATUS = await api("/status"); } catch { return STATUS; }
   const g = STATUS.gpu;
-  const llmName = { anthropic: "Claude API", openai: "GPT", ollama: "Ollama", claude_code: "Claude Pro" }[STATUS.llm.provider] || STATUS.llm.provider;
+  const llmName = { anthropic: "Claude API", openai: "GPT", ollama: "Ollama", claude_code: "Claude Pro", codex: "ChatGPT" }[STATUS.llm.provider] || STATUS.llm.provider;
   const run = STATUS.running.filter((t) => t.kind === "job").length;
   const gpuRow = !g ? `<span class="dot warn"></span>Không thấy GPU, sẽ chạy CPU`
     : g.torch_cuda === false ? `<span class="dot err"></span>${esc(g.name)}: PyTorch đang là bản CPU, chạy lại install.bat để dùng GPU`
@@ -1170,6 +1170,7 @@ async function viewSettings(main) {
     <form class="form" id="f">
       <section class="panel section"><h2>Dịch lời thoại</h2><p>AI dùng để dịch và soát bản dịch.</p>
         <div class="choice-grid">
+          <label class="choice"><input type="radio" name="LLM_PROVIDER" value="codex" ${prov === "codex" ? "checked" : ""}><b>ChatGPT (Go/Plus)</b><span>Dùng gói ChatGPT qua Codex CLI, không cần API key</span></label>
           <label class="choice"><input type="radio" name="LLM_PROVIDER" value="claude_code" ${prov === "claude_code" ? "checked" : ""}><b>Claude Pro / Max</b><span>Dùng gói Claude bạn đang trả, không cần API key</span></label>
           <label class="choice"><input type="radio" name="LLM_PROVIDER" value="anthropic" ${prov === "anthropic" ? "checked" : ""}><b>Claude API</b><span>Trả theo lượng dùng, cần API key</span></label>
           <label class="choice"><input type="radio" name="LLM_PROVIDER" value="openai" ${prov === "openai" ? "checked" : ""}><b>GPT</b><span>Cần API key OpenAI</span></label>
@@ -1183,6 +1184,18 @@ async function viewSettings(main) {
             <li>Quay lại đây bấm Kiểm tra kết nối.</li>
           </ol>
           <div class="form-foot"><button type="button" class="btn" id="ccCheck">Kiểm tra kết nối</button><span class="muted" id="ccState"></span></div>
+        </div>
+        <div data-for="codex" class="group">
+          <p class="muted">Dịch, soát bản dịch, viết lại câu cho khớp thời gian và tiêu đề đều qua ChatGPT, tính vào hạn mức gói ChatGPT của bạn.
+            Hết hạn mức thì app tự chuyển sang Claude Code nếu máy có.</p>
+          <ol class="muted" style="margin:0;padding-left:20px;display:grid;gap:4px">
+            <li>Vào mục <a href="#/addons">Thành phần</a>, bấm Cài ở dòng Codex CLI.</li>
+            <li>Mở PowerShell, gõ <b>codex login</b> rồi Enter, chọn Sign in with ChatGPT.</li>
+            <li>Quay lại đây bấm Kiểm tra kết nối (mất tới 1–2 phút).</li>
+          </ol>
+          <label class="field">Model ChatGPT<span class="help">Để trống để dùng model mặc định của Codex.</span>
+            <input type="text" name="CODEX_MODEL" value="${esc(s.CODEX_MODEL || "")}"></label>
+          <div class="form-foot"><button type="button" class="btn" id="cxCheck">Kiểm tra kết nối</button><span class="muted" id="cxState"></span></div>
         </div>
         <div data-for="anthropic">${keyField("ANTHROPIC_API_KEY", "API key Claude", "Lấy ở console.anthropic.com, mục API Keys.")}</div>
         <div data-for="openai">${keyField("OPENAI_API_KEY", "API key OpenAI", "Lấy ở platform.openai.com, mục API keys.")}</div>
@@ -1253,6 +1266,19 @@ async function viewSettings(main) {
     i.type = i.type === "password" ? "text" : "password";
     b.textContent = i.type === "password" ? "Hiện" : "Ẩn";
   }));
+  const cx = $("#cxCheck", f);
+  if (cx) cx.onclick = async () => {
+    const out = $("#cxState", f);
+    cx.disabled = true; out.textContent = "Đang thử gọi ChatGPT…"; out.style.color = "";
+    try {
+      await api("/settings", { method: "PUT", body: { LLM_PROVIDER: "codex", CODEX_MODEL: $("input[name=CODEX_MODEL]", f).value } });
+      const r = await api("/llm/check", { method: "POST" });
+      out.textContent = r.ready ? "Kết nối được. Đã lưu." : r.hint;
+      out.style.color = r.ready ? "var(--ok)" : "var(--err)";
+      loadStatus();
+    } catch (err) { out.textContent = err.message; }
+    cx.disabled = false;
+  };
   const cc = $("#ccCheck", f);
   if (cc) cc.onclick = async () => {
     const out = $("#ccState", f);

@@ -21,7 +21,7 @@ Bấm đúp **`DouyinDub.bat`** → hiện menu (10 giây không chọn thì t�
 
 Kéo thả file video vào `DouyinDub.bat` = dịch luôn file đó. Linux/WSL2: `bash douyin.sh`.
 
-Trong app: **Cài đặt** → chọn AI dịch (Claude Pro qua Claude Code, Claude API, GPT, Ollama) → **Dự án** → thả video / dán link → **▶ Bắt đầu**.
+Trong app: **Cài đặt** → chọn AI dịch (mặc định ChatGPT Go/Plus qua Codex CLI; hoặc Claude Code, Claude API, GPT API, Ollama) → **Dự án** → thả video / dán link → **▶ Bắt đầu**.
 Đóng cửa sổ đen là tắt app. Gỡ: xoá thư mục + icon Desktop.
 
 ## Cấu trúc thư mục
@@ -239,11 +239,13 @@ Bỏ số dự án = dự án mới nhất. Tên bước: `lay tach phude nghe n
 Dự án mới tạo từ Telegram dùng lại tuỳ chọn (giọng, thuyết minh/lồng tiếng…) của dự án gần nhất.
 App phải đang mở trên máy thì bot mới trả lời.
 
-### Chia việc cho 2 AI + duyệt trước khi đăng
+### AI dịch (ChatGPT) + duyệt trước khi đăng
 
-- **AI chính** (Claude Pro qua Claude Code): bảng tên riêng, dịch, soát, đồng bộ.
-- **AI phụ** (ChatGPT Go qua Codex CLI): viết tiêu đề, mô tả, hashtag (bước `[9]`). Cài ở Thành phần → Codex CLI,
-  rồi mở PowerShell gõ `codex login` một lần. AI phụ lỗi/hết hạn mức thì tự chuyển sang AI chính.
+- **Mặc định mọi việc AI dùng ChatGPT** (gói Go/Plus qua Codex CLI, không cần API key): bảng tên riêng, dịch, soát,
+  đồng bộ, tiêu đề / mô tả / hashtag. Cài ở Thành phần → Codex CLI, rồi mở PowerShell gõ `codex login` một lần.
+  Bản cũ được tự chuyển sang ChatGPT 1 lần khi mở app; muốn dùng lại Claude thì đổi ở Cài đặt (app giữ lựa chọn đó).
+- ChatGPT hết hạn mức mà máy có Claude Code → câu đó tự chuyển sang Claude Code (`LLM_FALLBACK=0` để tắt).
+- Vẫn có thể tách **AI phụ** riêng cho tiêu đề / mô tả (`LLM_LIGHT_PROVIDER`), để trống = dùng AI chính.
 - Video xong → **chờ duyệt**: bot gửi video + 3 tiêu đề + mô tả, nút ✅ Duyệt / 🗑 Bỏ / chọn tiêu đề / AI viết lại.
   Sửa tay: `/tieude`, `/mota`. Danh sách chờ: `/cho`. Trên web có nút **Duyệt đăng**.
 - **Chưa duyệt thì không bao giờ đăng** (`publish.py` kiểm tra `review == "approved"`). Hiện duyệt xong video được

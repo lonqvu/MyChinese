@@ -515,7 +515,7 @@ HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • /ds — 10 dự án gần nhất
 • /xem 2 — tình trạng dự án số 2 (bỏ số = mới nhất)
 • /tiep 2 — chạy tiếp phần còn dở
-  Thêm <code>chatgpt</code> sau link hoặc lệnh chạy (/tiep /lamlai /buoc /kieu) = dùng ChatGPT làm AI chính lần đó
+  Thêm <code>chatgpt</code> sau link hoặc lệnh chạy (/tiep /lamlai /buoc /kieu) = ép dùng ChatGPT lần đó (mặc định đã là ChatGPT, trừ khi bạn đổi ở Cài đặt)
 • /lamlai 2 — làm lại giọng + video sau khi sửa lời
 • /buoc 2 dich doc dongbo xuat — chạy đúng các bước này
   (hoặc khoảng: <code>/buoc 2 doc-xuat</code>; <code>/buoc 2 all</code> = tất cả)
