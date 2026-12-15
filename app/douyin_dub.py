@@ -944,6 +944,10 @@ def _claude_limit_error(message: str) -> bool:
 LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "")   # vd haiku: viết lại câu cho vừa thời gian nhanh hơn (mặc định tắt: câu này là lời lồng tiếng cuối)
 
 
+def _codex_limit_error(message: str) -> bool:
+    return bool(re.search(r"hết hạn mức chatgpt|usage limit|rate limit|limit reached|\b429\b|you['’]?ve hit", message, re.I))
+
+
 def _codex_after_claude_limit(prompt: str) -> str:
     print("  ! Claude Code hết hạn mức — chuyển yêu cầu này sang Codex/ChatGPT.", flush=True)
     try:
@@ -955,8 +959,8 @@ def _codex_after_claude_limit(prompt: str) -> str:
 
 
 def llm(prompt: str, kind: str = "main") -> str:
-    """kind="main": việc quan trọng (thuật ngữ, dịch, soát, đồng bộ) → LLM_PROVIDER (vd Claude Pro).
-    kind="light": việc phụ (tiêu đề, mô tả, hashtag, chấm điểm) → LLM_LIGHT_PROVIDER (vd codex = ChatGPT Go),
+    """kind="main": việc quan trọng (thuật ngữ, dịch, soát, đồng bộ) → LLM_PROVIDER (mặc định codex = ChatGPT).
+    kind="light": việc phụ (tiêu đề, mô tả, hashtag, chấm điểm) → LLM_LIGHT_PROVIDER (trống = dùng AI chính),
     kind="fast": việc đơn giản → AI chính nhưng model nhanh (LLM_FAST_MODEL, chỉ áp dụng cho Claude Code).
     lỗi hoặc hết hạn mức thì tự chuyển nhà cung cấp dự phòng nếu có."""
     main = os.getenv("LLM_PROVIDER", "anthropic")
@@ -978,6 +982,9 @@ def llm(prompt: str, kind: str = "main") -> str:
     except Exception as e:  # noqa: BLE001
         if main == "claude_code" and _claude_limit_error(str(e)):
             return _codex_after_claude_limit(prompt)
+        if main == "codex" and _codex_limit_error(str(e)) and claude_cli() and os.getenv("LLM_FALLBACK", "1") != "0":
+            print("  ! ChatGPT hết hạn mức — chuyển yêu cầu này sang Claude Code.", flush=True)
+            return _logged_call("claude_code", prompt)
         raise
 
 
