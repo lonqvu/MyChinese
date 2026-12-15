@@ -74,6 +74,12 @@ Chất lượng dịch thấp hơn Claude/GPT một chút; Ollama và các bư�
 | render (ffmpeg) | CPU | — |
 Ép chạy CPU: đặt `DEVICE=cpu` trong `.env`.
 
+## Giọng đọc: VieNeu thay Edge
+Bật **VieNeu** (menu **5**) rồi tải model (menu **8**, ~600MB) → giọng đọc thường và bản đọc trước cho Seed-VC dùng
+VieNeu-TTS v3 Turbo chạy trên máy: không cần mạng, không bị Microsoft chặn (lỗi `ConnectionClosedBeforeAudio`).
+25 giọng VieNeu (Bắc / Trung / Nam) có trong **Thư viện giọng** để nghe thử và chọn cho từng người.
+Chưa bật VieNeu hoặc VieNeu lỗi → tự dùng Edge như cũ. Chỉnh trong `.env`: `TTS_BASE`, `VIENEU_VOICES`, `VIENEU_BACKEND`.
+
 ## Chất lượng âm thanh / hình ảnh
 - Câu đọc được **cắt lặng đầu/cuối** trước khi khớp thời gian → giọng vào đúng lúc, ít phải đọc nhanh (tối đa `MAX_SPEEDUP`, mặc định 1.25x).
 - Mọi câu đưa về **cùng mức to**, có fade 2 đầu, nén đỉnh mềm → không câu to câu nhỏ, không rè.

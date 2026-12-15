@@ -57,6 +57,19 @@ PIPER = {"vi_VN-vais1000-medium": ("Piper VAIS", "Nữ, offline — không cần
          "vi_VN-25hours_single-low": ("Piper 25hours", "Nữ, offline, chất lượng thấp hơn"),
          "vi_VN-vivos-x_low": ("Piper VIVOS", "Offline, chất lượng thấp, rất nhẹ")}
 
+# giọng có sẵn của VieNeu-TTS v3 Turbo (chạy trên máy, 48 kHz, không cần mạng): tên → (miền, giới tính, nổi bật)
+VIENEU = {
+    "Hải Đăng": ("Bắc", "Nam", True), "Ngọc Huyền": ("Bắc", "Nữ", True), "Thiện Minh": ("Bắc", "Nam", True),
+    "Mai Anh": ("Bắc", "Nữ", True), "Trúc Ly": ("Bắc", "Nữ", True), "Adam bựa": ("Bắc", "Nam", True),
+    "Thiền Tâm Đức": ("Bắc", "Nam", True), "Thùy Dung": ("Nam", "Nữ", True), "Quang Sơn": ("Trung", "Nam", True),
+    "Ngọc Trân": ("Trung", "Nữ", True), "Minh Đức": ("Bắc", "Nam", False), "Phạm Tuyên": ("Bắc", "Nam", False),
+    "Xuân Vĩnh": ("Bắc", "Nam", False), "Thanh Bình": ("Bắc", "Nam", False), "Ngọc Linh": ("Bắc", "Nữ", False),
+    "Đoan Trang": ("Bắc", "Nữ", False), "Quỳnh Anh": ("Bắc", "Nữ", False), "Quốc Tuấn": ("Bắc", "Nam", False),
+    "Adam": ("Nam", "Nam", False), "Thái Sơn": ("Nam", "Nam", False), "Thục Đoan": ("Nam", "Nữ", False),
+    "Minh Triết": ("Nam", "Nam", False), "Mỹ Duyên": ("Nam", "Nữ", False), "Đức Trí": ("Nam", "Nam", False),
+    "Kim Thanh": ("Nam", "Nữ", False),
+}
+
 EDGE_RETRY_WAITS = [float(x) for x in os.getenv("EDGE_RETRY_WAITS", "5,15,30,60").split(",")]
 _LOCK = threading.Lock()
 _PIPER: dict = {}
@@ -103,7 +116,13 @@ def edge_multilingual() -> list[dict]:
 def catalog(addons: dict | None = None) -> list[dict]:
     """Toàn bộ giọng, chia nhóm. addons: {"seedvc": bool, "vieneu": bool, "eleven": bool} (do server truyền vào)."""
     addons = addons or {}
+    vn_ok = bool(addons.get("vieneu")) or vieneu_available()
     groups = [
+        {"group": "VieNeu (chạy trên máy, không cần mạng, không bị chặn)", "voices": [
+            {"id": f"vieneu:{k}", "name": k + (" ⭐" if star else ""),
+             "desc": f"{g + ', ' if g else ''}giọng {m}",
+             "ok": vn_ok, "need": "Cần bật VieNeu: menu 5 trong DouyinDub.bat"}
+            for k, (m, g, star) in sorted(VIENEU.items(), key=lambda kv: not kv[1][2])]},
         {"group": "Microsoft (miễn phí, cần mạng)", "voices": [
             {"id": f"edge:{k}", "name": n, "desc": d} for k, (n, d, _) in EDGE_VI.items()]},
         {"group": "Biến thể giọng Microsoft (chỉnh cao độ, tốc độ)", "voices": [
@@ -134,6 +153,7 @@ def known(voice: str) -> bool:
     """Mã giọng hợp lệ để đọc trực tiếp (không cần gọi mạng)."""
     kind, _, name = voice.partition(":")
     return (voice == "google" or (kind == "preset" and name in PRESETS) or (kind == "piper" and name in PIPER)
+            or (kind == "vieneu" and name in VIENEU)
             or (kind == "edge" and re.fullmatch(r"[a-z]{2,3}-[A-Z]{2,4}-\w+Neural", name) is not None))
 
 
@@ -244,6 +264,56 @@ async def edge_one(text: str, voice: str, out: Path, rate_pct: float = 0, pitch_
         return
 
 
+# ---------------------------------------------------------------- VieNeu-TTS (chạy trên máy)
+_VN = {"engine": None, "error": None}
+_VN_LOAD = threading.Lock()
+_VN_RUN = threading.Lock()          # 1 câu / lần trên model (GPU/ONNX không an toàn khi nhiều luồng gọi cùng lúc)
+
+
+def vieneu_available() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("vieneu") is not None
+
+
+def vieneu_engine():
+    """Nạp VieNeu v3 Turbo 1 lần. VIENEU_BACKEND=auto: GPU (PyTorch) nếu có, lỗi thì tự lùi về CPU (ONNX).
+    Lỗi nạp được nhớ lại → các câu sau không thử nạp lại mỗi lần."""
+    if _VN["engine"] is not None:
+        return _VN["engine"]
+    if _VN["error"]:
+        raise RuntimeError(_VN["error"])
+    with _VN_LOAD:
+        if _VN["engine"] is not None:
+            return _VN["engine"]
+        from vieneu import Vieneu
+        backend = (os.getenv("VIENEU_BACKEND") or "auto").lower()
+        tries = [backend] if backend != "auto" else ["auto", "onnx"]
+        last = None
+        for b in tries:
+            try:
+                t0 = time.time()
+                eng = Vieneu(backend=b)
+                eng.infer("Xin chào.", voice="Hải Đăng")            # chạy thử: GPU lỗi thường chỉ lộ ở câu đầu
+                print(f"  VieNeu sẵn sàng ({getattr(eng, 'backend', b)}, {time.time() - t0:.0f}s)", flush=True)
+                _VN["engine"] = eng
+                return eng
+            except Exception as e:  # noqa: BLE001
+                last = f"{type(e).__name__}: {str(e)[:200]}"
+                if b != tries[-1]:
+                    print(f"  ! VieNeu trên GPU lỗi ({last}) → chạy trên CPU", flush=True)
+        _VN["error"] = f"Không nạp được VieNeu ({last})"
+        raise RuntimeError(_VN["error"])
+
+
+def vieneu_tts(text: str, voice: str, out: Path):
+    """Đọc 1 câu bằng giọng có sẵn của VieNeu → file WAV 48 kHz."""
+    import soundfile as sf
+    eng = vieneu_engine()
+    with _VN_RUN:
+        audio = eng.infer(text, voice=voice)
+    sf.write(str(out), audio, getattr(eng, "sample_rate", 48000), format="WAV")
+
+
 def _google(text: str, out: Path):
     """Giọng 'chị Google' — gọi như trang Google Dịch (cách của thư viện gTTS), tối đa 100 ký tự / lượt."""
     import requests
@@ -327,6 +397,13 @@ def synth(voice: str, text: str, out: Path, rate_pct: float = 0, pitch_st: float
         raw = out.with_name(out.name + ".g.mp3")
         try:
             _google(text, raw)
+            _shape(raw, out, rate_pct, pitch_st)
+        finally:
+            raw.unlink(missing_ok=True)
+    elif voice.startswith("vieneu:"):
+        raw = out.with_name(out.name + ".v.wav")
+        try:
+            vieneu_tts(text, voice.split(":", 1)[1], raw)
             _shape(raw, out, rate_pct, pitch_st)
         finally:
             raw.unlink(missing_ok=True)

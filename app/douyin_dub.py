@@ -1487,6 +1487,35 @@ def step_subtitle(wd: Path, force=False):
 MIN_SLOWDOWN = 0.85            # giãn chậm tối đa (đọc chậm hơn 15% vẫn tự nhiên)
 
 
+TTS_BASE = (os.getenv("TTS_BASE") or "auto").lower()   # giọng đọc thường / bản đọc trước cho Seed-VC: auto | vieneu | edge
+# giọng VieNeu luân phiên theo người nói (nam, nữ, nam, nữ…) — đủ nhiều nên không cần đổi cao độ như Edge
+VIENEU_VOICES = [v.strip() for v in (os.getenv("VIENEU_VOICES") or
+                 "Hải Đăng,Ngọc Huyền,Thiện Minh,Mai Anh,Quang Sơn,Trúc Ly,Minh Đức,Thùy Dung").split(",") if v.strip()]
+_BASE_FAIL = {"warned": False}
+
+
+def base_engine() -> str:
+    """auto: có VieNeu (menu 5) và nạp được → VieNeu (chạy trên máy, không bị Microsoft chặn); không → Edge."""
+    if TTS_BASE == "edge" or _BASE_FAIL["warned"]:
+        return "edge"
+    if TTS_BASE == "vieneu" or voices_lib.vieneu_available():
+        return "vieneu"
+    return "edge"
+
+
+def base_tts(text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st: float = 0.0, edge_extra: bool = True):
+    """Giọng đọc thường của người nói spk (VieNeu hoặc Edge). VieNeu hỏng → chuyển hẳn sang Edge cho cả video."""
+    if base_engine() == "vieneu":
+        try:
+            voices_lib.synth(f"vieneu:{VIENEU_VOICES[spk % len(VIENEU_VOICES)]}", text, out, rate_pct, pitch_st)
+            return
+        except Exception as e:  # noqa: BLE001
+            _BASE_FAIL["warned"] = True
+            print(f"  ! VieNeu lỗi ({type(e).__name__}: {str(e)[:200]}) → đọc bằng Edge cho phần còn lại", flush=True)
+    extra = [0, 0, 2, 2, -2, -2, 4, 4][spk % 8] if edge_extra else 0   # Edge chỉ có 2 giọng Việt → thêm cao độ
+    asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, pitch_st + extra))
+
+
 async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
     # ~8Hz mỗi nửa cung ở giọng nói thường; gọi qua cổng chung của voices_lib (giới hạn tần suất, thử lại đồng bộ)
     await voices_lib.edge_one(text, voice, out, rate_pct, int(round(pitch_st * 8)))
@@ -1553,10 +1582,8 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
     spk = resolve_spk(wd, spk)
     if eng == "lib":                                 # giọng chọn trong thư viện giọng (nghe thử trên web)
         voices_lib.synth(lib_voice, text, out, rate_pct, pitch_st)
-    elif eng == "edge":
-        # edge-tts chỉ có 2 giọng Việt → người thứ 3+ phân biệt thêm bằng độ cao giọng
-        extra = [0, 0, 2, 2, -2, -2, 4, 4][spk % 8]
-        asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, pitch_st + extra))
+    elif eng == "edge":                              # giọng thường: VieNeu nếu có, không thì Edge
+        base_tts(text, spk, out, rate_pct, pitch_st)
     elif eng == "piper":
         import wave
         from piper import PiperVoice, SynthesisConfig
@@ -1591,10 +1618,10 @@ def synth(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0, pitch_st:
     elif eng == "vc":
         # đọc bằng giọng TTS thường (giữ đúng thanh điệu tiếng Việt) → Seed-VC đổi âm sắc sang giọng người gốc
         if draft:
-            asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], out, rate_pct, 0.0))
+            base_tts(text, spk, out, rate_pct, 0.0, edge_extra=False)
             return
         base = Path(str(out) + ".base.mp3")
-        asyncio.run(_tts_one(text, VOICES[spk % len(VOICES)], base, rate_pct, 0.0))
+        base_tts(text, spk, base, rate_pct, 0.0, edge_extra=False)
         _seed_vc(base, voice_ref(wd, spk), out)
         base.unlink()
     else:
@@ -2281,6 +2308,11 @@ def step_tts(wd: Path, force=False):
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     t0 = time.time()
     draft = any_vc(wd, rows)
+    if TTS_ENGINE in ("edge", "vc") or draft:
+        print("  giọng đọc thường" + (" (bản đọc trước cho Seed-VC)" if draft else "") + ": "
+              + ("VieNeu, chạy trên máy" if base_engine() == "vieneu"
+                 else "Microsoft Edge" + (" — bật VieNeu (menu 5) để khỏi bị chặn" if TTS_BASE == "auto" else "")),
+              flush=True)
     if draft:
         print("  đọc nháp bằng giọng Edge để khớp thời gian; đổi giọng Seed-VC làm 1 lần ở cuối bước 6b")
     voices = {resolve_spk(wd, r[0]["spk"]): spk_voice(wd, resolve_spk(wd, r[0]["spk"])) for r in rows}

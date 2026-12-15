@@ -507,6 +507,11 @@ def cmd_models(with_seedvc: bool) -> int:
     step("Demucs htdemucs + htdemucs_ft (tách giọng / nhạc nền)", demucs_model)
     step("Piper giọng tiếng Việt", piper_voice)
     step("RapidOCR (dò phụ đề Trung)", ocr_model)
+    if load_config().get("vieneu"):
+        def vieneu_model():
+            from vieneu import Vieneu
+            Vieneu().infer("Xin chào.", voice="Hải Đăng")      # tải model + giọng có sẵn (~600MB), chạy thử 1 câu
+        step("VieNeu-TTS v3 Turbo (giọng đọc tiếng Việt chạy trên máy)", vieneu_model)
     if with_seedvc:
         def seedvc_model():
             ok, out = seedvc_self_test()
