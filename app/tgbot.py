@@ -9,6 +9,8 @@ Lệnh:
   /ds                   → 10 dự án gần nhất
   /xem [số]             → tình trạng 1 dự án + nút thao tác
   /tiep [số]            → chạy tiếp từ bước còn dở
+  Th?m <code>chatgpt</code> v?o cu?i link/l?nh d? d?ng ChatGPT l?m AI ch?nh; b? qua th? n?y th? d?ng AI m?c d?nh.
+  Vd: g?i link k?m ch? chatgpt; <code>/tiep 2 chatgpt</code>; <code>/buoc 2 dich chatgpt</code>.
   /lamlai [số]          → làm lại giọng + video sau khi sửa lời (không dịch lại)
   /buoc [số] dich doc xuat …   → chạy đúng các bước chỉ định
   /sua [số] <câu> <lời mới>    → sửa 1 câu tiếng Việt
@@ -236,7 +238,7 @@ def missing_before(d: Path, steps: list[str]) -> list[str]:
     return out
 
 
-def start_steps(d: Path, steps: list[str], announce: bool = True):
+def start_steps(d: Path, steps: list[str], announce: bool = True, ai: str | None = None):
     if S.active_task(d.name):
         return say("Dự án này đang chạy. Dừng trước rồi chọn lại.")
     miss = missing_before(d, steps)
@@ -245,7 +247,8 @@ def start_steps(d: Path, steps: list[str], announce: bool = True):
         return say(f"Chưa chạy được: cần bước <b>{', '.join(STEP_VI[m] for m in miss)}</b> trước.\n"
                    f"Gõ <code>/buoc {STEP_SHORT[first]}-{STEP_SHORT[steps[-1]]}</code> hoặc /tiep để chạy tiếp từ chỗ dở.")
     _pick.pop(d.name, None)
-    S.rerun(d, "custom", extra=["--steps", ",".join(steps), "--force"])
+    S.rerun(d, "custom", options={"ai": ai} if ai is not None else None,
+            extra=["--steps", ",".join(steps), "--force"])
     if announce:
         say(f"▶️ Chạy {len(steps)} bước: {', '.join(STEP_VI[s] for s in steps)}", [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
 
@@ -318,6 +321,13 @@ def share_notes(before: str, after: str) -> str:
     return (before + " " + after).strip()
 
 
+def extract_ai(text: str) -> tuple[str | None, str]:
+    """Recognize an explicit ChatGPT marker in a Telegram link or caption."""
+    if re.search(r"(?<!\w)chatgpt(?!\w)", text, re.I):
+        return "chatgpt", re.sub(r"(?<!\w)chatgpt(?!\w)", " ", text, flags=re.I).strip(" ,.;-|\n")
+    return None, text
+
+
 def style_from_text(text: str) -> tuple[str | None, str]:
     """'link + văn phong hài genz, nhân vật chính tên Tiểu Quất' → ('hai_genz', 'nhân vật chính tên Tiểu Quất')."""
     low = text.lower()
@@ -333,6 +343,10 @@ def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     last = jobs_sorted()
     o = dict(last[0]["options"]) if last else {}          # dùng lại tuỳ chọn của dự án gần nhất (giọng, chế độ…)
     o.pop("glossary", None)
+    o.pop("ai", None)  # use ChatGPT only when requested in this Telegram message
+    ai, extra_text = extract_ai(extra_text)
+    if ai:
+        o["ai"] = ai
     o["notes"] = ""
     o.pop("text_from", None)                              # nguồn lời không kế thừa: mặc định tự chọn
     if extra_text:
@@ -499,13 +513,14 @@ def on_message(m: dict):
         if vid.get("file_size", 0) > MAX_DOWNLOAD:
             return say("Video lớn hơn 20MB: Telegram không cho bot tải về. Gửi link, hoặc thả video vào giao diện web.")
         name = Path(vid.get("file_name") or "telegram").stem or "telegram"
-        if text and not text.startswith("/"):
-            name = text[:60]
+        ai, caption = extract_ai(text)
+        if caption and not caption.startswith("/"):
+            name = caption[:60]
         d = S.new_job_dir(name)
         src = d / "source.mp4"
         say("Đang tải video về máy…")
         download_tg_file(vid["file_id"], src)
-        _start_from_existing_dir(d, name, str(src))
+        _start_from_existing_dir(d, name, str(src), ai=ai)
         return
     url = URL_RE.search(text)
     if url and not text.startswith("/"):
@@ -536,6 +551,8 @@ def on_message(m: dict):
     arg = args[0] if args and (args[0].isdigit() or (S.JOBS / args[0]).is_dir()) else None
     if arg:
         args = args[1:]
+    ai = "chatgpt" if any(x.lower() == "chatgpt" for x in args) else ""
+    args = [x for x in args if x.lower() != "chatgpt"]
     d = pick_job(arg)
     if not d or not d.exists():
         return say("Không tìm thấy dự án. Gõ /ds để xem danh sách.")
@@ -549,7 +566,7 @@ def on_message(m: dict):
         set_title(d, **({"title": " ".join(args)} if cmd == "/tieude" else {"desc": " ".join(args)}))
         return say("Đã sửa.\n\n" + package_text(d), approval_kb(d))
     if cmd == "/tiep":
-        return _run(d, "continue")
+        return _run(d, "continue", ai=ai)
     if cmd == "/lamlai":
         return _run(d, "rebuild")
     if cmd == "/dung":
@@ -565,7 +582,7 @@ def on_message(m: dict):
         steps = parse_steps(args)
         if not steps:
             return say("Không hiểu tên bước. Gõ /help để xem tên các bước.")
-        return start_steps(d, steps)
+        return start_steps(d, steps, ai=ai)
     if cmd == "/sua":
         if len(args) < 2 or not args[0].isdigit():
             return say("Cú pháp: <code>/sua [dự án] số_câu lời mới</code>, vd <code>/sua 5 Xin chào mọi người</code>")
@@ -578,10 +595,13 @@ def on_message(m: dict):
     say("Không có lệnh này. Gõ /help.")
 
 
-def _start_from_existing_dir(d: Path, name: str, src: str):
+def _start_from_existing_dir(d: Path, name: str, src: str, ai: str | None = None):
     last = [j for j in jobs_sorted() if j["id"] != d.name]
     o = dict(last[0]["options"]) if last else {}
     o.pop("glossary", None)
+    o.pop("ai", None)
+    if ai:
+        o["ai"] = ai
     S.start_new_job(d, name, src, o, is_file=True, run=False)
     k = key(d.name)
     say(f"Đã nhận video: <b>{esc(name)}</b>. Làm thế nào?",
@@ -590,10 +610,10 @@ def _start_from_existing_dir(d: Path, name: str, src: str):
          [btn("🧩 Làm tới bước…", f"untilpick:{k}")]])
 
 
-def _run(d: Path, mode: str):
+def _run(d: Path, mode: str, ai: str | None = None):
     if S.active_task(d.name):
         return say("Dự án này đang chạy rồi.")
-    S.rerun(d, mode)
+    S.rerun(d, mode, options={"ai": ai} if ai is not None else None)
     say({"continue": "▶️ Chạy tiếp", "rebuild": "🔁 Đang làm lại giọng + video"}[mode] + f": {esc(S.job_summary(d)['name'])}",
         [[btn("🔄 Xem tiến độ", f"view:{key(d.name)}")]])
 

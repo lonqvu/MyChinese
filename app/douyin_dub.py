@@ -191,7 +191,7 @@ HAN = re.compile(r"[一-鿿]")
 def step_hardsub(wd: Path, force=False):
     """Dò phụ đề Trung in cứng bằng OCR → hardsub.json {x,y,w,h,W,H} hoặc {} nếu không có."""
     print("[2b] Dò phụ đề Trung in cứng (OCR)")
-    if done(wd, "hardsub.json", force=force):
+    if done(wd, "hardsub.json", "screen_overlay_text.json", force=force):
         return
     try:
         import cv2
@@ -199,6 +199,7 @@ def step_hardsub(wd: Path, force=False):
     except Exception as e:  # noqa: BLE001  — thiếu gói hoặc lỗi DLL onnxruntime trên Windows
         print(f"  ! Bỏ qua dò phụ đề in cứng: không nạp được OCR ({type(e).__name__}: {e})")
         write_json(wd / "hardsub.json", {})
+        write_json(wd / "screen_overlay_text.json", [])
         return
     try:
         region = _detect_hardsub(wd, cv2, RapidOCR)
@@ -223,38 +224,70 @@ def fast_ocr(ocr):
     return ocr
 
 
+def _overlay_events(found: list[tuple], H: int) -> list[dict]:
+    """Stable centered/top on-screen text events, sampled at one frame per second."""
+    groups = []
+    for t, text, x1, y1, x2, y2 in sorted(found):
+        cy = (y1 + y2) / 2
+        if cy >= H * 0.70 or _han_count(text) < 2:
+            continue
+        group = next((g for g in reversed(groups)
+                      if t - g["last"] <= 1.6 and abs(cy - g["cy"]) < H * 0.05
+                      and _same_line(text, g["votes"][-1])), None)
+        if group:
+            group["votes"].append(text)
+            group["last"] = t
+        else:
+            groups.append({"first": t, "last": t, "cy": cy, "votes": [text]})
+    from collections import Counter
+    lines = []
+    for g in groups:
+        if len(g["votes"]) < 2 and _han_count(Counter(g["votes"]).most_common(1)[0][0]) < 3:
+            continue
+        text = Counter(g["votes"]).most_common(1)[0][0]
+        start, end = max(g["first"] - 0.5, 0), g["last"] + 0.5
+        if end - start < 0.8:
+            end = start + 0.8
+        lines.append({"start": round(start, 2), "end": round(end, 2), "zh": text})
+    return lines
+
+
 def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
-    wide = TEXT_FROM == "screen"               # lấy lời từ chữ: dò cả khung hình, chữ lệch giữa vẫn nhận
+    """OCR one frame per second; keep bottom subtitles for masking and save centered text separately."""
+    wide = TEXT_FROM == "screen"
     fdir = wd / "frames"
     fdir.mkdir(exist_ok=True)
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", "fps=1",
         fdir / "%04d.jpg"])
     frames = sorted(fdir.glob("*.jpg"))
     if not frames:
-        print("  → không trích được khung hình nào")
+        print("  Không trích được khung hình để đọc chữ")
+        write_json(wd / "screen_overlay_text.json", [])
         return {}
     ocr = fast_ocr(RapidOCR())
-    found, H, W = [], 0, 0                     # (giây, chữ, x1, y1, x2, y2)
+    found, overlay_found, H, W = [], [], 0, 0
     for k, f in enumerate(frames):
         progress(k / len(frames))
-        # imdecode thay cho imread: imread trên Windows không đọc được đường dẫn có dấu / chữ Trung
         img = cv2.imdecode(np.fromfile(str(f), dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             continue
         H, W = img.shape[:2]
-        y_off = 0 if wide else H // 2              # thường chỉ cần nửa dưới khung hình (vùng phụ đề)
-        result, _ = ocr(img[y_off:])
+        result, _ = ocr(img)
         for box, text, score in (result or []):
-            ys = [p[1] + y_off for p in box]
-            xs = [p[0] for p in box]
-            cx = (min(xs) + max(xs)) / 2
-            if HAN.search(text) and float(score) > 0.7 and min(ys) >= y_off \
-                    and abs(cx - W / 2) < W * (0.35 if wide else 0.2):
-                found.append((k + 0.5, text, min(xs), min(ys), max(xs), max(ys)))
+            if not HAN.search(text) or float(score) <= 0.7:
+                continue
+            ys, xs = [pt[1] for pt in box], [pt[0] for pt in box]
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            row = (k + 0.5, text.strip(), x1, y1, x2, y2)
+            if abs(cx - W / 2) < W * 0.35 and cy < H * 0.70:
+                overlay_found.append(row)
+            if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
+                found.append(row)
+    write_json(wd / "screen_overlay_text.json", _overlay_events(overlay_found, H) if H else [])
     if not found:
-        print(f"  → không thấy phụ đề in cứng (0/{len(frames)} frame có chữ)")
+        print(f"  Không thấy phụ đề Trung lặp lại ({len(frames)} frames checked)")
         return {}
-    # phụ đề nằm cố định ở 1 độ cao → lấy dải có nhiều frame nhất, bỏ chữ lạc chỗ khác (chữ trên túi, áo...)
     cy = np.array([(f[3] + f[5]) / 2 for f in found])
     hh = np.array([f[5] - f[3] for f in found])
     bins = np.round(cy / (H * 0.02))
@@ -263,9 +296,9 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     keep = [f for f, ok in zip(found, np.abs(cy - np.median(cy[near])) < np.median(hh[near]) * 0.6) if ok]
     frames_with_text = len({f[0] for f in keep})
     if frames_with_text < len(frames) * 0.2:
-        print(f"  → không thấy phụ đề in cứng ({frames_with_text}/{len(frames)} frame có chữ)")
+        print(f"  Không thấy phụ đề Trung lặp lại ({frames_with_text}/{len(frames)} frames)")
         return {}
-    texts = []                                  # chữ phụ đề gốc theo thời gian → AI dịch dùng để sửa lỗi nghe nhầm
+    texts = []
     for t, text, *_ in sorted(keep):
         if texts and texts[-1]["zh"] == text and t - texts[-1]["end"] <= 1.5:
             texts[-1]["end"] = t + 0.5
@@ -276,8 +309,7 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     pad = int(H * 0.015)
     y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
     y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
-    print(f"  → có phụ đề ở {frames_with_text}/{len(frames)} frame, vùng y={y1}..{y2} / {H}px, "
-          f"bỏ {len(found) - len(keep)} chữ nằm ngoài dòng phụ đề")
+    print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, y={y1}..{y2}/{H}px")
     return {"x": 0, "y": y1, "w": W, "h": y2 - y1, "W": W, "H": H}
 
 
@@ -393,51 +425,88 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
     return out
 
 
+def _merge_screen_lines(primary: list[dict], extras: list[dict]) -> list[dict]:
+    out = list(primary)
+    for line in extras:
+        duplicate = any(_same_line(line["zh"], old["zh"])
+                        and line["start"] <= old["end"] + 0.8
+                        and old["start"] <= line["end"] + 0.8 for old in out)
+        if not duplicate:
+            out.append(dict(line))
+    return sorted(out, key=lambda x: (x["start"], x["end"]))
+
+
+def _add_overlay_segments(segs: list[dict], lines: list[dict]) -> int:
+    """Append independent screen titles to ASR segments; deduplicate matching text."""
+    added = 0
+    next_id = max((int(s.get("id", -1)) for s in segs), default=-1) + 1
+    for line in lines:
+        duplicate = any(_same_line(line["zh"], s.get("zh", "")) and
+                        line["start"] <= s["end"] + 0.5 and s["start"] <= line["end"] + 0.5
+                        for s in segs)
+        if duplicate:
+            continue
+        start, end, text = line["start"], line["end"], line["zh"]
+        segs.append({"id": next_id, "start": start, "end": end, "spk": 0, "zh": text,
+                     "from_screen": True, "overlay_text": True,
+                     "clauses": [whole_clause(text, start, end)]})
+        next_id += 1
+        added += 1
+    segs.sort(key=lambda s: (s["start"], s["end"]))
+    return added
+
+
 def step_screen(wd: Path, force=False):
-    """Chọn nguồn lời thoại: giọng nói (FunASR) hay chữ Trung in trên video.
-    auto: video gần như không có lời nói mà có nhiều chữ → tự chuyển sang lấy lời từ chữ."""
-    print("[3e] Chọn nguồn lời thoại (giọng nói / chữ trên video)")
-    if done(wd, "text_source.json", force=force):
-        print(f"  nguồn lời: {'chữ trên video' if screen_mode(wd) else 'giọng nói'}")
+    """Use speech when present, supplementing it with independent OCR title cards."""
+    print("[3e] Chọn nguồn lời: giọng nói hoặc chữ trên video")
+    source_state = read_json(wd / "text_source.json", {}) if (wd / "text_source.json").exists() else {}
+    if source_state.get("hybrid_ocr") and done(wd, "text_source.json", force=force):
+        print(f"  Nguồn lời: {'chữ trên video' if screen_mode(wd) else 'giọng nói'}")
         return
     _SCREEN.pop(str(wd), None)
     region = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
-    if TEXT_FROM == "speech":
-        write_json(wd / "text_source.json", {"source": "speech"})
-        print("  nguồn lời: giọng nói (đã chọn)")
-        return
+    overlays = read_json(wd / "screen_overlay_text.json") if (wd / "screen_overlay_text.json").exists() else []
     segs = read_json(wd / "segments.zh.json") if (wd / "segments.zh.json").exists() else []
+    if TEXT_FROM == "speech":
+        write_json(wd / "text_source.json", {"source": "speech", "hybrid_ocr": True})
+        print("  Nguồn lời: giọng nói (đã chọn)")
+        return
     if TEXT_FROM == "auto":
         asr_chars = sum(_han_count(s["zh"]) for s in segs)
         ocr = read_json(wd / "hardsub_text.json") if (wd / "hardsub_text.json").exists() else []
         ocr_chars = sum(_han_count(t["zh"]) for t in {t["zh"]: t for t in ocr}.values())
-        if not region or asr_chars >= max(8, 0.35 * ocr_chars):
-            if not segs:
-                raise RuntimeError("Video không có lời nói, cũng không thấy chữ Trung in trên video — không có gì để dịch.")
-            write_json(wd / "text_source.json", {"source": "speech"})
-            print(f"  nguồn lời: giọng nói ({asr_chars} chữ nghe được"
-                  + (f", {ocr_chars} chữ trên video" if region else "") + ")")
+        ocr_chars += sum(_han_count(t["zh"]) for t in overlays)
+        if segs and (not region and not overlays or asr_chars >= max(8, 0.35 * ocr_chars)):
+            added = _add_overlay_segments(segs, overlays)
+            if added:
+                write_json(wd / "segments.zh.json", segs)
+                print(f"  Bổ sung {added} dòng chữ riêng trên hình")
+            write_json(wd / "text_source.json", {"source": "speech", "overlay_lines": added, "hybrid_ocr": True})
+            print(f"  Nguồn lời: giọng nói ({asr_chars} ký tự nhận dạng)")
             return
-        print(f"  gần như không có lời nói ({asr_chars} chữ nghe được) nhưng có {ocr_chars} chữ trên video "
-              "→ chuyển sang lấy lời từ chữ trên video")
-    if not region:
-        raise RuntimeError("Không thấy chữ Trung in trên video để lấy lời. Video có chữ ở chỗ lạ (sát mép, chữ nghệ thuật)? "
-                           "Chọn \"Lấy lời từ: Giọng nói\" nếu video có người nói.")
-    t0 = time.time()
-    lines = screen_lines(wd, region)
+        if not segs and not region and not overlays:
+            raise RuntimeError("Không tìm thấy lời nói hoặc chữ đọc được trên video.")
+        if not region and not overlays and segs:
+            write_json(wd / "text_source.json", {"source": "speech", "hybrid_ocr": True})
+            return
+        print(f"  Nhận dạng được ít lời ({asr_chars} ký tự); chuyển sang chữ trên video")
+    primary = screen_lines(wd, region) if region else []
+    lines = _merge_screen_lines(primary, overlays)
     if not lines:
-        raise RuntimeError("Đọc lại dải chữ trên video không ra câu nào — không có gì để dịch.")
-    write_json(wd / "hardsub_text.json", lines)       # mốc chữ chính xác hơn → vùng che chữ Trung bật/tắt sát hơn
-    segs = [{"id": i, "start": l["start"], "end": l["end"], "spk": 0, "zh": l["zh"], "from_screen": True,
-             "clauses": [whole_clause(l["zh"], l["start"], l["end"])]} for i, l in enumerate(lines)]
+        raise RuntimeError("Không có lời Trung hoặc chữ trên video đọc được.")
+    write_json(wd / "hardsub_text.json", primary)
+    segs = [{"id": i, "start": line["start"], "end": line["end"], "spk": 0,
+             "zh": line["zh"], "from_screen": True,
+             "clauses": [whole_clause(line["zh"], line["start"], line["end"])]}
+            for i, line in enumerate(lines)]
     write_json(wd / "segments.zh.json", segs)
-    if not (wd / "audio/no_vocals.wav").exists():   # không tách giọng: nhạc nền = nguyên tiếng gốc (để lồng tiếng nếu chọn)
+    if not (wd / "audio/no_vocals.wav").exists():
         (wd / "audio").mkdir(exist_ok=True)
         sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vn", "-ac", "2", "-ar", SR,
             wd / "audio/no_vocals.wav"])
-    write_json(wd / "text_source.json", {"source": "screen", "lines": len(segs)})
+    write_json(wd / "text_source.json", {"source": "screen", "lines": len(segs), "hybrid_ocr": True})
     _SCREEN[str(wd)] = True
-    print(f"  → {len(segs)} câu từ chữ trên video ({SCREEN_FPS:g} khung/giây, {time.time() - t0:.0f}s)")
+    print(f"  Nguồn lời: chữ trên video ({len(segs)} dòng)")
 
 
 def cover_filter(wd: Path, style: str) -> str:
@@ -542,7 +611,41 @@ def step_asr(wd: Path, force=False):
                       punc_model=paths["ct-punc"], spk_model=paths["cam++"], check_latest=False)
     print(f"  Nạp model xong sau {time.time() - t0:.0f}s. Đang nhận dạng trên {DEVICE.upper()}"
           + (" (CPU sẽ chậm hơn GPU nhiều lần)" if DEVICE == "cpu" else "") + "…", flush=True)
-    res = model.generate(input=str(wd / "audio/vocals_16k.wav"), batch_size_s=300)
+    audio_path = str(wd / "audio/vocals_16k.wav")
+    try:
+        res = model.generate(input=audio_path, batch_size_s=300)
+    except RuntimeError as e:
+        if not re.search(r"out of memory|cuda.*memory|memory.*alloc", str(e), re.I):
+            raise
+        # Video dài có thể làm lô 300 giây vượt VRAM. Thử lô nhỏ hơn trước;
+        # nếu card vẫn không đủ, giải phóng model GPU và nhận dạng bằng CPU.
+        import gc
+        try:
+            import torch
+        except ImportError:
+            torch = None
+        recovered = False
+        for batch_s in (60, 20, 5):
+            print(f"  GPU thiếu bộ nhớ; thử lại với lô {batch_s} giây…", flush=True)
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            try:
+                res = model.generate(input=audio_path, batch_size_s=batch_s)
+                recovered = True
+                break
+            except RuntimeError as retry_error:
+                if not re.search(r"out of memory|cuda.*memory|memory.*alloc", str(retry_error), re.I):
+                    raise
+        if not recovered:
+            print("  GPU vẫn thiếu bộ nhớ; chuyển nhận dạng sang CPU (có thể chậm hơn)…", flush=True)
+            del model
+            gc.collect()
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            model = AutoModel(model=paths["paraformer-zh"], vad_model=paths["fsmn-vad"], device="cpu",
+                              disable_update=True, punc_model=paths["ct-punc"], spk_model=paths["cam++"],
+                              check_latest=False)
+            res = model.generate(input=audio_path, batch_size_s=20)
     info = res[0].get("sentence_info") if res else None
     if not info:
         if TEXT_FROM == "auto":                  # video không có lời nói → bước sau thử lấy lời từ chữ trên video
@@ -693,11 +796,11 @@ def _llm_claude_code(prompt: str, model: str | None = None) -> str:
         r = go([])
     out = (r.stdout or "").strip()
     if r.returncode != 0 or not out:
-        msg = (r.stderr or out or "").strip()[-400:]
+        msg = "\n".join(x for x in (r.stderr or "", out) if x).strip()[-800:]
         if re.search(r"/login|not logged in|invalid api key|please run", msg, re.I):
             raise RuntimeError(f"Claude Code chưa đăng nhập. Mở PowerShell, gõ: claude  rồi /login. Chi tiết: {msg}")
-        if re.search(r"usage limit|rate limit|limit reached", msg, re.I):
-            raise RuntimeError("Đã hết hạn mức của gói Claude trong lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp.")
+        if _claude_limit_error(msg):
+            raise RuntimeError("Đã hết hạn mức Claude Code (có thể là giới hạn tuần).")
         raise RuntimeError(f"Claude Code lỗi: {msg}")
     return out
 
@@ -764,19 +867,40 @@ def _call(provider: str, prompt: str) -> str:
     return r.content[0].text
 
 
+def _claude_limit_error(message: str) -> bool:
+    """Nhận diện cả thông báo giới hạn tuần của Claude Code và các biến thể rate limit."""
+    return bool(re.search(
+        r"usage limit|rate limit|limit reached|weekly.{0,40}limit|limit.{0,40}weekly|"
+        r"you['’]?ve hit.{0,40}limit|resets?\s+[a-z]{3,}|hết hạn mức|giới hạn tuần|"
+        r"đã hết.{0,20}hạn mức",
+        message, re.I))
+
+
 LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "")   # vd haiku: viết lại câu cho vừa thời gian nhanh hơn (mặc định tắt: câu này là lời lồng tiếng cuối)
+
+
+def _codex_after_claude_limit(prompt: str) -> str:
+    print("  ! Claude Code hết hạn mức — chuyển yêu cầu này sang Codex/ChatGPT.", flush=True)
+    try:
+        return _logged_call("codex", prompt)
+    except Exception as fallback_error:  # noqa: BLE001
+        raise RuntimeError(
+            f"Claude Code đã hết hạn mức; chuyển sang ChatGPT/Codex nhưng cũng thất bại: {fallback_error}"
+        ) from fallback_error
 
 
 def llm(prompt: str, kind: str = "main") -> str:
     """kind="main": việc quan trọng (thuật ngữ, dịch, soát, đồng bộ) → LLM_PROVIDER (vd Claude Pro).
     kind="light": việc phụ (tiêu đề, mô tả, hashtag, chấm điểm) → LLM_LIGHT_PROVIDER (vd codex = ChatGPT Go),
     kind="fast": việc đơn giản → AI chính nhưng model nhanh (LLM_FAST_MODEL, chỉ áp dụng cho Claude Code).
-    lỗi hoặc hết hạn mức thì tự chuyển sang AI chính."""
+    lỗi hoặc hết hạn mức thì tự chuyển nhà cung cấp dự phòng nếu có."""
     main = os.getenv("LLM_PROVIDER", "anthropic")
     if kind == "fast" and main == "claude_code" and LLM_FAST_MODEL:
         try:
             return _logged_call(main, prompt, model=LLM_FAST_MODEL)
         except Exception as e:  # noqa: BLE001
+            if _claude_limit_error(str(e)):
+                return _codex_after_claude_limit(prompt)
             print(f"  ! Model nhanh ({LLM_FAST_MODEL}) lỗi: {str(e)[:160]} — dùng model thường", flush=True)
     light = os.getenv("LLM_LIGHT_PROVIDER", "")
     if kind == "light" and light and light != main:
@@ -784,7 +908,12 @@ def llm(prompt: str, kind: str = "main") -> str:
             return _logged_call(light, prompt)
         except Exception as e:  # noqa: BLE001
             print(f"  ! AI phụ ({light}) lỗi: {e} — chuyển sang AI chính ({main})", flush=True)
-    return _logged_call(main, prompt)
+    try:
+        return _logged_call(main, prompt)
+    except Exception as e:  # noqa: BLE001
+        if main == "claude_code" and _claude_limit_error(str(e)):
+            return _codex_after_claude_limit(prompt)
+        raise
 
 
 def _logged_call(provider: str, prompt: str, model: str | None = None) -> str:
@@ -924,6 +1053,7 @@ def step_prosody(wd: Path, force=False, emotion=True):
         x = x.mean(axis=1)
     (wd / "tts").mkdir(exist_ok=True)
     feats, t0 = {}, time.time()
+    segs = [s for s in segs if not s.get("overlay_text")]
     for n_, s in enumerate(segs):
         progress(0.7 * n_ / max(len(segs), 1))
         clip = x[int(s["start"] * sr):int(s["end"] * sr)]
@@ -1229,9 +1359,11 @@ def step_translate(wd: Path, review: bool = True, force=False):
     print(f"  → {len(segs)} câu / {sum(len(s['vi_parts']) for s in segs)} vế, lượt soát đã sửa {changed} câu")
 
 
-def iter_parts(segs):
+def iter_parts(segs, include_overlays: bool = True):
     """Duyệt (câu, vế gốc, câu dịch của vế) theo thứ tự thời gian."""
     for s in segs:
+        if s.get("overlay_text") and not include_overlays:
+            continue
         if not s.get("vi"):
             continue
         parts = s.get("vi_parts") or [s["vi"]]
@@ -1255,18 +1387,29 @@ def srt_time(t: float) -> str:
 
 
 def step_subtitle(wd: Path, force=False):
-    """Phụ đề theo từng vế → dòng ngắn, hiện đúng lúc người gốc nói vế đó."""
-    print("[5] Xuất phụ đề vi.srt")
+    """Create subtitles from ASR speech timing plus independently timed screen text."""
+    print("[5] Xuất phụ đề tiếng Việt")
     if done(wd, "vi.srt", force=force):
         return
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
-    lines = []
+    lines, corrected = [], 0
     for n, (s, j, c, p) in enumerate(rows, 1):
-        end = max(c["end"], c["speech_end"])
+        start, end = c["start"], max(c["end"], c["speech_end"])
+        if not s.get("from_screen") and not s.get("overlay_text") and not screen_mode(wd):
+            bounds = audio_speech_bounds(wd, c["start"], end)
+            if bounds:
+                vstart, vend = bounds
+                if vstart > start + 0.25 or end > vend + 0.65:
+                    corrected += 1
+                start, end = vstart, max(vend, vstart + 0.8)
         if n < len(rows):
             end = min(end, rows[n][2]["start"])
-        lines += [str(n), f"{srt_time(c['start'])} --> {srt_time(end)}", p, ""]
+        if end <= start:
+            end = start + 0.5
+        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", p, ""]
     (wd / "vi.srt").write_text("\n".join(lines), encoding="utf-8")
+    if corrected:
+        print(f"  Dùng hoạt động giọng nói để sửa mốc thời gian {corrected} phụ đề")
 
 
 # ---------------------------------------------------------------- [6] tts
@@ -1662,7 +1805,7 @@ def step_voices(wd: Path, force=False, min_total=6.0, max_total=12.0):
     if screen_mode(wd):
         print("  bỏ qua — lời lấy từ chữ trên video, không có giọng người để lấy mẫu (đọc bằng giọng thư viện)")
         return
-    segs = read_json(wd / "segments.zh.json")
+    segs = [s for s in read_json(wd / "segments.zh.json") if not s.get("overlay_text")]
     x, sr = sf.read(wd / "audio/vocals.wav", dtype="float32")
     if x.ndim > 1:
         x = x.mean(axis=1)
@@ -1740,6 +1883,38 @@ def speech_span(wav: Path) -> tuple[float, float]:
 
 
 _VOCALS = {}
+
+
+def audio_speech_bounds(wd: Path, start: float, end: float) -> tuple[float, float] | None:
+    """Estimate voiced bounds inside an ASR clause to prevent captions spanning silence."""
+    p = wd / "audio/vocals.wav"
+    if not p.exists() or end - start < 0.15 or end - start > 30:
+        return None
+    key = str(wd)
+    if key not in _VOCALS:
+        x, sr = sf.read(p, dtype="float32")
+        _VOCALS[key] = (x.mean(axis=1) if x.ndim > 1 else x, sr)
+    x, sr = _VOCALS[key]
+    a, b = max(0, int(start * sr)), min(len(x), int(end * sr))
+    seg = x[a:b]
+    n = max(1, int(0.02 * sr))
+    count = len(seg) // n
+    if count < 4:
+        return None
+    rms = np.sqrt(np.mean(seg[:count * n].reshape(-1, n) ** 2, axis=1))
+    db = 20 * np.log10(rms + 1e-9)
+    peak = float(db.max())
+    if peak < -48:
+        return None
+    active = np.where(db > max(peak - 18, -46))[0]
+    if len(active) < 3:
+        return None
+    cuts = np.where(np.diff(active) > 10)[0] + 1
+    groups = [g for g in np.split(active, cuts) if len(g) >= 3]
+    if not groups:
+        return None
+    first, last = int(groups[0][0]), int(groups[-1][-1]) + 1
+    return max(0.0, start + first * 0.02 - 0.08), min(end, start + last * 0.02 + 0.16)
 
 
 def real_speech_end(wd: Path, c: dict) -> float:
@@ -1936,7 +2111,7 @@ def finalize_voices(wd: Path, span: tuple[float, float] = (0.0, 1.0)) -> int:
     ks = [k for k, m in enumerate(manifest) if m.get("draft")]
     if not ks:
         return 0
-    rows = list(iter_parts(read_json(wd / "segments.vi.json")))
+    rows = list(iter_parts(read_json(wd / "segments.vi.json"), include_overlays=False))
     if len(rows) != len(manifest):
         raise RuntimeError("segments.vi.json và tts/manifest.json lệch số vế — chạy lại bước tts")
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
@@ -1991,7 +2166,7 @@ def step_tts(wd: Path, force=False):
     if done(wd, "tts/manifest.json", force=force):
         return
     (wd / "tts").mkdir(exist_ok=True)
-    rows = list(iter_parts(read_json(wd / "segments.vi.json")))
+    rows = list(iter_parts(read_json(wd / "segments.vi.json"), include_overlays=False))
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     t0 = time.time()
     draft = any_vc(wd, rows)
@@ -2057,11 +2232,11 @@ def step_sync(wd: Path, force=False):
     total, pros = duration(wd / "input.mp4"), load_prosody(wd)
     manifest = read_json(wd / "tts/manifest.json")
     history = []
-    draft = any_vc(wd, list(iter_parts(read_json(wd / "segments.vi.json"))))
+    draft = any_vc(wd, list(iter_parts(read_json(wd / "segments.vi.json"), include_overlays=False)))
     hi = 0.3 if draft else 1.0                               # vc: 30% đầu là khớp thời gian (nhanh), 70% là đổi giọng
     for rnd in range(1, SYNC_ROUNDS + 1):
         segs = read_json(wd / "segments.vi.json")
-        rows = list(iter_parts(segs))
+        rows = list(iter_parts(segs, include_overlays=False))
         if len(rows) != len(manifest):                       # dữ liệu đổi từ ngoài → đọc lại toàn bộ
             done_ = tts_parts(wd, rows, list(range(len(rows))), pros, total, report=False, draft=draft)
             manifest = [done_[k] for k in range(len(rows))]
@@ -2082,7 +2257,7 @@ def step_sync(wd: Path, force=False):
         for k, text in new.items():
             s, j, c, _ = rows[k]
             _apply_text(trial, s["id"], j, text)
-        res = tts_parts(wd, list(iter_parts(trial)), list(new), pros, total, report=False, draft=draft,
+        res = tts_parts(wd, list(iter_parts(trial, include_overlays=False)), list(new), pros, total, report=False, draft=draft,
                         keep=manifest)
         for k, m in res.items():
             if m.get("tts_error"):                           # đọc lỗi → giữ cả chữ lẫn âm thanh cũ (luôn khớp nhau)
@@ -2313,6 +2488,7 @@ def main():
     p.add_argument("--burn-subs", action="store_true", help="in cứng phụ đề Việt vào video")
     p.add_argument("--cookies-from-browser", help="vd: firefox — lấy cookie từ trình duyệt cho yt-dlp")
     p.add_argument("--cookies", help="file cookies.txt (Netscape) hoặc chuỗi cookie — dùng khi tải Douyin")
+    p.add_argument("--ai", choices=["chatgpt"], help="dùng ChatGPT/Codex làm AI chính cho lần chạy này; mặc định dùng cấu hình trong Cài đặt")
     p.add_argument("--only", choices=STEPS, help="chỉ chạy 1 bước (để test từng phần)")
     p.add_argument("--steps", help="chạy các bước chỉ định, cách nhau dấu phẩy, vd: tts,sync,render")
     p.add_argument("--until", choices=STEPS, help="chạy từ đầu tới bước này rồi dừng (vd: translate để xem bản dịch trước)")
@@ -2335,6 +2511,8 @@ def main():
     p.add_argument("--voice", help="giọng chung cho cả video, mã trong voices_lib (vd preset:be-gai, google, "
                                    "edge:vi-VN-HoaiMyNeural). Giọng riêng từng người: speakers.json → \"tts\"")
     a = p.parse_args()
+    if a.ai == "chatgpt":
+        os.environ["LLM_PROVIDER"] = "codex"
     global TTS_ENGINE, DEFAULT_VOICE, SINGLE_SPEAKER, TEXT_FROM
     TTS_ENGINE = a.tts
     TEXT_FROM = a.text_from
