@@ -362,7 +362,14 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
     if step in ("1", "ingest"):                    # lỗi tải video xét riêng (kẻo "HTTP Error 401" bị hiểu là API key Claude)
         return explain_ingest(text)
     rules = [
-        (r"ANTHROPIC_API_KEY|authentication_error|401", "API key của Claude chưa đúng. Vào Cài đặt để kiểm tra."),
+        (r"Codex chưa đăng nhập", "ChatGPT (Codex) chưa đăng nhập. Mở PowerShell, gõ codex login, chọn Sign in with ChatGPT, rồi bấm Chạy tiếp."),
+        (r"ChatGPT/Codex nhưng cũng thất bại",
+         "Claude hết hạn mức và ChatGPT cũng không dùng được. Xem Chi tiết lỗi, đợi hạn mức làm mới rồi bấm Chạy tiếp."),
+        (r"Hết hạn mức ChatGPT",
+         "Đã hết hạn mức ChatGPT lúc này. Đợi hạn mức làm mới (hoặc chọn AI khác ở Cài đặt) rồi bấm Chạy tiếp."),
+        (r"Chưa cài Codex CLI", "Chưa cài Codex CLI (ChatGPT). Cài ở mục Thành phần rồi gõ codex login."),
+        (r"ChatGPT \(Codex\) không trả lời", "ChatGPT không trả lời kịp (mạng chậm hoặc máy chủ quá tải). Bấm Chạy tiếp để thử lại."),
+        (r"ANTHROPIC_API_KEY|authentication_error|\b401\b", "API key của Claude chưa đúng. Vào Cài đặt để kiểm tra."),
         (r"OPENAI_API_KEY|Incorrect API key", "API key của OpenAI chưa đúng. Vào Cài đặt để kiểm tra."),
         (r"ELEVENLABS|xi-api-key", "Không gọi được ElevenLabs. Kiểm tra API key trong Cài đặt."),
         (r"CUDA out of memory|OutOfMemoryError", "GPU hết bộ nhớ. Đóng bớt ứng dụng dùng GPU rồi chạy lại."),
@@ -370,7 +377,7 @@ def explain_error(lines: list[str], step: str | None = None) -> str:
         (r"No such filter: 'subtitles'|subtitles", "ffmpeg trên máy không in được phụ đề. Cài lại ffmpeg bản đầy đủ."),
         (r"Connection refused.*11434|ollama", "Không kết nối được Ollama. Mở ứng dụng Ollama rồi chạy lại."),
         (r"Claude Code chưa đăng nhập", "Claude Code chưa đăng nhập. Mở PowerShell, gõ claude rồi /login bằng tài khoản Claude."),
-        (r"hết hạn mức của gói Claude", "Đã hết hạn mức gói Claude lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp."),
+        (r"hết hạn mức (của gói )?Claude", "Đã hết hạn mức gói Claude lúc này. Đợi hạn mức làm mới rồi bấm Chạy tiếp."),
         (r"Chưa cài Claude Code", "Chưa cài Claude Code. Cài ở mục Thành phần."),
         (r"fbgemm\.dll|nvrtc|jiterator|vec_t_output|no kernel image",
          "Seed-VC (đổi giọng) không chạy được với torch/card hiện tại. Tắt app, chạy SuaSeedVC.bat, xong bấm Chạy tiếp."),
@@ -965,7 +972,8 @@ def _cc_loop():
                     _cc_check()
                     _CC["verified"] = True
             if (e.get("LLM_PROVIDER") or "") == "codex" and ins.codex_path():
-                if time.time() - _CX["checked"] > (1800 if _CX["state"][0] else 120):
+                # mỗi lần kiểm tra là 1 lượt gọi ChatGPT thật → thưa thôi: ổn thì 6 giờ/lần, lỗi thì 5 phút/lần
+                if time.time() - _CX["checked"] > (6 * 3600 if _CX["state"][0] else 300):
                     _cx_check()
         except Exception as err:  # noqa: BLE001
             print(f"[claude-check] {err}")
@@ -1038,9 +1046,13 @@ _CC = {"checked": 0, "state": (False, "")}
 _CX = {"checked": 0, "state": (False, ""), "running": False}    # ChatGPT qua Codex CLI
 
 
-def _cx_check():
-    """Thử gọi ChatGPT qua Codex 1 lần (có thể mất tới 3 phút) — chạy nền, /api/status chỉ đọc kết quả."""
+def _cx_check(wait: bool = False):
+    """Thử gọi ChatGPT qua Codex 1 lần (có thể mất tới 3 phút) — chạy nền, /api/status chỉ đọc kết quả.
+    wait=True (bấm Kiểm tra): đang có lượt kiểm tra khác chạy → chờ lấy kết quả của lượt đó."""
     if _CX["running"]:
+        t0 = time.time()
+        while wait and _CX["running"] and time.time() - t0 < 200:
+            time.sleep(0.5)
         return
     _CX["running"] = True
     try:
@@ -1057,7 +1069,7 @@ def llm_state(e: dict, fresh: bool = False) -> dict:
         if not ins.codex_path():
             return {"provider": prov, "ready": False, "hint": "Cài Codex CLI ở mục Thành phần, rồi gõ codex login"}
         if fresh:
-            _cx_check()
+            _cx_check(wait=True)
         if not _CX["checked"]:
             return {"provider": prov, "ready": False, "checking": True, "hint": "Đang kiểm tra ChatGPT (Codex)…"}
         ok, hint = _CX["state"]
@@ -1130,7 +1142,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK"]
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
