@@ -1487,25 +1487,9 @@ def step_subtitle(wd: Path, force=False):
 MIN_SLOWDOWN = 0.85            # giãn chậm tối đa (đọc chậm hơn 15% vẫn tự nhiên)
 
 
-EDGE_RETRY_WAITS = [float(x) for x in os.getenv("EDGE_RETRY_WAITS", "5,15,30,60").split(",")]
-
-
 async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st: float = 0.0):
-    import edge_tts
-    pitch_hz = int(round(pitch_st * 8))           # ~8Hz mỗi semitone ở giọng nói thường
-    import random
-    waits = EDGE_RETRY_WAITS
-    for attempt in range(len(waits) + 1):          # Microsoft hay chặn tạm khi gọi dồn (lỗi 1006) → chờ lâu dần rồi thử lại
-        try:
-            await edge_tts.Communicate(text, voice, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz").save(str(out))
-            return
-        except Exception as e:  # noqa: BLE001
-            if attempt == len(waits):
-                raise
-            w = waits[attempt] * random.uniform(0.8, 1.2)
-            print(f"  ! Edge TTS từ chối ({type(e).__name__}) → chờ {w:.0f}s rồi thử lại "
-                  f"(lần {attempt + 1}/{len(waits)})", flush=True)
-            await asyncio.sleep(w)
+    # ~8Hz mỗi nửa cung ở giọng nói thường; gọi qua cổng chung của voices_lib (giới hạn tần suất, thử lại đồng bộ)
+    await voices_lib.edge_one(text, voice, out, rate_pct, int(round(pitch_st * 8)))
 
 
 # ---------------------------------------------------------------- giọng theo từng người nói

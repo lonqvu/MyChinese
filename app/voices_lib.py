@@ -152,19 +152,96 @@ def _shape(src: Path, out: Path, rate_pct: float, pitch_st: float):
     _ff(["-i", src, "-af", ",".join(f) or "anull", "-f", "wav", out])
 
 
+class _EdgeGate:
+    """Cổng chung cho MỌI lượt gọi Edge TTS trong tiến trình (các luồng đọc song song, nghe thử giọng).
+    Microsoft cắt kết nối (ConnectionClosedBeforeAudio, mã 1006) khi bị gọi dồn liên tục. Nếu mỗi luồng tự
+    chờ rồi thử lại riêng thì các luồng khác vẫn gọi tiếp → càng bị chặn. Ở đây:
+      • các lượt gọi cách nhau ≥ EDGE_MIN_GAP giây;
+      • bị từ chối → CẢ tiến trình tạm dừng, và giảm số lượt gọi cùng lúc (tối thiểu 1);
+      • gọi ổn liền EDGE_RECOVER lượt → tăng dần lại, tối đa EDGE_MAX_PARALLEL."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.max = max(1, int(os.getenv("EDGE_MAX_PARALLEL") or "3"))
+        self.limit = self.max
+        self.active = 0
+        self.gap = float(os.getenv("EDGE_MIN_GAP") or "0.3")
+        self.recover = max(1, int(os.getenv("EDGE_RECOVER") or "20"))
+        self.next_start = 0.0
+        self.pause_until = 0.0
+        self.ok_streak = 0
+
+    async def acquire(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                if self.active < self.limit and now >= max(self.next_start, self.pause_until):
+                    self.active += 1
+                    self.next_start = now + self.gap
+                    return
+                wait = max(self.next_start, self.pause_until) - now
+            await asyncio.sleep(min(max(wait, 0.05), 1.0))
+
+    def release(self, ok: bool, pause: float = 0.0) -> str:
+        with self.lock:
+            self.active -= 1
+            if ok:
+                self.ok_streak += 1
+                if self.limit < self.max and self.ok_streak >= self.recover:
+                    self.limit += 1
+                    self.ok_streak = 0
+                    return f"Edge TTS ổn định lại → đọc {self.limit} câu cùng lúc"
+                return ""
+            self.ok_streak = 0
+            self.pause_until = max(self.pause_until, time.monotonic() + pause)
+            if self.limit > 1:
+                self.limit -= 1
+                return f"giảm xuống {self.limit} câu cùng lúc"
+            return ""
+
+
+EDGE_GATE = _EdgeGate()
+
+
+def _edge_reason(e: Exception) -> str:
+    code = getattr(e, "close_code", None)
+    name = type(e).__name__
+    if name == "ConnectionClosedBeforeAudio":
+        return f"Microsoft cắt kết nối trước khi gửi âm thanh{f', mã {code}' if code else ''} — đang bị giới hạn tần suất"
+    if name == "IncompleteAudio":
+        return "Microsoft cắt kết nối giữa chừng, âm thanh bị thiếu"
+    return f"{name}: {str(e)[:120]}"
+
+
 async def edge_one(text: str, voice: str, out: Path, rate_pct: float = 0, pitch_hz: float = 0):
+    """Đọc 1 câu bằng Edge TTS qua cổng chung, tự thử lại khi bị Microsoft giới hạn tần suất.
+    Chỉ ghi `out` khi đọc trọn vẹn (âm thanh thiếu không bao giờ lọt vào video)."""
     import edge_tts
-    for attempt in range(len(EDGE_RETRY_WAITS) + 1):   # Microsoft chặn tạm khi gọi dồn (lỗi 1006) → chờ lâu dần
+    kw = {"rate": f"{int(round(rate_pct)):+d}%", "pitch": f"{int(round(pitch_hz)):+d}Hz"}
+    tmp = Path(str(out) + ".part")
+    for attempt in range(len(EDGE_RETRY_WAITS) + 1):
+        await EDGE_GATE.acquire()
         try:
-            await edge_tts.Communicate(text, voice, rate=f"{int(round(rate_pct)):+d}%",
-                                       pitch=f"{int(round(pitch_hz)):+d}Hz").save(str(out))
-            return
+            try:   # thư viện tự thử lại nhanh 1 lần; chờ lâu hơn do cổng chung lo (đồng bộ mọi luồng)
+                c = edge_tts.Communicate(text, voice, max_retries=1, retry_delay=2.0, **kw)
+            except TypeError:                                   # edge-tts cũ chưa có max_retries
+                c = edge_tts.Communicate(text, voice, **kw)
+            await c.save(str(tmp))
         except Exception as e:  # noqa: BLE001
-            if attempt == len(EDGE_RETRY_WAITS):
+            tmp.unlink(missing_ok=True)
+            last = attempt == len(EDGE_RETRY_WAITS)
+            w = 0.0 if last else EDGE_RETRY_WAITS[attempt] * random.uniform(0.8, 1.2)
+            note = EDGE_GATE.release(False, w)
+            if last:
                 raise
-            w = EDGE_RETRY_WAITS[attempt] * random.uniform(0.8, 1.2)
-            print(f"  ! Edge TTS từ chối ({type(e).__name__}) → chờ {w:.0f}s rồi thử lại", flush=True)
-            await asyncio.sleep(w)
+            print(f"  ! Edge TTS: {_edge_reason(e)} → tạm dừng mọi câu {w:.0f}s rồi thử lại "
+                  f"(lần {attempt + 1}/{len(EDGE_RETRY_WAITS)}){'; ' + note if note else ''}", flush=True)
+            continue
+        os.replace(tmp, out)
+        note = EDGE_GATE.release(True)
+        if note:
+            print(f"  {note}", flush=True)
+        return
 
 
 def _google(text: str, out: Path):
