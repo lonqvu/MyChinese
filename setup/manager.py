@@ -492,6 +492,7 @@ def cmd_models(with_seedvc: bool) -> int:
     def demucs_model():
         from demucs.pretrained import get_model
         get_model("htdemucs")
+        get_model("htdemucs_ft")      # bản tách sạch hơn, app tự dùng khi lồng tiếng trên GPU (~320MB)
 
     def piper_voice():
         (ROOT / "models").mkdir(exist_ok=True)
@@ -503,7 +504,7 @@ def cmd_models(with_seedvc: bool) -> int:
         RapidOCR()
 
     step("FunASR (nhận dạng tiếng Trung, tách người nói, cảm xúc)", funasr_models)
-    step("Demucs htdemucs (tách giọng / nhạc nền)", demucs_model)
+    step("Demucs htdemucs + htdemucs_ft (tách giọng / nhạc nền)", demucs_model)
     step("Piper giọng tiếng Việt", piper_voice)
     step("RapidOCR (dò phụ đề Trung)", ocr_model)
     if with_seedvc:

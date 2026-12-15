@@ -61,7 +61,7 @@ def _device() -> str:
 DEVICE = _device()
 SR = 44100
 VI_CHARS_PER_SEC = 14          # tốc độ đọc tiếng Việt ước lượng
-MAX_SPEEDUP = 1.35             # tăng tốc TTS tối đa mà vẫn nghe ổn
+MAX_SPEEDUP = float(os.getenv("MAX_SPEEDUP") or "1.25")   # tăng tốc TTS tối đa (1.35 nghe đã gấp); dài hơn → AI viết lại câu ngắn hơn
 VOICES = ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"]   # luân phiên theo người nói
 
 
@@ -169,7 +169,18 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
 
 
 # ---------------------------------------------------------------- [2] separate
-def step_separate(wd: Path, force=False):
+DEMUCS_MODEL = os.getenv("DEMUCS_MODEL") or "auto"   # auto | htdemucs (nhanh) | htdemucs_ft (sạch hơn, chậm ~4x)
+
+
+def demucs_model(dub: bool) -> str:
+    """auto: lồng tiếng (tắt hẳn tiếng gốc) trên GPU → htdemucs_ft, để ít tiếng Trung lọt vào nhạc nền;
+    thuyết minh (vẫn nghe tiếng gốc nhỏ) hoặc chạy CPU → htdemucs cho nhanh."""
+    if DEMUCS_MODEL != "auto":
+        return DEMUCS_MODEL
+    return "htdemucs_ft" if dub and DEVICE.startswith("cuda") else "htdemucs"
+
+
+def step_separate(wd: Path, force=False, dub: bool = False):
     print("[2] Tách giọng / nhạc nền (Demucs)")
     if done(wd, "audio/vocals.wav", "audio/no_vocals.wav", force=force):
         return
@@ -177,11 +188,23 @@ def step_separate(wd: Path, force=False):
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4",
         "-vn", "-ac", "2", "-ar", SR, wd / "audio/full.wav"])
     jobs = [] if DEVICE.startswith("cuda") else ["-j", str(max(1, (os.cpu_count() or 2) // 2))]
-    sh([sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-d", DEVICE.split(":")[0],
-        *jobs, "-o", wd / "audio/sep", wd / "audio/full.wav"])
-    sep = wd / "audio/sep/htdemucs/full"
+    models = [demucs_model(dub)]
+    if models[0] != "htdemucs":
+        models.append("htdemucs")                 # model tốt hơn chưa tải được / lỗi → dùng model thường
+    for i, name in enumerate(models):
+        print(f"  model: {name}", flush=True)
+        try:
+            sh([sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", name, "-d", DEVICE.split(":")[0],
+                *jobs, "-o", wd / "audio/sep", wd / "audio/full.wav"])
+            break
+        except subprocess.CalledProcessError:
+            if i + 1 == len(models):
+                raise
+            print(f"  ! Demucs {name} lỗi → thử {models[i + 1]}", flush=True)
+    sep = wd / f"audio/sep/{name}/full"
     shutil.move(sep / "vocals.wav", wd / "audio/vocals.wav")
     shutil.move(sep / "no_vocals.wav", wd / "audio/no_vocals.wav")
+    shutil.rmtree(wd / "audio/sep", ignore_errors=True)
 
 
 # ---------------------------------------------------------------- [2b] hardsub
@@ -261,10 +284,17 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     """OCR one frame per second; keep bottom subtitles for masking and save centered text separately."""
     wide = TEXT_FROM == "screen"
     fdir = wd / "frames"
-    fdir.mkdir(exist_ok=True)
+    shutil.rmtree(fdir, ignore_errors=True)       # ảnh cũ của lần chạy trước (video khác độ dài) không lẫn vào
+    fdir.mkdir()
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", "fps=1",
         fdir / "%04d.jpg"])
-    frames = sorted(fdir.glob("*.jpg"))
+    try:
+        return _ocr_frames(wd, sorted(fdir.glob("*.jpg")), cv2, RapidOCR, wide)
+    finally:
+        shutil.rmtree(fdir, ignore_errors=True)   # 1 ảnh/giây: video dài tốn hàng trăm MB, đọc xong là bỏ
+
+
+def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
     if not frames:
         print("  Không trích được khung hình để đọc chữ")
         write_json(wd / "screen_overlay_text.json", [])
@@ -323,8 +353,14 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
     y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
     save_overlays((y1, y2))
-    print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, y={y1}..{y2}/{H}px")
-    return {"x": 0, "y": y1, "w": W, "h": y2 - y1, "W": W, "H": H}
+    # chỉ che đúng bề ngang chữ Trung (dòng dài nhất + lề), không kéo dải mờ hết khung hình
+    xpad = int(W * 0.04)
+    x1 = int(max(np.percentile(b[:, 0], 2) - xpad, 0)) // 2 * 2
+    x2 = min(int(np.percentile(b[:, 2], 98) + xpad), W)
+    if x2 - x1 > W * 0.85:
+        x1, x2 = 0, W
+    print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, x={x1}..{x2}/{W} y={y1}..{y2}/{H}px")
+    return {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H}
 
 
 def attach_ocr(wd: Path, segs: list) -> int:
@@ -533,17 +569,23 @@ def step_screen(wd: Path, force=False):
 
 
 def cover_filter(wd: Path, style: str) -> str:
-    """Filter ffmpeg: nếu có hardsub thì làm mờ vùng đó + đặt phụ đề Việt vào giữa vùng; không thì chỉ burn phụ đề."""
+    """Filter ffmpeg: có phụ đề Trung in cứng → làm mờ dải đó, phụ đề Việt đặt đè lên với nền tối riêng
+    vừa khít từng dòng chữ Việt (dòng Việt dài, xuống 2 dòng vẫn luôn nằm trên nền). Không có → chỉ in phụ đề."""
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     if not r:
         return f"subtitles=vi.srt:force_style='{style}'"
     x, y, w, h, H = r["x"], r["y"], r["w"], r["h"], r["H"]
-    margin_v = max(int((H - (y + h * 0.8)) / H * 288), 5)      # SRT dùng hệ toạ độ cao 288
+    # đáy chữ Việt = đáy dải chữ Trung; chữ Việt nhiều dòng thì mọc lên trên, nền mọc theo
+    margin_v = max(int((H - (y + h)) / H * 288) + 2, 5)       # SRT dùng hệ toạ độ cao 288
     style = re.sub(r"MarginV=\d+", f"MarginV={margin_v}", style)
+    # BorderStyle=3: mỗi dòng có 1 ô nền (màu OutlineColour, Outline = lề quanh chữ) thay cho viền chữ
+    style = re.sub(r"(Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "", style).rstrip(",")
+    style += ",BorderStyle=3,Outline=2.5,Shadow=0,OutlineColour=&H48000000"
     spans = hardsub_spans(wd)
     enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
-    return (f"split[a][b];[b]crop={w}:{h}:{x}:{y},boxblur=20:4,"
-            f"drawbox=0:0:{w}:{h}:color=black@0.45:t=fill[m];[a][m]overlay={x}:{y}{enable},"
+    # boxblur: bán kính ≤ nửa cạnh ngắn của mặt phẳng màu (chroma = 1/2 ảnh) — dải chữ thấp thì 20 bị ffmpeg từ chối
+    rad = max(1, min(20, min(w, h) // 4 - 1))
+    return (f"split[a][b];[b]crop={w}:{h}:{x}:{y},boxblur={rad}:4[m];[a][m]overlay={x}:{y}{enable},"
             f"subtitles=vi.srt:force_style='{style}'")
 
 
@@ -1416,6 +1458,7 @@ def step_subtitle(wd: Path, force=False):
         return
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
     lines, corrected = [], 0
+    last_end = {False: 0.0, True: 0.0}
     for n, (s, j, c, p) in enumerate(rows, 1):
         start, end = c["start"], max(c["end"], c["speech_end"])
         if not s.get("from_screen") and not s.get("overlay_text") and not screen_mode(wd):
@@ -1428,11 +1471,12 @@ def step_subtitle(wd: Path, force=False):
         # Chữ riêng trên hình hiện ở góc trên, độc lập với phụ đề lời nói: mỗi loại chỉ bị cắt bởi dòng
         # kế tiếp cùng loại → thẻ chữ hiện giữa câu không làm phụ đề lời nói tắt sớm.
         overlay = bool(s.get("overlay_text"))
+        start = max(start, last_end[overlay])     # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
         nxt = next((r for r in rows[n:] if bool(r[0].get("overlay_text")) == overlay), None)
         if nxt:
-            end = min(end, nxt[2]["start"])
-        if end <= start:
-            end = start + 0.5
+            end = min(end, max(nxt[2]["start"], start + 0.5))
+        end = max(end, start + 0.5)               # dòng quá ngắn vẫn đủ để đọc; dòng sau sẽ lùi lại cho khớp
+        last_end[overlay] = end
         lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if overlay else "") + p, ""]
     (wd / "vi.srt").write_text("\n".join(lines), encoding="utf-8")
     if corrected:
@@ -1881,18 +1925,74 @@ def step_voices(wd: Path, force=False, min_total=6.0, max_total=12.0):
     print(f"  → {len(spks)} người nói. Nghe thử voices/spk*.wav; nhận nhầm thì sửa speakers.json (merge) rồi chạy lại.")
 
 
+TRIM_SILENCE = os.getenv("TRIM_SILENCE", "1") != "0"        # cắt lặng đầu/cuối câu đọc trước khi khớp thời gian
+VOICE_RMS_DB = float(os.getenv("VOICE_RMS_DB") or "-20")      # mọi câu đọc đưa về cùng 1 mức to (dBFS, phần có tiếng)
+_LEAD, _TAIL = 0.03, 0.08                                   # chừa lại trước / sau phần có tiếng (giây)
+
+
+def _frames_db(x: np.ndarray, sr: int, win: float = 0.01) -> np.ndarray:
+    n = max(1, int(win * sr))
+    m = len(x) // n
+    if m == 0:
+        return np.zeros(0, dtype=np.float32)
+    return 20 * np.log10(np.sqrt(np.mean(x[:m * n].reshape(-1, n) ** 2, axis=1)) + 1e-9)
+
+
+def _soft_limit(x: np.ndarray, knee: float = 0.75, ceil: float = 0.95) -> np.ndarray:
+    """Giới hạn đỉnh mềm: dưới `knee` giữ nguyên, trên đó nén dần về `ceil` (không vỡ tiếng như cắt cứng)."""
+    a = np.abs(x)
+    over = a > knee
+    if not over.any():
+        return x
+    y = x.copy()
+    y[over] = np.sign(x[over]) * (knee + (ceil - knee) * np.tanh((a[over] - knee) / (ceil - knee)))
+    return y
+
+
+def prepare_voice(raw: Path, gain_db: float = 0.0) -> np.ndarray:
+    """Câu đọc → mono SR: cắt lặng đầu/cuối, đưa về VOICE_RMS_DB (+ độ to tương đối theo câu gốc), giới hạn đỉnh.
+    Giọng Edge, Seed-VC, thư viện… to nhỏ khác nhau → sau bước này mọi câu nghe đều nhau."""
+    tmp = raw.with_name(raw.stem + ".dec.wav")
+    try:
+        sh(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-ac", "1", "-ar", SR, "-c:a", "pcm_f32le", tmp])
+        x, _ = sf.read(tmp, dtype="float32")
+    finally:
+        tmp.unlink(missing_ok=True)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    db = _frames_db(x, SR)
+    if not len(db) or db.max() < -60:
+        return x
+    active = np.where(db > max(db.max() - 35, -60))[0]
+    if TRIM_SILENCE:
+        a = max(0, int((active[0] * 0.01 - _LEAD) * SR))
+        b = min(len(x), int(((active[-1] + 1) * 0.01 + _TAIL) * SR))
+        x = x[a:b]
+    loud = db[np.where(db > db.max() - 20)[0]]                 # mức to của phần có tiếng (bỏ hơi thở, lặng)
+    rms_db = 10 * np.log10(np.mean(10 ** (loud / 10)))
+    gain = float(np.clip(VOICE_RMS_DB - rms_db, -12, 12)) + gain_db
+    return _soft_limit(x * (10 ** (gain / 20))).astype(np.float32)
+
+
 def fit_to_slot(raw: Path, out: Path, avail: float, gain_db: float = 0.0, target: float | None = None) -> float:
-    """Khớp thời lượng 2 chiều: dài hơn chỗ trống → tăng tốc (≤1.35x);
-    ngắn hơn nhiều so với lúc người gốc nói → giãn chậm (≥0.85x). Chỉnh âm lượng theo câu gốc."""
-    d = duration(raw)
+    """Khớp thời lượng 2 chiều: dài hơn chỗ trống → tăng tốc (≤MAX_SPEEDUP);
+    ngắn hơn nhiều so với lúc người gốc nói → giãn chậm (≥0.85x). Đã cắt lặng, đều âm lượng, có fade 2 đầu."""
+    x = prepare_voice(raw, gain_db)
+    d = len(x) / SR
     if avail > 0 and d > avail:
         speed = min(d / avail, MAX_SPEEDUP)
     elif target and d < 0.8 * target:
         speed = max(d / (0.9 * target), MIN_SLOWDOWN)
     else:
         speed = 1.0
-    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-ac", "1", "-ar", SR,
-        "-filter:a", f"atempo={speed:.3f},volume={gain_db:.1f}dB", out])
+    tmp = out.with_name(out.stem + ".fit.wav")
+    sf.write(tmp, x, SR, subtype="FLOAT")
+    fade_out = max(d / speed - 0.015, 0)
+    try:
+        sh(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-ac", "1", "-ar", SR, "-filter:a",
+            f"atempo={speed:.3f},afade=t=in:d=0.01,afade=t=out:st={fade_out:.3f}:d=0.015", out])
+    finally:
+        tmp.unlink(missing_ok=True)
     return speed
 
 
@@ -1992,8 +2092,8 @@ def measure_part(wd: Path, rows: list, k: int, pros: dict, total: float, draft: 
     nxt = rows[k + 1][2]["start"] if k + 1 < len(rows) else total
     avail = max(nxt - c["start"] - 0.05, 0.3)
     target = max(c["speech_end"] - c["start"], 0.3)
-    raw_dur = duration(raw)
     speed = fit_to_slot(raw, wav, avail, p.get("gain_db", 0.0), target)
+    raw_dur = duration(wav) * speed                            # độ dài câu đọc (đã cắt lặng) ở tốc độ gốc của TTS
     a, b = speech_span(wav)
     return {"id": s["id"], "part": j, "start": c["start"], "wav": wav.name, "text": text,
             "speed": round(speed, 2), "raw_dur": round(raw_dur, 2),
@@ -2323,10 +2423,31 @@ def build_voice_track(wd: Path, total: float) -> Path:
         a = int(m["start"] * SR)
         b = min(a + len(audio), len(track))
         track[a:b] += audio[: b - a]
-    track = np.clip(track, -1.0, 1.0)
+    track = _soft_limit(track)                   # 2 vế chồng nhau → nén đỉnh mềm, không cắt cứng gây rè
     out = wd / "audio/voice_vi.wav"
-    sf.write(out, track, SR)
+    sf.write(out, track, SR, subtype="FLOAT")
     return out
+
+
+MIX_LUFS = float(os.getenv("MIX_LUFS") or "-14")           # độ to cuối (TikTok/Douyin/YouTube ≈ -14 LUFS)
+VOICE_GAIN = float(os.getenv("VOICE_GAIN") or "1.6")       # giọng Việt so với nhạc nền
+DUCK_RATIO = float(os.getenv("DUCK_RATIO") or "3")         # nhạc nền tự nhỏ khi có lời (≈ -9 dB); 1 = tắt
+
+
+def _loudnorm_measure(inputs: list, graph: str) -> dict | None:
+    """Lượt 1 của loudnorm: đo độ to thật của bản trộn để lượt 2 chỉnh tuyến tính (không bơm/nén âm lượng)."""
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", *inputs, "-filter_complex",
+           graph + f",loudnorm=I={MIX_LUFS}:TP=-1.5:LRA=11:print_format=json[out]", "-map", "[out]", "-f", "null", "-"]
+    r = subprocess.run(list(map(str, cmd)), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr or "")
+    if r.returncode != 0 or not m:
+        return None
+    try:
+        d = json.loads(m.group(0))
+        return d if all(k in d for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")) \
+            and "inf" not in d["input_i"] else None
+    except ValueError:
+        return None
 
 
 def step_mix(wd: Path, orig_voice_vol: float, force=False):
@@ -2337,15 +2458,26 @@ def step_mix(wd: Path, orig_voice_vol: float, force=False):
         return
     voice = build_voice_track(wd, duration(wd / "input.mp4"))
     inputs = ["-i", wd / "audio/no_vocals.wav", "-i", voice]
-    mix = "[0:a]volume=1.0[bg];[1:a]volume=1.6[vi];"
+    if DUCK_RATIO > 1:   # giọng Việt điều khiển bộ nén nhạc nền: có lời → nhạc nhỏ xuống, hết lời → to lại
+        mix = (f"[1:a]volume={VOICE_GAIN},asplit=2[vi][sc];"
+               f"[0:a][sc]sidechaincompress=threshold=0.04:ratio={DUCK_RATIO}:attack=20:release=350[bg];")
+    else:
+        mix = f"[0:a]volume=1.0[bg];[1:a]volume={VOICE_GAIN}[vi];"
     labels = "[bg][vi]"
     if orig_voice_vol > 0 and (wd / "audio/vocals.wav").exists():   # kiểu thuyết minh: vẫn nghe tiếng gốc rất nhỏ
         inputs += ["-i", wd / "audio/vocals.wav"]
         mix += f"[2:a]volume={orig_voice_vol}[og];"
         labels += "[og]"
     n = labels.count("[")
-    mix += f"{labels}amix=inputs={n}:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5[out]"
-    sh(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", mix,
+    mix += f"{labels}amix=inputs={n}:duration=first:normalize=0"
+    m = _loudnorm_measure(inputs, mix)
+    if m:
+        ln = (f"loudnorm=I={MIX_LUFS}:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+              f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true")
+    else:
+        print("  ! không đo được độ to bản trộn → chuẩn hoá 1 lượt", flush=True)
+        ln = f"loudnorm=I={MIX_LUFS}:TP=-1.5:LRA=11"
+    sh(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", f"{mix},{ln}[out]",
         "-map", "[out]", "-ar", SR, wd / "audio/final.wav"])
 
 
@@ -2354,21 +2486,45 @@ def video_encoder() -> list[str]:
     """Mã hoá video bằng GPU NVIDIA (h264_nvenc) nếu có — nhanh hơn CPU nhiều lần; không thì libx264."""
     global _ENC
     if _ENC is None:
-        _ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+        hq = os.getenv("VIDEO_QUALITY", "high") != "fast"     # high: chậm hơn ~2x nhưng nét hơn, ít vỡ khối
+        _ENC = ["-c:v", "libx264", "-preset", "medium" if hq else "veryfast", "-crf", "18" if hq else "20"]
         if DEVICE.startswith("cuda") and os.getenv("VIDEO_ENCODER", "auto") != "cpu":
-            try:   # thử mã hoá 1 khung thật: có encoder trong ffmpeg chưa chắc driver hỗ trợ
-                r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                                    "color=c=black:s=256x256:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"],
-                                   capture_output=True, timeout=30)
-                if r.returncode == 0:
-                    _ENC = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
-            except Exception:  # noqa: BLE001
-                pass
-        print(f"  mã hoá video: {_ENC[1]}")
+            nv = ["-c:v", "h264_nvenc", "-preset", "p6" if hq else "p4", "-tune", "hq",
+                  "-rc", "vbr", "-cq", "19" if hq else "21", "-b:v", "0"]
+            # thử mã hoá 1 khung thật với đúng tuỳ chọn sẽ dùng: có encoder chưa chắc driver hỗ trợ;
+            # ffmpeg/driver cũ không hiểu -tune hq → thử lại không có nó
+            for cand in (nv, nv[:4] + nv[6:]):
+                try:
+                    r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                                        "color=c=black:s=256x256:d=0.1", *cand, "-f", "null", "-"],
+                                       capture_output=True, timeout=30)
+                    if r.returncode == 0:
+                        _ENC = cand
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+        _ENC += ["-pix_fmt", "yuv420p"]                         # 10-bit / 4:4:4 → điện thoại, TikTok mở được
+        print(f"  mã hoá video: {' '.join(_ENC[1:6])}")
     return _ENC
 
 
 _ENC = None
+
+
+SUB_FONT = os.getenv("SUB_FONT", "")      # trống = Be Vietnam Pro (đi kèm app); hoặc tên font đã cài, vd Arial
+_FONT_FILE = portable.ROOT / "web" / "fonts" / "BeVietnamPro-SemiBold.ttf"
+
+
+def subtitle_font(wd: Path) -> tuple[str, str]:
+    """(tên font, thư mục font tương đối với wd hoặc ""). Chép font vào thư mục dự án để đường dẫn đưa cho
+    ffmpeg không có ổ đĩa / dấu cách / dấu tiếng Việt (filter subtitles khó escape trên Windows)."""
+    if SUB_FONT or not _FONT_FILE.exists():
+        return SUB_FONT or "Arial", ""
+    (wd / "fonts").mkdir(exist_ok=True)
+    dst = wd / "fonts" / _FONT_FILE.name
+    if not dst.exists():
+        shutil.copy2(_FONT_FILE, dst)
+    return "Be Vietnam Pro SemiBold", "fonts"
 
 
 def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False):
@@ -2387,11 +2543,16 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
              "-of", "csv=p=0", "input.mp4"], capture_output=True, text=True, cwd=wd).stdout.strip().split(","))
         size = 9 if h > w else 16          # video dọc (Douyin/TikTok) khung hẹp → chữ nhỏ hơn để không quá 2-3 dòng
-        style = f"FontName=Arial,FontSize={size},Outline=1.5,Shadow=0,MarginV=40"
-        cmd += ["-vf", cover_filter(wd, style), *video_encoder()]
+        font, fdir = subtitle_font(wd)
+        style = (f"FontName={font},FontSize={size},Outline=1.5,Shadow=0.6,BackColour=&H80000000,"
+                 f"MarginL=12,MarginR=12,MarginV=40")
+        vf = cover_filter(wd, style)
+        if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
+            vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
+        cmd += ["-vf", vf, *video_encoder()]
     else:
         cmd += ["-c:v", "copy"]
-    cmd += ["output.mp4"]
+    cmd += ["-movflags", "+faststart", "output.mp4"]          # xem online / đăng lên mạng phát được ngay
     # chạy trong thư mục job để filter subtitles đọc đường dẫn tương đối, tránh lỗi escape
     cmd = [c if not isinstance(c, Path) else c.relative_to(wd) for c in cmd]
     print("  $", " ".join(map(str, cmd))[:160])
@@ -2557,7 +2718,7 @@ def main():
 
     run = {
         "ingest":    lambda f: step_ingest(a.src, wd, a.cookies_from_browser, f, a.cookies),
-        "separate":  lambda f: step_separate(wd, f),
+        "separate":  lambda f: step_separate(wd, f, dub=a.orig_voice_vol == 0),
         "hardsub":   lambda f: step_hardsub(wd, f),
         "asr":       lambda f: (step_asr(wd, f), free_gpu()),
         "screen":    lambda f: step_screen(wd, f),

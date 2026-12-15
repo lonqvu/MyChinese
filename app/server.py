@@ -493,7 +493,7 @@ def job_summary(d: Path) -> dict:
         "task": t.state() if t else None, "options": st.get("options", {}),
         "duration": st.get("duration"), "has_output": (d / "output.mp4").exists(),
         "has_thumb": (d / "thumb.jpg").exists(), "lines": len(segs),
-        "speakers": len({s.get("spk", 0) for s in segs}) if segs else 0,
+        "speakers": len({s.get("spk", 0) for s in segs if not s.get("overlay_text")}) if segs else 0,
         "sync": {"ok": sync["ok"], "parts": sync["parts"], "review": len(sync["needs_review"])} if sync else None,
         "edited": st.get("edited", 0),
         "review": st.get("review"), "package": read_json(d / "package.json"),
@@ -735,7 +735,7 @@ def get_speakers(job_id: str):
     d = job_dir(job_id)
     sp = read_json(d / "speakers.json", {"merge": {}, "voice": {}, "names": {}})
     idx = read_json(d / "voices/index.json", {})
-    segs = read_json(d / "segments.zh.json", [])
+    segs = [s for s in read_json(d / "segments.zh.json", []) if not s.get("overlay_text")]   # chữ trên hình: không ai nói
     counts: dict[int, int] = {}
     for s in segs:
         counts[s.get("spk", 0)] = counts.get(s.get("spk", 0), 0) + 1
