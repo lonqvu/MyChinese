@@ -379,6 +379,7 @@ def attach_ocr(wd: Path, segs: list) -> int:
 
 
 # ---------------------------------------------------------------- [3e] lời từ chữ trên video
+MISSED_FROM_OCR = os.getenv("MISSED_FROM_OCR", "1") != "0"   # bổ sung câu bị nhận dạng giọng nói bỏ sót từ phụ đề in sẵn
 TEXT_FROM = "auto"         # --text-from: auto | speech (giọng nói) | screen (chữ Trung in trên video)
 SCREEN_FPS = float(os.getenv("SCREEN_FPS", "4"))     # số khung/giây khi đọc chữ để lấy lời (dày → mốc hiện/tắt chuẩn hơn)
 _SCREEN: dict = {}
@@ -513,6 +514,46 @@ def _add_overlay_segments(segs: list[dict], lines: list[dict], subtitle_lines: l
     return added
 
 
+def _fuzzy_in(a: str, b: str) -> bool:
+    """Phần lớn chữ Hán của a có trong b (theo thứ tự) — chịu được lỗi nhận dạng / OCR vài chữ."""
+    import difflib
+    a, b = "".join(HAN.findall(a)), "".join(HAN.findall(b))
+    if not a or not b:
+        return False
+    hit = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    return hit >= 0.6 * len(a)
+
+
+def _add_missed_lines(segs: list[dict], ocr: list[dict]) -> tuple[int, int]:
+    """Phụ đề Trung in sẵn có câu mà nhận dạng giọng nói bỏ sót (hay gặp khi 2 người nói chồng nhau)
+    → thêm câu đó. Không đè lên lời ai → đọc lồng tiếng (giọng người nói gần nhất);
+    đè lên lời người khác → chỉ hiện phụ đề (silent), không đọc chồng 2 giọng. Trả (số câu đọc, số câu chỉ phụ đề)."""
+    speech = [s for s in segs if not s.get("overlay_text")]
+    next_id = max((int(s.get("id", -1)) for s in segs), default=-1) + 1
+    voiced = silent = 0
+    for t in ocr:
+        if _han_count(t["zh"]) < 2:
+            continue
+        near = [s for s in speech if s["start"] < t["end"] + 1.0 and t["start"] < s["end"] + 1.0]
+        if any(_fuzzy_in(t["zh"], s.get("zh", "")) for s in near):
+            continue                                       # đã có trong lời nhận dạng
+        st, en = t["start"], max(t["end"], t["start"] + 0.8)
+        busy = any(s["start"] < en - 0.2 and st + 0.2 < s["end"] for s in speech)
+        ref = min(speech, key=lambda s: min(abs(s["start"] - st), abs(s["end"] - st)), default=None)
+        seg = {"id": next_id, "start": st, "end": en, "spk": ref["spk"] if ref else 0, "zh": t["zh"],
+               "from_screen": True, "ocr_fill": True, "clauses": [whole_clause(t["zh"], st, en)]}
+        if busy:
+            seg["silent"] = True
+            silent += 1
+        else:
+            voiced += 1
+        segs.append(seg)
+        speech.append(seg)
+        next_id += 1
+    segs.sort(key=lambda s: (s["start"], s["end"]))
+    return voiced, silent
+
+
 def step_screen(wd: Path, force=False):
     """Use speech when present, supplementing it with independent OCR title cards."""
     print("[3e] Chọn nguồn lời: giọng nói hoặc chữ trên video")
@@ -537,11 +578,17 @@ def step_screen(wd: Path, force=False):
         ocr_chars = sum(_han_count(t["zh"]) for t in {t["zh"]: t for t in ocr}.values())
         ocr_chars += sum(_han_count(t["zh"]) for t in overlays)
         if segs and (not region and not overlays or asr_chars >= max(8, 0.35 * ocr_chars)):
+            voiced, silent = _add_missed_lines(segs, ocr) if MISSED_FROM_OCR else (0, 0)
+            if voiced or silent:
+                print(f"  Phụ đề Trung có {voiced + silent} câu mà nhận dạng giọng nói bỏ sót → bổ sung"
+                      + (f" ({silent} câu nói chồng lên người khác: chỉ hiện phụ đề)" if silent else ""))
             added = _add_overlay_segments(segs, overlays, ocr)
             if added:
-                write_json(wd / "segments.zh.json", segs)
                 print(f"  Bổ sung {added} dòng chữ riêng trên hình")
-            write_json(wd / "text_source.json", {"source": "speech", "overlay_lines": added, "hybrid_ocr": True})
+            if added or voiced or silent:
+                write_json(wd / "segments.zh.json", segs)
+            write_json(wd / "text_source.json", {"source": "speech", "overlay_lines": added, "missed_lines": voiced + silent,
+                                                 "hybrid_ocr": True})
             print(f"  Nguồn lời: giọng nói ({asr_chars} ký tự nhận dạng)")
             return
         if not segs and not region and not overlays:
@@ -569,14 +616,17 @@ def step_screen(wd: Path, force=False):
     print(f"  Nguồn lời: chữ trên video ({len(segs)} dòng)")
 
 
+def _srt_sec(t: str) -> float:
+    h, m, rest = t.strip().split(":")
+    return int(h) * 3600 + int(m) * 60 + float(rest.replace(",", "."))
+
+
 def _sub_lines(wd: Path, font_px: float, avail_px: float) -> int:
-    """Số dòng nhiều nhất mà 1 câu phụ đề Việt (không tính chữ trên hình) chiếm khi libass tự xuống dòng."""
+    """Số dòng nhiều nhất cùng hiện ở dải phụ đề dưới (không tính chữ trên hình): câu dài libass tự xuống dòng,
+    câu nói chồng (2 phụ đề cùng lúc) xếp chồng lên nhau → cộng dồn."""
     srt = wd / "vi.srt"
     if not srt.exists():
         return 2
-    texts = [t for t in re.split(r"\n\s*\n", srt.read_text(encoding="utf-8"))
-             if t.strip() and "{\\an8}" not in t]
-    texts = [" ".join(t.strip().split("\n")[2:]) for t in texts]
     try:
         from PIL import ImageFont
         f = ImageFont.truetype(str(_FONT_FILE), 100)
@@ -584,10 +634,18 @@ def _sub_lines(wd: Path, font_px: float, avail_px: float) -> int:
         width = lambda t: f.getlength(t) * sc  # noqa: E731
     except Exception:  # noqa: BLE001  (thiếu Pillow / font) → ước lượng theo số ký tự
         width = lambda t: len(t) * font_px * 0.36  # noqa: E731
-    n = 1
-    for t in texts:
-        n = max(n, math.ceil(width(t) * 1.08 / max(avail_px, 1)))     # +8% dự phòng cho cách libass ngắt dòng
-    return min(n, 4)
+    cues = []
+    for block in re.split(r"\n\s*\n", srt.read_text(encoding="utf-8")):
+        rows = block.strip().split("\n")
+        if len(rows) < 3 or "-->" not in rows[1] or "{\\an8}" in block:
+            continue
+        a, b = (_srt_sec(x) for x in rows[1].split("-->"))
+        n = math.ceil(width(" ".join(rows[2:])) * 1.08 / max(avail_px, 1))   # +8% dự phòng cách libass ngắt dòng
+        cues.append((a, b, max(n, 1)))
+    best = 1
+    for a, b, n in cues:
+        best = max(best, sum(m for a2, b2, m in cues if a2 < b and a < b2))   # các dòng đang cùng hiện với dòng này
+    return min(best, 4)
 
 
 def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
@@ -819,7 +877,8 @@ def split_clauses(chars_ts: list[tuple[str, float]], seg_start: float, seg_end: 
         c["speech_end"] = min(c["speech_end"], c["end"])
     merged = []
     for c in cl:
-        if merged and (c["end"] - c["start"] < min_dur or merged[-1]["end"] - merged[-1]["start"] < min_dur):
+        if merged and not TURN_END.search(merged[-1]["zh"]) and (
+                c["end"] - c["start"] < min_dur or merged[-1]["end"] - merged[-1]["start"] < min_dur):
             merged[-1]["zh"] += c["zh"]
             merged[-1]["end"], merged[-1]["speech_end"] = c["end"], c["speech_end"]
         else:
@@ -827,14 +886,21 @@ def split_clauses(chars_ts: list[tuple[str, float]], seg_start: float, seg_end: 
     return [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in c.items()} for c in merged]
 
 
+TURN_END = re.compile(r"[？！?!]\s*$")          # hỏi / cảm thán xong → câu sau rất hay là người khác đáp
+
+
 def merge_segments(segs, max_gap=0.8, short=2.0, max_dur=8.0):
-    """Gộp các mảnh ngắn bị ASR/VAD cắt giữa câu (vd '今年呢是。' + '武汉大学建校130周年。')."""
+    """Gộp các mảnh ngắn bị ASR/VAD cắt giữa câu (vd '今年呢是。' + '武汉大学建校130周年。').
+    Không gộp sau câu hỏi / cảm thán, và câu đã có dấu chấm thì chỉ gộp khi gần như liền (≤0.3s):
+    hỏi – đáp nhanh của 2 người hay bị nhận nhầm là 1 người, gộp vào sẽ thành 1 dòng phụ đề."""
     out = []
     for s in segs:
         s = dict(s, clauses=list(s.get("clauses") or [whole_clause(s["zh"], s["start"], s["end"])]))
         prev = out[-1] if out else None
+        gap = s["start"] - prev["end"] if prev else 0
         if (prev and s["spk"] == prev["spk"]
-                and s["start"] - prev["end"] <= max_gap
+                and not TURN_END.search(prev["zh"])
+                and gap <= (0.3 if re.search(r"[。.…]\s*$", prev["zh"]) else max_gap)
                 and (prev["end"] - prev["start"] < short or s["end"] - s["start"] < short)
                 and s["end"] - prev["start"] <= max_dur):
             prev["zh"] = prev["zh"].rstrip("。.") + "，" + s["zh"]
@@ -1164,7 +1230,7 @@ def step_prosody(wd: Path, force=False, emotion=True):
         x = x.mean(axis=1)
     (wd / "tts").mkdir(exist_ok=True)
     feats, t0 = {}, time.time()
-    segs = [s for s in segs if not s.get("overlay_text")]
+    segs = [s for s in segs if not s.get("overlay_text") and not s.get("ocr_fill")]
     for n_, s in enumerate(segs):
         progress(0.7 * n_ / max(len(segs), 1))
         clip = x[int(s["start"] * sr):int(s["end"] * sr)]
@@ -1473,7 +1539,7 @@ def step_translate(wd: Path, review: bool = True, force=False):
 def iter_parts(segs, include_overlays: bool = True):
     """Duyệt (câu, vế gốc, câu dịch của vế) theo thứ tự thời gian."""
     for s in segs:
-        if s.get("overlay_text") and not include_overlays:
+        if (s.get("overlay_text") or s.get("silent")) and not include_overlays:
             continue
         if not s.get("vi"):
             continue
@@ -1497,6 +1563,9 @@ def srt_time(t: float) -> str:
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
+SUB_DASH = os.getenv("SUB_DASH", "1") != "0"    # gạch "– " đầu dòng khi đổi người nói liền nhau
+
+
 def step_subtitle(wd: Path, force=False):
     """Create subtitles from ASR speech timing plus independently timed screen text."""
     print("[5] Xuất phụ đề tiếng Việt")
@@ -1504,7 +1573,9 @@ def step_subtitle(wd: Path, force=False):
         return
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
     lines, corrected = [], 0
-    last_end = {False: 0.0, True: 0.0}
+    track = lambda s: "top" if s.get("overlay_text") else "silent" if s.get("silent") else "main"   # noqa: E731
+    last_end = {"top": 0.0, "silent": 0.0, "main": 0.0}
+    last_spk = None                                   # (người nói, lúc tắt) của dòng lời thoại gần nhất
     for n, (s, j, c, p) in enumerate(rows, 1):
         start, end = c["start"], max(c["end"], c["speech_end"])
         if not s.get("from_screen") and not s.get("overlay_text") and not screen_mode(wd):
@@ -1514,16 +1585,23 @@ def step_subtitle(wd: Path, force=False):
                 if vstart > start + 0.25 or end > vend + 0.65:
                     corrected += 1
                 start, end = vstart, max(vend, vstart + 0.8)
-        # Chữ riêng trên hình hiện ở góc trên, độc lập với phụ đề lời nói: mỗi loại chỉ bị cắt bởi dòng
-        # kế tiếp cùng loại → thẻ chữ hiện giữa câu không làm phụ đề lời nói tắt sớm.
-        overlay = bool(s.get("overlay_text"))
-        start = max(start, last_end[overlay])     # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
-        nxt = next((r for r in rows[n:] if bool(r[0].get("overlay_text")) == overlay), None)
+        # Mỗi loại dòng có hàng riêng, chỉ bị cắt bởi dòng kế tiếp cùng loại: chữ trên hình (góc trên),
+        # câu chỉ phụ đề (người nói chồng lên người khác — libass tự xếp lên trên dòng đang hiện), lời thoại.
+        tr = track(s)
+        start = max(start, last_end[tr])          # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
+        nxt = next((r for r in rows[n:] if track(r[0]) == tr), None)
         if nxt:
             end = min(end, max(nxt[2]["start"], start + 0.5))
         end = max(end, start + 0.5)               # dòng quá ngắn vẫn đủ để đọc; dòng sau sẽ lùi lại cho khớp
-        last_end[overlay] = end
-        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if overlay else "") + p, ""]
+        last_end[tr] = end
+        text = p
+        if tr != "top":
+            spk = resolve_spk(wd, s.get("spk", 0))
+            # đổi người nói ngay sau người trước (hoặc nói chồng) → gạch đầu dòng, đọc không tưởng là 1 người
+            if SUB_DASH and (tr == "silent" or last_spk and last_spk[0] != spk and start - last_spk[1] < 1.5):
+                text = "– " + text
+            last_spk = (spk, end)
+        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if tr == "top" else "") + text, ""]
     (wd / "vi.srt").write_text("\n".join(lines), encoding="utf-8")
     if corrected:
         print(f"  Dùng hoạt động giọng nói để sửa mốc thời gian {corrected} phụ đề")
@@ -1933,7 +2011,7 @@ def step_voices(wd: Path, force=False, min_total=6.0, max_total=12.0):
     if screen_mode(wd):
         print("  bỏ qua — lời lấy từ chữ trên video, không có giọng người để lấy mẫu (đọc bằng giọng thư viện)")
         return
-    segs = [s for s in read_json(wd / "segments.zh.json") if not s.get("overlay_text")]
+    segs = [s for s in read_json(wd / "segments.zh.json") if not s.get("overlay_text") and not s.get("ocr_fill")]
     x, sr = sf.read(wd / "audio/vocals.wav", dtype="float32")
     if x.ndim > 1:
         x = x.mean(axis=1)
