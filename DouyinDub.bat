@@ -41,7 +41,7 @@ echo   1. Mo ung dung (giao dien web)        [mac dinh]
 echo   2. Dich 1 video bang dong lenh
 echo   3. Cai / sua thu vien
 echo   4. Cai / sua Seed-VC (giong giong nguoi goc)
-echo   5. Bat / tat VieNeu (clone giong tieng Viet)
+echo   5. Bat / tat VieNeu (giong doc mac dinh, chay tren may)
 echo   6. Cap nhat trinh tai video (yt-dlp)
 echo   7. Kiem tra may
 echo   8. Tai san model

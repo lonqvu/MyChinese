@@ -505,16 +505,39 @@ def job_summary(d: Path) -> dict:
     }
 
 
+def vieneu_default() -> bool:
+    """Giọng mặc định là giọng có sẵn của VieNeu: đã bật VieNeu (menu 5) và không ép dùng Edge (TTS_BASE=edge)."""
+    return ins.vieneu_installed() and (env_values().get("TTS_BASE") or "auto").lower() != "edge"
+
+
 def pick_tts(o: dict) -> str:
-    """Giọng mặc định: Seed-VC (vc) nếu đã cài, không thì edge. Dự án đang để edge (không phải bạn tự chọn trên web)
-    mà máy có Seed-VC → tự nâng lên vc (tắt bằng TTS_AUTO_VC=0 trong .env). Chọn vc mà chưa cài Seed-VC → lùi về edge để video vẫn chạy được."""
+    """Giọng mặc định (bạn chưa tự chọn): giọng có sẵn của VieNeu nếu đã bật — engine "edge" = giọng thường, đọc bằng
+    VieNeu (xem base_tts). Chưa bật VieNeu mà có Seed-VC → tự nâng lên vc (tắt bằng TTS_AUTO_VC=0).
+    Chọn vc mà chưa cài Seed-VC → lùi về giọng thường để video vẫn chạy được."""
     tts = o.get("tts") or "edge"
     has_vc = ins.seedvc_installed()
-    if tts == "edge" and has_vc and not o.get("tts_manual") and env_values().get("TTS_AUTO_VC", "1") != "0":
+    if tts == "edge" and has_vc and not o.get("tts_manual") and not vieneu_default() \
+            and env_values().get("TTS_AUTO_VC", "1") != "0":
         return "vc"
     if tts == "vc" and not has_vc:
         return "edge"
     return tts
+
+
+def voice_label(o: dict) -> str:
+    """Giọng sẽ thật sự dùng, để báo cho người dùng (Telegram, web)."""
+    voice = o.get("voice") or ""
+    if voice.startswith("vieneu:"):
+        return f"VieNeu {voice.split(':', 1)[1]}"
+    if voice.startswith(("edge:", "preset:")):
+        return f"Microsoft {voice.split(':', 1)[1]}"
+    if voice and voice not in ("vc", "clone", "eleven"):
+        return voice
+    tts = voice or pick_tts(o)
+    return {"vc": "giống nhân vật gốc (Seed-VC)", "clone": "VieNeu bắt chước giọng gốc",
+            "eleven": "ElevenLabs", "piper": "Piper (offline)"}.get(
+        tts, "VieNeu (nam/nữ luân phiên theo người nói)" if vieneu_default()
+        else "Microsoft Edge — bật VieNeu ở menu 5 để dùng VieNeu")
 
 
 def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:

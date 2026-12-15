@@ -12,7 +12,7 @@ Bấm đúp **`DouyinDub.bat`** → hiện menu (10 giây không chọn thì t�
 | 2 | Dịch 1 video bằng dòng lệnh |
 | 3 | Cài / sửa thư viện (chọn CUDA 12.8 cho RTX 20–50xx, 12.6 cho card cũ) |
 | 4 | Cài / sửa Seed-VC (đổi giọng) |
-| 5 | Bật / tắt VieNeu-TTS |
+| 5 | Bật / tắt VieNeu-TTS (giọng đọc mặc định, mặc định bật) |
 | 6 | Cập nhật yt-dlp (khi tải Douyin lỗi) |
 | 7 | Kiểm tra máy (GPU, ffmpeg, thư viện) |
 | 8 | Tải sẵn model |
@@ -73,6 +73,14 @@ Chất lượng dịch thấp hơn Claude/GPT một chút; Ollama và các bư�
 | translate với Ollama | ✅ | 5–10 GB tuỳ model |
 | render (ffmpeg) | CPU | — |
 Ép chạy CPU: đặt `DEVICE=cpu` trong `.env`.
+
+## Giọng đọc: VieNeu thay Edge
+**VieNeu-TTS v3 Turbo** bật sẵn: lần mở app đầu tiên tự cài thư viện và tải model (~600MB, 1 lần). Video mới mặc định
+đọc bằng giọng có sẵn của VieNeu (nam/nữ luân phiên theo người nói), chạy trên máy: không cần mạng, không bị Microsoft
+chặn (lỗi `ConnectionClosedBeforeAudio`). Gõ `giọng gốc` sau link = Seed-VC, `clone` = VieNeu bắt chước giọng gốc.
+Tắt VieNeu: menu **5**.
+25 giọng VieNeu (Bắc / Trung / Nam) có trong **Thư viện giọng** để nghe thử và chọn cho từng người.
+Chưa bật VieNeu hoặc VieNeu lỗi → tự dùng Edge như cũ. Chỉnh trong `.env`: `TTS_BASE`, `VIENEU_VOICES`, `VIENEU_BACKEND`.
 
 ## Chất lượng âm thanh / hình ảnh
 - Câu đọc được **cắt lặng đầu/cuối** trước khi khớp thời gian → giọng vào đúng lúc, ít phải đọc nhanh (tối đa `MAX_SPEEDUP`, mặc định 1.25x).

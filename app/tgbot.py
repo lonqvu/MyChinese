@@ -262,7 +262,29 @@ TEXT_WORDS = [                         # nguồn lời
     ("screen", r"(?:lời\s*)?(?:từ\s*|tu\s*)?\bchữ(?!\w)(?:\s*trên\s*video)?|(?:tu\s*)?\bchu\s*tren\s*video"),
     ("speech", r"(?:lời\s*)?(?:từ\s*)?giọng\s*nói|giong\s*noi"),
 ]
+VOICE_WORDS = [                        # chọn cách đọc cho riêng link này (mặc định: giọng có sẵn VieNeu)
+    ("vc", r"giọng\s*gốc|giong\s*goc|seed-?vc"),
+    ("clone", r"\bclone\b|nhân\s*bản\s*giọng|nhan\s*ban\s*giong"),
+]
 MODE_VI = {"dub": "lồng tiếng", "subs": "chỉ phụ đề", "narrate": "thuyết minh"}
+
+
+def reset_defaults(o: dict) -> dict:
+    """Tuỳ chọn dùng lại từ dự án trước, trừ những thứ chỉ áp cho 1 video: giọng (về mặc định VieNeu),
+    nguồn lời, ghi chú, AI, thuật ngữ."""
+    for k in ("glossary", "ai", "text_from", "voice", "tts", "tts_manual"):
+        o.pop(k, None)
+    o["notes"] = ""
+    return o
+
+
+def options_text(o: dict) -> str:
+    mode = {"dub": "lồng tiếng", "subs": "chỉ phụ đề"}.get(o.get("mode"), "thuyết minh")
+    mode += {"screen": ", lời lấy từ chữ trên video", "speech": ", lời lấy từ giọng nói"}.get(o.get("text_from"), "")
+    sty = prompt_store.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
+    voice = "" if o.get("mode") == "subs" else f", giọng <b>{esc(S.voice_label(o))}</b>"
+    return (f"Tuỳ chọn: {mode}{voice}{', in phụ đề' if o.get('burn_subs', True) else ''}, văn phong <b>{esc(sty)}</b>"
+            + (", AI ChatGPT" if o.get("ai") == "chatgpt" else "") + ".")
 
 
 def kind_from_text(text: str) -> tuple[dict, str]:
@@ -277,6 +299,11 @@ def kind_from_text(text: str) -> tuple[dict, str]:
         m = re.search(pat, rest, re.I)
         if m and "text_from" not in o:
             o["text_from"] = val
+            rest = rest[:m.start()] + " " + rest[m.end():]
+    for val, pat in VOICE_WORDS:
+        m = re.search(pat, rest, re.I)
+        if m and "tts" not in o:
+            o.update(tts=val, tts_manual=True)
             rest = rest[:m.start()] + " " + rest[m.end():]
     if o.get("mode") == "subs":
         o["burn_subs"] = True
@@ -341,14 +368,10 @@ def style_from_text(text: str) -> tuple[str | None, str]:
 
 def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     last = jobs_sorted()
-    o = dict(last[0]["options"]) if last else {}          # dùng lại tuỳ chọn của dự án gần nhất (giọng, chế độ…)
-    o.pop("glossary", None)
-    o.pop("ai", None)  # use ChatGPT only when requested in this Telegram message
+    o = reset_defaults(dict(last[0]["options"]) if last else {})   # dùng lại kiểu âm thanh, phụ đề, văn phong…
     ai, extra_text = extract_ai(extra_text)
     if ai:
         o["ai"] = ai
-    o["notes"] = ""
-    o.pop("text_from", None)                              # nguồn lời không kế thừa: mặc định tự chọn
     if extra_text:
         kind, extra_text = kind_from_text(extra_text)
         o.update(kind)
@@ -360,11 +383,7 @@ def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     d = S.new_job_dir(name)
     S.start_new_job(d, name, src, o, is_file=is_file, run=False)
     k = key(d.name)
-    mode = {"dub": "lồng tiếng", "subs": "chỉ phụ đề"}.get(o.get("mode"), "thuyết minh")
-    mode += {"screen": ", lời lấy từ chữ trên video", "speech": ", lời lấy từ giọng nói"}.get(o.get("text_from"), "")
-    sty = prompt_store.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
-    say(f"Đã nhận: <b>{esc(name)}</b>\nTuỳ chọn: {mode}, giọng {esc(o.get('tts', 'edge'))}"
-        f"{', in phụ đề' if o.get('burn_subs', True) else ''}, văn phong <b>{esc(sty)}</b>."
+    say(f"Đã nhận: <b>{esc(name)}</b>\n{options_text(o)}"
         + (f"\nGhi chú cho AI: <i>{esc(o['notes'])}</i>" if o.get("notes") else "") + "\nLàm thế nào?",
         [[btn("▶️ Làm tất cả", f"all:{k}")],
          [btn("📝 Dịch xong thì dừng để xem", f"until:{k}:translate")],
@@ -488,7 +507,9 @@ def approve(d: Path):
 HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới.
   Gõ thêm chữ sau link: <b>lồng tiếng</b> / <b>thuyết minh</b> / <b>phụ đề</b> = kiểu âm thanh,
-  <b>chữ</b> = lấy lời từ chữ trên video; tên văn phong thì tự chọn; còn lại là ghi chú cho AI
+  <b>chữ</b> = lấy lời từ chữ trên video; <b>giọng gốc</b> = giống nhân vật gốc (Seed-VC),
+  <b>clone</b> = VieNeu bắt chước giọng gốc (mặc định: giọng có sẵn VieNeu); tên văn phong thì tự chọn;
+  còn lại là ghi chú cho AI
   (vd: <code>link lồng tiếng, hài hước genz, nhân vật chính tên Tiểu Quất</code>)
   Không ghi kiểu thì dùng lại kiểu của dự án gần nhất.
 • /ds — 10 dự án gần nhất
@@ -602,14 +623,12 @@ def on_message(m: dict):
 
 def _start_from_existing_dir(d: Path, name: str, src: str, ai: str | None = None):
     last = [j for j in jobs_sorted() if j["id"] != d.name]
-    o = dict(last[0]["options"]) if last else {}
-    o.pop("glossary", None)
-    o.pop("ai", None)
+    o = reset_defaults(dict(last[0]["options"]) if last else {})
     if ai:
         o["ai"] = ai
     S.start_new_job(d, name, src, o, is_file=True, run=False)
     k = key(d.name)
-    say(f"Đã nhận video: <b>{esc(name)}</b>. Làm thế nào?",
+    say(f"Đã nhận video: <b>{esc(name)}</b>\n{options_text(o)}\nLàm thế nào?",
         [[btn("▶️ Làm tất cả", f"all:{k}")],
          [btn("📝 Dịch xong thì dừng để xem", f"until:{k}:translate")],
          [btn("🧩 Làm tới bước…", f"untilpick:{k}")]])

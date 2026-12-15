@@ -32,7 +32,7 @@ while true; do
   2. Dịch 1 video bằng dòng lệnh
   3. Cài / sửa thư viện
   4. Cài / sửa Seed-VC (giọng giống người gốc)
-  5. Bật / tắt VieNeu
+  5. Bật / tắt VieNeu (giọng đọc mặc định)
   6. Cập nhật yt-dlp
   7. Kiểm tra máy
   8. Tải sẵn model
