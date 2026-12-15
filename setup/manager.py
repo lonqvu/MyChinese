@@ -7,7 +7,7 @@ Lệnh:
     ensure            Kiểm tra nhanh; chỉ cài khi thư viện chưa đúng bản khoá (dùng mỗi lần mở app)
     install           Cài / sửa thư viện chính cho đúng bản khoá (làm lại bao nhiêu lần cũng được)
     seedvc            Cài / sửa Seed-VC (giọng giống người gốc) + chạy thử đổi giọng thật
-    vieneu on|off     Bật / tắt VieNeu-TTS (clone giọng tiếng Việt)
+    vieneu on|off     Bật / tắt VieNeu-TTS (giọng đọc mặc định, chạy trên máy; mặc định bật)
     ytdlp             Cập nhật trình tải video (yt-dlp) lên bản mới nhất
     check             Kiểm tra máy: GPU, ffmpeg, thư viện, API key, Seed-VC
     models [--seedvc] Tải sẵn model
@@ -135,7 +135,10 @@ def load_config() -> dict:
     except (OSError, ValueError):
         cfg = {}
     cfg.setdefault("cuda", "cu128")
-    cfg.setdefault("vieneu", False)
+    cfg.setdefault("vieneu", True)
+    if not cfg.get("vieneu_default_on"):     # bản cũ mặc định tắt VieNeu → bật 1 lần cho mọi máy; tắt lại: menu 5
+        cfg["vieneu"] = True
+        cfg["vieneu_default_on"] = True
     cfg.setdefault("overrides", {})          # {"yt-dlp": "2027.1.5"} — bản mới hơn bản khoá, do bạn chủ động cập nhật
     cfg.setdefault("seedvc_extra", [])       # thư viện Seed-VC đòi thêm khi chạy (tự phát hiện)
     return cfg
@@ -407,7 +410,21 @@ def cmd_vieneu(cfg: dict, on: bool) -> None:
     cfg["vieneu"] = on
     save_config(cfg)
     install_main(cfg)
+    ensure_vieneu_model(cfg)
     say("✓ Đã " + ("bật" if on else "tắt") + " VieNeu-TTS")
+
+
+VIENEU_MODEL_DIR = CACHE / "huggingface" / "hub" / "models--pnnbao-ump--VieNeu-TTS-v3-Turbo"
+
+
+def ensure_vieneu_model(cfg: dict) -> None:
+    """VieNeu đang bật mà chưa tải model → tải ngay lúc mở app (1 lần, ~600MB), để video đầu tiên khỏi đứng chờ.
+    Dùng đúng đường nạp của app (GPU, lỗi thì CPU). Lỗi chỉ cảnh báo: app vẫn chạy, giọng đọc lùi về Edge."""
+    if not cfg.get("vieneu") or (VIENEU_MODEL_DIR / "snapshots").is_dir():
+        return
+    say("… Tải giọng đọc VieNeu lần đầu (~600MB, chỉ 1 lần)…")
+    r = subprocess.call([str(PY), "-c", "import portable, voices_lib; voices_lib.vieneu_engine()"], cwd=APP)
+    say("✓ VieNeu sẵn sàng" if r == 0 else "! Chưa tải được VieNeu (mạng?) — tạm đọc bằng Edge, lần mở sau tự thử lại")
 
 
 def in_venv(args: list[str]) -> int:
@@ -454,7 +471,7 @@ def cmd_check() -> int:
             line("✅", mod, why)
         except Exception as e:  # noqa: BLE001
             line("❌", mod, f"{why} — lỗi {type(e).__name__}: {e}"[:110])
-    line("✅" if load_config()["vieneu"] else "➖", "VieNeu", "bật" if load_config()["vieneu"] else "tắt (chỉ cần cho --tts clone)")
+    line("✅" if load_config()["vieneu"] else "➖", "VieNeu", "bật" if load_config()["vieneu"] else "tắt — giọng đọc dùng Edge (bật lại: menu 5)")
     env = {}
     try:
         from dotenv import dotenv_values
@@ -597,6 +614,7 @@ def main() -> int:
         if a.cmd == "ensure":
             if not main_ready(cfg):
                 install_main(cfg)
+            ensure_vieneu_model(cfg)
         elif a.cmd == "install":
             install_main(cfg, force=True)
         elif a.cmd == "seedvc":
@@ -629,6 +647,7 @@ def main() -> int:
         elif a.cmd == "start":
             if not main_ready(cfg):
                 install_main(cfg)
+            ensure_vieneu_model(cfg)
             say("Đang mở Douyin Dub… (đóng cửa sổ này để tắt)")
             return subprocess.call([str(PY), str(APP / "server.py"), *a.rest], cwd=ROOT)
         elif a.cmd == "dub":
