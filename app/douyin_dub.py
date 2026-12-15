@@ -569,19 +569,23 @@ def step_screen(wd: Path, force=False):
 
 
 def cover_filter(wd: Path, style: str) -> str:
-    """Filter ffmpeg: nếu có hardsub thì làm mờ vùng đó + đặt phụ đề Việt vào giữa vùng; không thì chỉ burn phụ đề."""
+    """Filter ffmpeg: có phụ đề Trung in cứng → làm mờ dải đó, phụ đề Việt đặt đè lên với nền tối riêng
+    vừa khít từng dòng chữ Việt (dòng Việt dài, xuống 2 dòng vẫn luôn nằm trên nền). Không có → chỉ in phụ đề."""
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     if not r:
         return f"subtitles=vi.srt:force_style='{style}'"
     x, y, w, h, H = r["x"], r["y"], r["w"], r["h"], r["H"]
-    margin_v = max(int((H - (y + h * 0.8)) / H * 288), 5)      # SRT dùng hệ toạ độ cao 288
+    # đáy chữ Việt = đáy dải chữ Trung; chữ Việt nhiều dòng thì mọc lên trên, nền mọc theo
+    margin_v = max(int((H - (y + h)) / H * 288) + 2, 5)       # SRT dùng hệ toạ độ cao 288
     style = re.sub(r"MarginV=\d+", f"MarginV={margin_v}", style)
+    # BorderStyle=3: mỗi dòng có 1 ô nền (màu OutlineColour, Outline = lề quanh chữ) thay cho viền chữ
+    style = re.sub(r"(Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "", style).rstrip(",")
+    style += ",BorderStyle=3,Outline=2.5,Shadow=0,OutlineColour=&H48000000"
     spans = hardsub_spans(wd)
     enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
     # boxblur: bán kính ≤ nửa cạnh ngắn của mặt phẳng màu (chroma = 1/2 ảnh) — dải chữ thấp thì 20 bị ffmpeg từ chối
     rad = max(1, min(20, min(w, h) // 4 - 1))
-    return (f"split[a][b];[b]crop={w}:{h}:{x}:{y},boxblur={rad}:4,"
-            f"drawbox=0:0:{w}:{h}:color=black@0.45:t=fill[m];[a][m]overlay={x}:{y}{enable},"
+    return (f"split[a][b];[b]crop={w}:{h}:{x}:{y},boxblur={rad}:4[m];[a][m]overlay={x}:{y}{enable},"
             f"subtitles=vi.srt:force_style='{style}'")
 
 
