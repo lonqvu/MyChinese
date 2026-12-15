@@ -1105,18 +1105,52 @@ def _logged_call(provider: str, prompt: str, model: str | None = None) -> str:
     return out
 
 
+def _json_values(text: str) -> list:
+    """Mọi giá trị JSON (mảng / object) nằm trong câu trả lời của AI, theo thứ tự.
+    AI hay viết thêm lời giải thích, khối ```json, hoặc trả 2 mảng liền nhau → không lấy "từ [ đầu tới ] cuối"
+    (gộp cả phần thừa → JSONDecodeError "Extra data") mà đọc từng giá trị trọn vẹn một."""
+    dec, out, i = json.JSONDecoder(), [], 0
+    while True:
+        m = re.compile(r"[\[{]").search(text, i)
+        if not m:
+            return out
+        try:
+            val, end = dec.raw_decode(text, m.start())
+        except ValueError:
+            i = m.start() + 1                     # dấu [ / { nằm trong lời giải thích → dò tiếp
+            continue
+        out.append(val)
+        i = end
+
+
 def parse_json_array(text: str) -> list:
-    m = re.search(r"\[.*\]", text, re.S)
-    if not m:
-        raise ValueError("LLM không trả JSON array:\n" + text[:500])
-    return json.loads(m.group(0))
+    """Mảng JSON trong câu trả lời. Nhiều mảng (vd AI trả bản dịch rồi trả thêm bản sửa) → nối lại theo thứ tự,
+    mục sau cùng id ghi đè mục trước khi gom. Object bọc mảng ({"items": [...]}) cũng nhận."""
+    vals = _json_values(text)
+    lists = [v for v in vals if isinstance(v, list)]
+    lists += [x for v in vals if isinstance(v, dict) for x in v.values() if isinstance(x, list)] if not lists else []
+    rows = [x for lst in lists for x in lst if isinstance(x, dict)]
+    if rows or any(isinstance(v, list) for v in vals):
+        return rows
+    raise ValueError("AI không trả mảng JSON:\n" + text[:500])
 
 
 def parse_json_object(text: str) -> dict:
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("LLM không trả JSON object:\n" + text[:500])
-    return json.loads(m.group(0))
+    objs = [v for v in _json_values(text) if isinstance(v, dict)]
+    if not objs:
+        raise ValueError("AI không trả object JSON:\n" + text[:500])
+    return max(objs, key=lambda o: len(json.dumps(o, ensure_ascii=False)))   # object chính = object lớn nhất
+
+
+def ask_json_array(prompt: str, kind: str = "main") -> list:
+    """Gọi AI, lấy mảng JSON; trả sai định dạng → hỏi lại 1 lần, nhắc chỉ trả đúng 1 mảng JSON."""
+    text = llm(prompt, kind=kind)
+    try:
+        return parse_json_array(text)
+    except ValueError:
+        print("  ! AI trả sai định dạng JSON → hỏi lại 1 lần", flush=True)
+    return parse_json_array(llm(prompt + "\n\nQUAN TRỌNG: chỉ trả về ĐÚNG 1 mảng JSON hợp lệ, "
+                                         "không giải thích, không markdown.", kind=kind))
 
 
 def max_chars(s: dict) -> int:
@@ -1386,9 +1420,16 @@ def _items(segs, cps, prosody=None, parts=None):
     return out
 
 
-def _collect(text: str, segs_by_id: dict, out: dict):
-    for t in parse_json_array(text):
-        sid, parts = int(t["id"]), [p.strip() for p in t.get("parts", []) if p and p.strip()]
+def _collect(rows, segs_by_id: dict, out: dict):
+    """rows: mảng đã đọc (hoặc câu trả lời thô của AI). Bỏ qua mục hỏng thay vì làm dừng cả bước."""
+    for t in (parse_json_array(rows) if isinstance(rows, str) else rows):
+        try:
+            sid = int(t["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        parts = t.get("parts", [])
+        parts = [parts] if isinstance(parts, str) else parts if isinstance(parts, list) else []
+        parts = [str(p).strip() for p in parts if p is not None and str(p).strip()]
         if sid in segs_by_id and parts:
             out[sid] = parts
 
@@ -1419,12 +1460,21 @@ def _context(segs, i0: int, vi: dict) -> str:
     return ("\n" + "\n".join(rows)) if rows else "(không có — đây là đầu video)"
 
 
-def _run_batches(label, jobs, frac0, frac1, segs_total):
-    """jobs: [(i0, i1, prompt)] → gọi AI song song (≤ LLM_PARALLEL), trả [(i0, i1, text)] theo thứ tự."""
+def _review_one(prompt: str) -> list:
+    """Soát 1 đoạn: AI trả sai định dạng cả 2 lần → giữ nguyên bản dịch đoạn đó (không làm hỏng cả bước dịch)."""
+    try:
+        return ask_json_array(prompt)
+    except ValueError as e:
+        print(f"  ! Lượt soát 1 đoạn không đọc được kết quả ({str(e)[:120]}) → giữ bản dịch lượt 1", flush=True)
+        return []
+
+
+def _run_batches(label, jobs, frac0, frac1, segs_total, fn=None):
+    """jobs: [(i0, i1, prompt)] → gọi AI song song (≤ LLM_PARALLEL), trả [(i0, i1, kết quả)] theo thứ tự."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     res, done_n = {}, 0
     with ThreadPoolExecutor(max(1, min(LLM_PARALLEL, len(jobs)))) as ex:
-        futs = {ex.submit(llm, prompt): (i0, i1) for i0, i1, prompt in jobs}
+        futs = {ex.submit(fn or llm, prompt): (i0, i1) for i0, i1, prompt in jobs}
         for f in as_completed(futs):
             i0, i1 = futs[f]
             res[i0] = (i0, i1, f.result())
@@ -1442,7 +1492,7 @@ def _translate_pass(segs, terms, cps, sheet, prosody=None) -> dict[int, list[str
     for n_, (i0, i1) in enumerate(chunks, 1):
         prompt = prompt_store.render("translate", WD, terms=terms, sheet=sheet, context=_context(segs, i0, out),
                                      items=_items(segs[i0:i1], cps, prosody))
-        _collect(llm(prompt), by_id, out)
+        _collect(ask_json_array(prompt), by_id, out)
         print(f"  lượt 1 (dịch): {i1}/{len(segs)} câu" + (f" — đoạn {n_}/{len(chunks)}" if len(chunks) > 1 else ""),
               flush=True)
         progress(0.5 * i1 / max(len(segs), 1))
@@ -1457,8 +1507,8 @@ def _review_pass(segs, draft, terms, cps, sheet) -> dict[int, list[str]]:
                                          items=_items(segs[i0:i1], cps, parts=draft)))
             for i0, i1 in _chunks(len(segs))]
     fixed = {}
-    for _, _, text in _run_batches("lượt 2 (soát)", jobs, 0.5, 0.9, len(segs)):
-        _collect(text, by_id, fixed)
+    for _, _, rows in _run_batches("lượt 2 (soát)", jobs, 0.5, 0.9, len(segs), fn=_review_one):
+        _collect(rows, by_id, fixed)
     out.update(fixed)
     return out
 
@@ -1477,7 +1527,10 @@ def _fix_lengths(segs, final, cps, sheet) -> int:
         return 0
     prompt = prompt_store.render("shorten", WD, sheet=sheet, items=bad)
     fixed = {}
-    _collect(llm(prompt), {b["id"]: b for b in bad}, fixed)
+    try:
+        _collect(ask_json_array(prompt), {b["id"]: b for b in bad}, fixed)
+    except ValueError as e:
+        print(f"  ! Không đọc được kết quả rút gọn ({str(e)[:120]}) → giữ câu cũ", flush=True)
     n = 0
     for b in bad:
         if len(fixed.get(b["id"], [])) == len(b["parts"]):   # sai số vế thì giữ bản cũ
@@ -1492,7 +1545,10 @@ def _repair_counts(segs, final, terms, cps, sheet) -> int:
     if not bad:
         return 0
     prompt = prompt_store.render("repair_counts", WD, terms=terms, sheet=sheet, items=_items(bad, cps, parts=final))
-    _collect(llm(prompt), {s["id"]: s for s in bad}, final)
+    try:
+        _collect(ask_json_array(prompt), {s["id"]: s for s in bad}, final)
+    except ValueError as e:
+        print(f"  ! Không đọc được kết quả hỏi lại ({str(e)[:120]}) → gộp cả câu", flush=True)
     return len(bad)
 
 
@@ -2479,7 +2535,12 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict, sheet: str = "") -> 
     prompt = prompt_store.render("sync_rewrite", WD, terms=terms, sheet=sheet or "(chưa có)", items=items)
     want = {k for k, _ in bad}
     out = {}
-    for t in parse_json_array(llm(prompt, kind="fast")):
+    try:
+        rows = ask_json_array(prompt, kind="fast")
+    except ValueError as e:
+        print(f"  ! Không đọc được câu viết lại ({str(e)[:120]}) → giữ nguyên vòng này", flush=True)
+        rows = []
+    for t in rows:
         try:
             k = int(t.get("key"))
         except (TypeError, ValueError):
@@ -2729,7 +2790,7 @@ def step_package(wd: Path, force=False):
     prompt = prompt_store.render("package", WD, name=st.get("name", ""), terms=terms, script=script)
     try:
         text = llm(prompt, kind="light")
-        pkg = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+        pkg = parse_json_object(text)
     except Exception as e:  # noqa: BLE001  — bước phụ: hỏng thì vẫn giữ video, tiêu đề sửa tay lúc duyệt
         print(f"  ! Không viết được tiêu đề/mô tả ({type(e).__name__}: {str(e)[:200]}). Sửa tay lúc duyệt.")
         return
