@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import json
 import os
+import math
 import re
 import shutil
 import subprocess
@@ -568,24 +569,58 @@ def step_screen(wd: Path, force=False):
     print(f"  Nguồn lời: chữ trên video ({len(segs)} dòng)")
 
 
-def cover_filter(wd: Path, style: str) -> str:
-    """Filter ffmpeg: có phụ đề Trung in cứng → làm mờ dải đó, phụ đề Việt đặt đè lên với nền tối riêng
-    vừa khít từng dòng chữ Việt (dòng Việt dài, xuống 2 dòng vẫn luôn nằm trên nền). Không có → chỉ in phụ đề."""
+def _sub_lines(wd: Path, font_px: float, avail_px: float) -> int:
+    """Số dòng nhiều nhất mà 1 câu phụ đề Việt (không tính chữ trên hình) chiếm khi libass tự xuống dòng."""
+    srt = wd / "vi.srt"
+    if not srt.exists():
+        return 2
+    texts = [t for t in re.split(r"\n\s*\n", srt.read_text(encoding="utf-8"))
+             if t.strip() and "{\\an8}" not in t]
+    texts = [" ".join(t.strip().split("\n")[2:]) for t in texts]
+    try:
+        from PIL import ImageFont
+        f = ImageFont.truetype(str(_FONT_FILE), 100)
+        sc = font_px * 0.65 / 100                   # đo thật: libass vẽ Be Vietnam Pro cỡ em ≈ 0.65 × FontSize
+        width = lambda t: f.getlength(t) * sc  # noqa: E731
+    except Exception:  # noqa: BLE001  (thiếu Pillow / font) → ước lượng theo số ký tự
+        width = lambda t: len(t) * font_px * 0.36  # noqa: E731
+    n = 1
+    for t in texts:
+        n = max(n, math.ceil(width(t) * 1.08 / max(avail_px, 1)))     # +8% dự phòng cho cách libass ngắt dòng
+    return min(n, 4)
+
+
+def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
+    """Filter ffmpeg: có phụ đề Trung in cứng → 1 dải nền DUY NHẤT (làm mờ + tối) che chữ Trung, cao vừa đủ cho câu
+    Việt dài nhất; chữ Việt chỉ có viền, đặt trong dải (không thêm ô nền riêng → không còn 2 lớp).
+    Không có chữ Trung → chỉ in phụ đề."""
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     if not r:
         return f"subtitles=vi.srt:force_style='{style}'"
-    x, y, w, h, H = r["x"], r["y"], r["w"], r["h"], r["H"]
-    # đáy chữ Việt = đáy dải chữ Trung; chữ Việt nhiều dòng thì mọc lên trên, nền mọc theo
-    margin_v = max(int((H - (y + h)) / H * 288) + 2, 5)       # SRT dùng hệ toạ độ cao 288
+    x, y, w, h = r["x"], r["y"], r["w"], r["h"]
+    H = H or r["H"]
+    W = W or r.get("W") or int(H * 9 / 16)
+    k = H / 288                                               # SRT: libass dùng hệ toạ độ cao 288
+    size = float((re.search(r"FontSize=([\d.]+)", style) or [0, 16])[1])
+    margin_lr = int((re.search(r"MarginL=(\d+)", style) or [0, 12])[1])
+    font_px, pad = size * k, max(int(size * k * 0.35), 6)
+    n = _sub_lines(wd, font_px, W - 2 * margin_lr * W / 384)
+    bottom = min(y + h + pad // 2, H)
+    top = max(min(y, bottom - int(n * font_px * 1.02) - 2 * pad), 0)   # 1 dòng libass cao ≈ FontSize
+    x0, x1 = (0, W) if n > 1 else (max(min(x, int(W * 0.06)), 0), min(max(x + w, int(W * 0.94)), W))
+    x0, top = x0 // 2 * 2, top // 2 * 2
+    bw, bh = (x1 - x0) // 2 * 2, (bottom - top) // 2 * 2
+    # đáy chữ Việt cách đáy dải 1 khoảng đệm; câu nhiều dòng mọc lên trên, vẫn nằm trong dải
+    margin_v = max(int((H - (top + bh) + pad) / k), 2)
     style = re.sub(r"MarginV=\d+", f"MarginV={margin_v}", style)
-    # BorderStyle=3: mỗi dòng có 1 ô nền (màu OutlineColour, Outline = lề quanh chữ) thay cho viền chữ
     style = re.sub(r"(Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "", style).rstrip(",")
-    style += ",BorderStyle=3,Outline=2.5,Shadow=0,OutlineColour=&H48000000"
+    style += ",BorderStyle=1,Outline=1.6,Shadow=0,OutlineColour=&H00000000"
     spans = hardsub_spans(wd)
     enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
-    # boxblur: bán kính ≤ nửa cạnh ngắn của mặt phẳng màu (chroma = 1/2 ảnh) — dải chữ thấp thì 20 bị ffmpeg từ chối
-    rad = max(1, min(20, min(w, h) // 4 - 1))
-    return (f"split[a][b];[b]crop={w}:{h}:{x}:{y},boxblur={rad}:4[m];[a][m]overlay={x}:{y}{enable},"
+    # boxblur: bán kính ≤ nửa cạnh ngắn của mặt phẳng màu (chroma = 1/2 ảnh) — dải thấp thì 20 bị ffmpeg từ chối
+    rad = max(1, min(20, min(bw, bh) // 4 - 1))
+    return (f"split[a][b];[b]crop={bw}:{bh}:{x0}:{top},boxblur={rad}:4,"
+            f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.45:t=fill[m];[a][m]overlay={x0}:{top}{enable},"
             f"subtitles=vi.srt:force_style='{style}'")
 
 
@@ -2569,7 +2604,7 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         font, fdir = subtitle_font(wd)
         style = (f"FontName={font},FontSize={size},Outline=1.5,Shadow=0.6,BackColour=&H80000000,"
                  f"MarginL=12,MarginR=12,MarginV=40")
-        vf = cover_filter(wd, style)
+        vf = cover_filter(wd, style, w, h)
         if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
             vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
         cmd += ["-vf", vf, *video_encoder()]
