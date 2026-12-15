@@ -74,6 +74,14 @@ Chất lượng dịch thấp hơn Claude/GPT một chút; Ollama và các bư�
 | render (ffmpeg) | CPU | — |
 Ép chạy CPU: đặt `DEVICE=cpu` trong `.env`.
 
+## Chất lượng âm thanh / hình ảnh
+- Câu đọc được **cắt lặng đầu/cuối** trước khi khớp thời gian → giọng vào đúng lúc, ít phải đọc nhanh (tối đa `MAX_SPEEDUP`, mặc định 1.25x).
+- Mọi câu đưa về **cùng mức to**, có fade 2 đầu, nén đỉnh mềm → không câu to câu nhỏ, không rè.
+- **Nhạc nền tự nhỏ khi có lời** (`DUCK_RATIO`), chuẩn hoá độ to 2 lượt về `MIX_LUFS` (-14).
+- Lồng tiếng trên GPU tách giọng bằng `htdemucs_ft` (ít tiếng Trung lọt vào nhạc nền). Tải trước: menu 8.
+- Xuất video `VIDEO_QUALITY=high` (x264 CRF 18 / NVENC CQ 19), yuv420p, faststart; phụ đề font Be Vietnam Pro.
+- Đặt các biến trên trong `.env` để chỉnh lại (xem `.env.example`).
+
 ## Lỗi hay gặp
 | Lỗi | Cách sửa |
 |---|---|
