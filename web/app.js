@@ -1121,7 +1121,7 @@ async function viewAddons(main) {
       ${row("models", "Model nhận dạng và tách giọng", "Tải trước để lần dịch đầu tiên không phải chờ tải.", "Khoảng 2 GB", null).replace('data-install="models">Cài', 'data-install="models">Tải')}
       ${row("claude_code", "Claude Code", "Để dịch bằng gói Claude Pro hoặc Max của bạn, không cần API key. Cài xong cần đăng nhập 1 lần.",
         "Mở PowerShell, gõ claude để đăng nhập", a.claude_code)}
-      ${row("codex", "Codex CLI (ChatGPT)", "Dùng gói ChatGPT của bạn (kể cả Go) làm AI phụ: viết tiêu đề, mô tả, hashtag. Cài xong cần đăng nhập 1 lần.",
+      ${row("codex", "Codex CLI (ChatGPT)", "Dùng gói ChatGPT của bạn (kể cả Go) để dịch, soát và viết tiêu đề — AI mặc định của app. Cài xong cần đăng nhập 1 lần.",
         "Mở PowerShell, gõ codex login", a.codex)}
       ${row("seedvc", "Seed-VC", "Đổi giọng đọc thành giọng của chính người trong video. Chạy trên GPU, không tốn phí.", "Khoảng 5 GB, cần GPU từ 6 GB", a.seedvc)}
       ${row("vieneu", "VieNeu", "Clone giọng tiếng Việt từ giọng mẫu. Một lựa chọn khác cho giọng giống người gốc.", "Khoảng 1 GB", a.vieneu)}

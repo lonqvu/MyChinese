@@ -928,14 +928,18 @@ def _llm_codex(prompt: str) -> str:
                "-o", str(out_f), "-"]
         if os.getenv("CODEX_MODEL"):
             cmd[2:2] = ["-m", os.environ["CODEX_MODEL"]]
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=600, cwd=tmp)
+        limit = int(os.getenv("CODEX_TIMEOUT") or "900")
+        try:
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=limit, cwd=tmp)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"ChatGPT (Codex) không trả lời sau {max(limit // 60, 1)} phút") from None
         out = out_f.read_text(encoding="utf-8").strip() if out_f.exists() else ""
     if r.returncode != 0 or not out:
         msg = (r.stderr or r.stdout or "").strip()[-400:]
         if re.search(r"login|not logged|unauthori[sz]ed|401", msg, re.I):
             raise RuntimeError(f"Codex chưa đăng nhập ChatGPT. Mở PowerShell gõ: codex login. Chi tiết: {msg}")
-        if re.search(r"usage limit|rate limit|limit reached|429", msg, re.I):
+        if re.search(r"usage limit|rate limit|limit reached|\b429\b|you['’]?ve hit", msg, re.I):
             raise RuntimeError("Hết hạn mức ChatGPT/Codex lúc này.")
         raise RuntimeError(f"Codex lỗi: {msg}")
     return out
@@ -2356,7 +2360,7 @@ def step_tts(wd: Path, force=False):
                  else "Microsoft Edge" + (" — bật VieNeu (menu 5) để khỏi bị chặn" if TTS_BASE == "auto" else "")),
               flush=True)
     if draft:
-        print("  đọc nháp bằng giọng Edge để khớp thời gian; đổi giọng Seed-VC làm 1 lần ở cuối bước 6b")
+        print("  đọc nháp bằng giọng thường để khớp thời gian; đổi giọng Seed-VC làm 1 lần ở cuối bước 6b")
     voices = {resolve_spk(wd, r[0]["spk"]): spk_voice(wd, resolve_spk(wd, r[0]["spk"])) for r in rows}
     if any(voices.values()):
         print("  giọng: " + ", ".join(f"người {k + 1} → {v or TTS_ENGINE}" for k, v in sorted(voices.items())))
@@ -2395,7 +2399,16 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict, sheet: str = "") -> 
                       "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
                       "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})
     prompt = prompt_store.render("sync_rewrite", WD, terms=terms, sheet=sheet or "(chưa có)", items=items)
-    return {int(t["key"]): t["vi"].strip() for t in parse_json_array(llm(prompt, kind="fast")) if t.get("vi")}
+    want = {k for k, _ in bad}
+    out = {}
+    for t in parse_json_array(llm(prompt, kind="fast")):
+        try:
+            k = int(t.get("key"))
+        except (TypeError, ValueError):
+            continue
+        if k in want and isinstance(t.get("vi"), str) and t["vi"].strip():
+            out[k] = t["vi"].strip()
+    return out
 
 
 def _apply_text(segs: list, s_id: int, j: int, text: str):

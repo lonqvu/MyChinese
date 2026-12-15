@@ -260,7 +260,9 @@ def codex_ready() -> tuple[bool, str]:
     try:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "o.txt"
-            r = subprocess.run([exe, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never",
+            model = env_with_dotenv().get("CODEX_MODEL") or ""
+            r = subprocess.run([exe, "exec", *(["-m", model] if model else []), "--skip-git-repo-check",
+                                "--sandbox", "read-only", "--color", "never",
                                 "-o", str(out), "-"], input="Reply with exactly: OK", capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=180, cwd=tmp)
             txt = out.read_text(encoding="utf-8").strip() if out.exists() else ""
