@@ -193,6 +193,11 @@ def step_hardsub(wd: Path, force=False):
     print("[2b] Dò phụ đề Trung in cứng (OCR)")
     if done(wd, "hardsub.json", "screen_overlay_text.json", force=force):
         return
+    if (wd / "hardsub.json").exists() and not force:
+        # Dự án cũ (trước khi có chữ riêng trên hình): không OCR lại cả video, giữ kết quả cũ.
+        write_json(wd / "screen_overlay_text.json", [])
+        print("  (skip — đã có hardsub.json)")
+        return
     try:
         import cv2
         from rapidocr_onnxruntime import RapidOCR
@@ -284,9 +289,16 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
                 overlay_found.append(row)
             if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
                 found.append(row)
-    write_json(wd / "screen_overlay_text.json", _overlay_events(overlay_found, H) if H else [])
+    def save_overlays(band: tuple[float, float] | None = None):
+        # Chữ nằm trong dải phụ đề Trung là phụ đề của lời nói, không phải chữ riêng trên hình
+        # → bỏ ra, nếu không cùng 1 câu sẽ bị dịch và hiện 2 lần.
+        rows = [r for r in overlay_found
+                if not band or not band[0] <= (r[3] + r[5]) / 2 <= band[1]]
+        write_json(wd / "screen_overlay_text.json", _overlay_events(rows, H) if H else [])
+
     if not found:
-        print(f"  Không thấy phụ đề Trung lặp lại ({len(frames)} frames checked)")
+        save_overlays()
+        print(f"  Không thấy phụ đề Trung lặp lại ({len(frames)} khung đã đọc)")
         return {}
     cy = np.array([(f[3] + f[5]) / 2 for f in found])
     hh = np.array([f[5] - f[3] for f in found])
@@ -296,7 +308,8 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     keep = [f for f, ok in zip(found, np.abs(cy - np.median(cy[near])) < np.median(hh[near]) * 0.6) if ok]
     frames_with_text = len({f[0] for f in keep})
     if frames_with_text < len(frames) * 0.2:
-        print(f"  Không thấy phụ đề Trung lặp lại ({frames_with_text}/{len(frames)} frames)")
+        save_overlays()
+        print(f"  Không thấy phụ đề Trung lặp lại ({frames_with_text}/{len(frames)} khung)")
         return {}
     texts = []
     for t, text, *_ in sorted(keep):
@@ -309,6 +322,7 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     pad = int(H * 0.015)
     y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
     y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
+    save_overlays((y1, y2))
     print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, y={y1}..{y2}/{H}px")
     return {"x": 0, "y": y1, "w": W, "h": y2 - y1, "W": W, "H": H}
 
@@ -436,14 +450,20 @@ def _merge_screen_lines(primary: list[dict], extras: list[dict]) -> list[dict]:
     return sorted(out, key=lambda x: (x["start"], x["end"]))
 
 
-def _add_overlay_segments(segs: list[dict], lines: list[dict]) -> int:
-    """Append independent screen titles to ASR segments; deduplicate matching text."""
+def _covers(line: str, other: str) -> bool:
+    """Dòng chữ trên hình trùng (hoặc nằm trong) 1 câu khác: câu ASR dài thường gồm nhiều dòng phụ đề."""
+    a, b = "".join(HAN.findall(line)), "".join(HAN.findall(other))
+    return bool(a) and (_same_line(a, b) or (len(a) >= 2 and a in b))
+
+
+def _add_overlay_segments(segs: list[dict], lines: list[dict], subtitle_lines: list[dict] = ()) -> int:
+    """Thêm chữ riêng trên hình (tiêu đề, thẻ chữ) vào câu ASR; bỏ dòng trùng lời nói hoặc phụ đề Trung."""
     added = 0
     next_id = max((int(s.get("id", -1)) for s in segs), default=-1) + 1
     for line in lines:
-        duplicate = any(_same_line(line["zh"], s.get("zh", "")) and
+        duplicate = any(_covers(line["zh"], s.get("zh", "")) and
                         line["start"] <= s["end"] + 0.5 and s["start"] <= line["end"] + 0.5
-                        for s in segs)
+                        for s in [*segs, *subtitle_lines])
         if duplicate:
             continue
         start, end, text = line["start"], line["end"], line["zh"]
@@ -459,8 +479,11 @@ def _add_overlay_segments(segs: list[dict], lines: list[dict]) -> int:
 def step_screen(wd: Path, force=False):
     """Use speech when present, supplementing it with independent OCR title cards."""
     print("[3e] Chọn nguồn lời: giọng nói hoặc chữ trên video")
-    source_state = read_json(wd / "text_source.json", {}) if (wd / "text_source.json").exists() else {}
-    if source_state.get("hybrid_ocr") and done(wd, "text_source.json", force=force):
+    if done(wd, "text_source.json", force=force):
+        state = read_json(wd / "text_source.json")
+        if not state.get("hybrid_ocr"):
+            # Dự án cũ: giữ nguyên nguồn lời đã chọn, không chèn câu mới vào bản đã dịch.
+            write_json(wd / "text_source.json", {**state, "hybrid_ocr": True})
         print(f"  Nguồn lời: {'chữ trên video' if screen_mode(wd) else 'giọng nói'}")
         return
     _SCREEN.pop(str(wd), None)
@@ -477,7 +500,7 @@ def step_screen(wd: Path, force=False):
         ocr_chars = sum(_han_count(t["zh"]) for t in {t["zh"]: t for t in ocr}.values())
         ocr_chars += sum(_han_count(t["zh"]) for t in overlays)
         if segs and (not region and not overlays or asr_chars >= max(8, 0.35 * ocr_chars)):
-            added = _add_overlay_segments(segs, overlays)
+            added = _add_overlay_segments(segs, overlays, ocr)
             if added:
                 write_json(wd / "segments.zh.json", segs)
                 print(f"  Bổ sung {added} dòng chữ riêng trên hình")
@@ -871,7 +894,7 @@ def _claude_limit_error(message: str) -> bool:
     """Nhận diện cả thông báo giới hạn tuần của Claude Code và các biến thể rate limit."""
     return bool(re.search(
         r"usage limit|rate limit|limit reached|weekly.{0,40}limit|limit.{0,40}weekly|"
-        r"you['’]?ve hit.{0,40}limit|resets?\s+[a-z]{3,}|hết hạn mức|giới hạn tuần|"
+        r"you['’]?ve hit.{0,40}limit|limit.{0,80}resets?\s+(?:at|in|on)\b|hết hạn mức|giới hạn tuần|"
         r"đã hết.{0,20}hạn mức",
         message, re.I))
 
@@ -1402,11 +1425,15 @@ def step_subtitle(wd: Path, force=False):
                 if vstart > start + 0.25 or end > vend + 0.65:
                     corrected += 1
                 start, end = vstart, max(vend, vstart + 0.8)
-        if n < len(rows):
-            end = min(end, rows[n][2]["start"])
+        # Chữ riêng trên hình hiện ở góc trên, độc lập với phụ đề lời nói: mỗi loại chỉ bị cắt bởi dòng
+        # kế tiếp cùng loại → thẻ chữ hiện giữa câu không làm phụ đề lời nói tắt sớm.
+        overlay = bool(s.get("overlay_text"))
+        nxt = next((r for r in rows[n:] if bool(r[0].get("overlay_text")) == overlay), None)
+        if nxt:
+            end = min(end, nxt[2]["start"])
         if end <= start:
             end = start + 0.5
-        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", p, ""]
+        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if overlay else "") + p, ""]
     (wd / "vi.srt").write_text("\n".join(lines), encoding="utf-8")
     if corrected:
         print(f"  Dùng hoạt động giọng nói để sửa mốc thời gian {corrected} phụ đề")

@@ -9,8 +9,8 @@ Lệnh:
   /ds                   → 10 dự án gần nhất
   /xem [số]             → tình trạng 1 dự án + nút thao tác
   /tiep [số]            → chạy tiếp từ bước còn dở
-  Th?m <code>chatgpt</code> v?o cu?i link/l?nh d? d?ng ChatGPT l?m AI ch?nh; b? qua th? n?y th? d?ng AI m?c d?nh.
-  Vd: g?i link k?m ch? chatgpt; <code>/tiep 2 chatgpt</code>; <code>/buoc 2 dich chatgpt</code>.
+  Thêm chữ chatgpt vào cuối link / lệnh chạy (/tiep, /lamlai, /buoc, /kieu) để dùng ChatGPT làm AI chính
+  cho lần đó; không ghi thì dùng AI mặc định trong Cài đặt. Vd: /tiep 2 chatgpt, /buoc 2 dich chatgpt
   /lamlai [số]          → làm lại giọng + video sau khi sửa lời (không dịch lại)
   /buoc [số] dich doc xuat …   → chạy đúng các bước chỉ định
   /sua [số] <câu> <lời mới>    → sửa 1 câu tiếng Việt
@@ -283,7 +283,7 @@ def kind_from_text(text: str) -> tuple[dict, str]:
     return o, re.sub(r"\s{2,}", " ", rest).strip(" ,.;-|")
 
 
-def change_kind(d: Path, text: str):
+def change_kind(d: Path, text: str, ai: str | None = None):
     """/kieu [dự án] lồng tiếng|thuyết minh|phụ đề → đổi kiểu âm thanh, chỉ làm lại phần cần (không dịch lại)."""
     kind, _ = kind_from_text(text)
     new = kind.get("mode")
@@ -304,7 +304,7 @@ def change_kind(d: Path, text: str):
         steps = ["mix", "render"]                          # thuyết minh ↔ lồng tiếng: chỉ khác trộn tiếng gốc
     else:
         steps = ["voices", "tts", "sync", "subtitle", "mix", "render"]   # từ chỉ phụ đề → phải đọc tiếng Việt
-    opts = {"mode": new, **({"burn_subs": True} if new == "subs" else {})}
+    opts = {"mode": new, **({"burn_subs": True} if new == "subs" else {}), **({"ai": ai} if ai is not None else {})}
     S.rerun(d, "custom", opts, extra=["--steps", ",".join(steps), "--force"])
     say(f"🔁 Đổi sang <b>{MODE_VI[new]}</b>: {esc(S.job_summary(d)['name'])}\n"
         f"Làm lại {len(steps)} bước: {', '.join(STEP_VI[x] for x in steps)} (không dịch lại).",
@@ -494,6 +494,7 @@ HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • /ds — 10 dự án gần nhất
 • /xem 2 — tình trạng dự án số 2 (bỏ số = mới nhất)
 • /tiep 2 — chạy tiếp phần còn dở
+  Thêm <code>chatgpt</code> sau link hoặc lệnh chạy (/tiep /lamlai /buoc /kieu) = dùng ChatGPT làm AI chính lần đó
 • /lamlai 2 — làm lại giọng + video sau khi sửa lời
 • /buoc 2 dich doc dongbo xuat — chạy đúng các bước này
   (hoặc khoảng: <code>/buoc 2 doc-xuat</code>; <code>/buoc 2 all</code> = tất cả)
@@ -551,8 +552,12 @@ def on_message(m: dict):
     arg = args[0] if args and (args[0].isdigit() or (S.JOBS / args[0]).is_dir()) else None
     if arg:
         args = args[1:]
-    ai = "chatgpt" if any(x.lower() == "chatgpt" for x in args) else ""
-    args = [x for x in args if x.lower() != "chatgpt"]
+    ai = None
+    if cmd in ("/tiep", "/lamlai", "/buoc", "/kieu"):
+        # Chọn AI theo từng lệnh chạy: có chữ chatgpt → ChatGPT, không có → AI mặc định ("" xoá lựa chọn cũ).
+        # Lệnh sửa chữ (/sua, /tieude, /mota) giữ nguyên chữ "chatgpt" nằm trong lời người dùng.
+        ai = "chatgpt" if any(x.lower() == "chatgpt" for x in args) else ""
+        args = [x for x in args if x.lower() != "chatgpt"]
     d = pick_job(arg)
     if not d or not d.exists():
         return say("Không tìm thấy dự án. Gõ /ds để xem danh sách.")
@@ -568,14 +573,14 @@ def on_message(m: dict):
     if cmd == "/tiep":
         return _run(d, "continue", ai=ai)
     if cmd == "/lamlai":
-        return _run(d, "rebuild")
+        return _run(d, "rebuild", ai=ai)
     if cmd == "/dung":
         S.stop_job(d.name)
         return say("⏹ Đã dừng.")
     if cmd == "/video":
         return send_output(d)
     if cmd == "/kieu":
-        return change_kind(d, " ".join(args))
+        return change_kind(d, " ".join(args), ai=ai)
     if cmd == "/buoc":
         if not args:
             return say("Chọn bước:", pick_keyboard(d))
