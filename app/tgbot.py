@@ -30,6 +30,7 @@ from pathlib import Path
 import requests
 
 import notify
+import profiles
 import publish
 import prompt_store
 
@@ -262,6 +263,7 @@ TEXT_WORDS = [                         # nguồn lời
     ("screen", r"(?:lời\s*)?(?:từ\s*|tu\s*)?\bchữ(?!\w)(?:\s*trên\s*video)?|(?:tu\s*)?\bchu\s*tren\s*video"),
     ("speech", r"(?:lời\s*)?(?:từ\s*)?giọng\s*nói|giong\s*noi"),
 ]
+MEME_WORD = r"\bmeme\b|\bmim\b|toàn\s*chữ|toan\s*chu"   # video meme / toàn chữ
 VOICE_WORDS = [                        # chọn cách đọc cho riêng link này (mặc định: giọng có sẵn VieNeu)
     ("vc", r"giọng\s*gốc|giong\s*goc|seed-?vc"),
     ("clone", r"\bclone\b|nhân\s*bản\s*giọng|nhan\s*ban\s*giong"),
@@ -272,6 +274,11 @@ MODE_VI = {"dub": "lồng tiếng", "subs": "chỉ phụ đề", "narrate": "thu
 def reset_defaults(o: dict) -> dict:
     """Tuỳ chọn dùng lại từ dự án trước, trừ những thứ chỉ áp cho 1 video: giọng (về mặc định VieNeu),
     nguồn lời, ghi chú, AI, thuật ngữ."""
+    if o.pop("video_kind", None) == "meme":       # video trước là meme → kiểu âm thanh của meme không áp cho video sau
+        o.pop("mode", None)
+    if o.pop("profile", None):                   # video trước theo hồ sơ → video sau (không ghi hồ sơ) về mặc định
+        for k in ("mode", "style", "burn_subs", "single_speaker", "orig_vol"):
+            o.pop(k, None)
     for k in ("glossary", "ai", "text_from", "voice", "tts", "tts_manual"):
         o.pop(k, None)
     o["notes"] = ""
@@ -280,7 +287,12 @@ def reset_defaults(o: dict) -> dict:
 
 def options_text(o: dict) -> str:
     mode = {"dub": "lồng tiếng", "subs": "chỉ phụ đề"}.get(o.get("mode"), "thuyết minh")
-    mode += {"screen": ", lời lấy từ chữ trên video", "speech": ", lời lấy từ giọng nói"}.get(o.get("text_from"), "")
+    if o.get("video_kind") == "meme":
+        mode = "video meme, " + mode
+    else:
+        mode += {"screen": ", lời lấy từ chữ trên video", "speech": ", lời lấy từ giọng nói"}.get(o.get("text_from"), "")
+    if o.get("profile"):
+        mode = f"hồ sơ <b>{esc(o['profile'])}</b> — " + mode
     sty = prompt_store.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
     voice = "" if o.get("mode") == "subs" else f", giọng <b>{esc(S.voice_label(o))}</b>"
     return (f"Tuỳ chọn: {mode}{voice}{', in phụ đề' if o.get('burn_subs', True) else ''}, văn phong <b>{esc(sty)}</b>"
@@ -295,6 +307,12 @@ def kind_from_text(text: str) -> tuple[dict, str]:
         if m and "mode" not in o:
             o["mode"] = val
             rest = rest[:m.start()] + " " + rest[m.end():]
+    m = re.search(MEME_WORD, rest, re.I)
+    if m:
+        o["video_kind"] = "meme"
+        o["text_from"] = "screen"
+        o.setdefault("mode", "subs")             # meme: mặc định giữ nhạc gốc, chỉ in chữ Việt
+        rest = rest[:m.start()] + " " + rest[m.end():]
     for val, pat in TEXT_WORDS:
         m = re.search(pat, rest, re.I)
         if m and "text_from" not in o:
@@ -370,6 +388,9 @@ def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
     last = jobs_sorted()
     o = reset_defaults(dict(last[0]["options"]) if last else {})   # dùng lại kiểu âm thanh, phụ đề, văn phong…
     ai, extra_text = extract_ai(extra_text)
+    prof, extra_text = profiles.from_text(extra_text)
+    if prof:                                     # "link @TikTok A" → làm theo hồ sơ, chữ khác gõ kèm vẫn được áp thêm
+        o = profiles.apply(prof)
     if ai:
         o["ai"] = ai
     if extra_text:
@@ -379,7 +400,7 @@ def new_job_from(src: str, name: str, is_file: bool, extra_text: str = ""):
         style, notes = style_from_text(extra_text)
         if style:
             o["style"] = style
-        o["notes"] = notes
+        o["notes"] = " ".join(x for x in ((o.get("notes") or "") if prof else "", notes) if x)   # ghi chú hồ sơ + chữ gõ thêm
     d = S.new_job_dir(name)
     S.start_new_job(d, name, src, o, is_file=is_file, run=False)
     k = key(d.name)
@@ -458,6 +479,9 @@ def ask_approval(d: Path, task) -> bool:
         return False
     j = S.job_summary(d)
     head = f"🟡 <b>Chờ duyệt:</b> {esc(j['name'])}"
+    prof = (S.read_json(d / "state.json", {}).get("options") or {}).get("profile")
+    if prof:
+        head += f"\n📌 Đăng lên: <b>{esc(prof)}</b>"
     if j.get("sync"):
         sy = j["sync"]
         head += f"\nĐồng bộ {sy['ok']}/{sy['parts']}" + (f", {sy['review']} vế nên xem lại" if sy["review"] else "")
@@ -507,6 +531,7 @@ def approve(d: Path):
 HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • Gửi <b>link</b> Douyin/Bilibili/YouTube hoặc <b>video</b> (≤20MB) để tạo dự án mới.
   Gõ thêm chữ sau link: <b>lồng tiếng</b> / <b>thuyết minh</b> / <b>phụ đề</b> = kiểu âm thanh,
+  <b>meme</b> = video meme / toàn chữ (dịch chữ trên hình, in đè đúng chỗ, giữ nhạc gốc);
   <b>chữ</b> = lấy lời từ chữ trên video; <b>giọng gốc</b> = giống nhân vật gốc (Seed-VC),
   <b>clone</b> = VieNeu bắt chước giọng gốc (mặc định: giọng có sẵn VieNeu); tên văn phong thì tự chọn;
   còn lại là ghi chú cho AI
@@ -524,7 +549,8 @@ HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • /tieude 2 tiêu đề mới · /mota 2 mô tả mới
 • /kieu 2 longtieng — đổi kiểu (longtieng / thuyetminh / phude), không dịch lại
 • /dung 2 · /video 2
-• <b>Theo dõi kênh</b>: /theodoi link-kênh — có video mới là tự làm · /kenh — danh sách · /kiemtra · /botheodoi 1
+• <b>Hồ sơ</b>: /hoso — danh sách; gửi <code>link @tên-hồ-sơ</code> = làm theo hồ sơ đó
+• <b>Theo dõi kênh</b>: /theodoi link-kênh [@hồ-sơ] — có video mới là tự làm · /kenh — danh sách · /kiemtra · /botheodoi 1
 Tên bước: lay, tach, phude, nghe, ngudieu, giong, thuatngu, dich, doc, dongbo, srt, tron, xuat, tieude
 Video làm xong sẽ <b>chờ bạn duyệt</b>, chưa duyệt thì không đăng."""
 
@@ -547,7 +573,8 @@ def on_message(m: dict):
         return
     url = URL_RE.search(text)
     if url and not text.startswith("/") and re.search(r"douyin\.com/user/", url.group(0)):
-        return watch_cmd("/theodoi", [url.group(0)])      # link trang cá nhân → theo dõi kênh, không phải 1 video
+        meme = ["meme"] if re.search(r"\bmeme\b|toàn\s*chữ|toan\s*chu", text, re.I) else []
+        return watch_cmd("/theodoi", [url.group(0), *meme])   # link trang cá nhân → theo dõi kênh, không phải 1 video
     if url and not text.startswith("/"):
         name = re.sub(r"^https?://(www\.)?", "", url.group(0))[:60]
         rest = share_notes(text[:url.start()], text[url.end():])
@@ -558,6 +585,13 @@ def on_message(m: dict):
     cmd = cmd.split("@")[0].lower()
     if cmd in ("/start", "/help"):
         return say(HELP)
+    if cmd == "/hoso":
+        ps = profiles.load()
+        if not ps:
+            return say("Chưa có hồ sơ nào. Tạo trên web: chọn tuỳ chọn khi dịch video → <b>Lưu thành hồ sơ</b>.")
+        return say("📌 Hồ sơ cấu hình:\n" + "\n".join(f"• <b>{esc(p['name'])}</b> — {esc(profiles.summary(p))}" for p in ps)
+                   + "\n\nDùng: gửi link kèm tên hồ sơ, vd <code>link @" + esc(ps[0]["name"]) + "</code>; "
+                   "theo dõi kênh: <code>/theodoi link-kênh @" + esc(ps[0]["name"]) + "</code>")
     if cmd == "/cho":
         js = [j for j in jobs_sorted() if j.get("review") == "pending"]
         if not js:
@@ -638,14 +672,20 @@ def watch_cmd(cmd: str, args: list[str]):
     import watcher
     if cmd == "/theodoi":
         if not args:
-            return say("Cú pháp: <code>/theodoi link-trang-cá-nhân-kênh</code>\n"
+            return say("Cú pháp: <code>/theodoi link-trang-cá-nhân-kênh</code> (thêm chữ <code>meme</code> nếu là kênh meme / toàn chữ)\n"
                        "Trên Douyin: mở kênh → ⋯ / Chia sẻ → Sao chép liên kết, rồi dán vào đây.")
+        prof, text = profiles.from_text(" ".join(args))
         try:
-            ch = watcher.add(" ".join(args))
+            ch = watcher.add(text)
         except ValueError as e:
             return say(f"❌ {esc(e)}")
+        if prof:
+            watcher.set_profile(ch["sec_uid"], prof["name"])
+            ch["profile"] = prof["name"]
         S.watch_check_now()
-        return say(f"📡 Đã thêm kênh. App đang mở trang kênh để ghi nhớ các video hiện có (chừng 1 phút); "
+        kind = f" (hồ sơ <b>{esc(ch['profile'])}</b>)" if ch.get("profile") else \
+            " (kiểu <b>video meme</b>)" if ch.get("kind") == "meme" else ""
+        return say(f"📡 Đã thêm kênh{kind}. App đang mở trang kênh để ghi nhớ các video hiện có (chừng 1 phút); "
                    f"từ giờ cứ {watcher.hours():g} tiếng kiểm tra 1 lần, có video mới là tự làm.\n"
                    f"<code>{esc(ch['sec_uid'][:24])}…</code>")
     chs = watcher.load()["channels"]
@@ -667,7 +707,8 @@ def watch_cmd(cmd: str, args: list[str]):
     for i, c in enumerate(chs, 1):
         st = f"⚠️ {esc(c['last_error'][:120])}" if c.get("last_error") else \
             f"kiểm tra {_ago(c.get('last_check'))}" + (f", video mới gần nhất {_ago(c['last_new'])}" if c.get("last_new") else "")
-        rows.append(f"{i}. <b>{esc(c.get('name') or c['sec_uid'][:16])}</b> — {st}")
+        meme = f" [{esc(c['profile'])}]" if c.get("profile") else " [meme]" if c.get("kind") == "meme" else ""
+        rows.append(f"{i}. <b>{esc(c.get('name') or c['sec_uid'][:16])}</b>{meme} — {st}")
     return say(f"📡 Đang theo dõi ({watcher.hours():g} tiếng/lần):\n" + "\n".join(rows)
                + "\n\n/kiemtra — kiểm tra ngay · /botheodoi số — bỏ theo dõi")
 
@@ -795,6 +836,7 @@ def _loop():
                     {"command": "kieu", "description": "Đổi lồng tiếng / thuyết minh / phụ đề"},
                     {"command": "dung", "description": "Dừng"},
                     {"command": "kenh", "description": "Kênh Douyin đang theo dõi"},
+                    {"command": "hoso", "description": "Hồ sơ cấu hình (mỗi kênh đăng 1 bộ tuỳ chọn)"},
                     {"command": "theodoi", "description": "Theo dõi kênh Douyin (dán link kênh)"},
                     {"command": "kiemtra", "description": "Kiểm tra kênh có video mới ngay"},
                     {"command": "help", "description": "Hướng dẫn"}])

@@ -34,6 +34,7 @@ import prompt_store as ps
 import voices_lib
 import fetch_video
 import watcher
+import profiles
 
 HERE = portable.ROOT                 # thư mục gốc (.env, jobs/, web/)
 APP = portable.APP                   # thư mục code
@@ -561,7 +562,9 @@ def build_args(src: str, d: Path, o: dict, extra: list[str] = ()) -> list[str]:
         args += ["--ai", "chatgpt"]
     if o.get("single_speaker"):                  # 1 người nói: bỏ phân tích nhân vật, 1 giọng cho cả video
         args.append("--single-speaker")
-    if o.get("text_from") in ("speech", "screen"):   # lấy lời từ giọng nói / chữ trên video (mặc định tự chọn)
+    if o.get("video_kind") == "meme":             # video meme / toàn chữ: lời từ chữ trên hình, in đè đúng chỗ
+        args.append("--meme")
+    elif o.get("text_from") in ("speech", "screen"):   # lấy lời từ giọng nói / chữ trên video (mặc định tự chọn)
         args += ["--text-from", o["text_from"]]
     if o.get("mode") == "subs":                  # chỉ phụ đề: không lồng tiếng, luôn in phụ đề
         args.append("--subs-only")
@@ -1144,7 +1147,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE",
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE", "SUB_MATCH_STYLE", "MEME_FPS", "MEME_COLOR",
                 "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
@@ -1355,11 +1358,16 @@ def set_job_style(job_id: str, body: dict):
 
 
 # ================================================================== theo dõi kênh Douyin
-def watch_start_job(v: dict, channel: str) -> str:
+def watch_start_job(v: dict, channel: str, kind: str = "normal", profile: str = "") -> str:
     """Video mới của kênh đang theo dõi → tạo dự án và chạy luôn, cùng tuỳ chọn như gửi link qua Telegram
     (kiểu âm thanh / phụ đề / văn phong của dự án gần nhất; giọng, ghi chú… về mặc định)."""
     last = list_jobs()
     o = tgbot.reset_defaults(dict(last[0]["options"]) if last else {})
+    prof = profiles.get(profile) if profile else None
+    if prof:                                      # kênh gắn hồ sơ: làm đúng theo hồ sơ đó
+        o = profiles.apply(prof)
+    elif kind == "meme":                          # kênh meme: lời từ chữ trên hình, giữ nhạc gốc
+        o.update(video_kind="meme", text_from="screen", mode="subs", burn_subs=True)
     name = (v.get("desc") or "").split("#")[0].strip()[:60] or f"{channel or 'douyin'}-{v['id']}"
     d = new_job_dir(name)
     start_new_job(d, name, f"https://www.douyin.com/video/{v['id']}", o, is_file=False)
@@ -1381,8 +1389,9 @@ def watch_notify(text: str):
 def watch_state() -> dict:
     chs = watcher.load()["channels"]
     h = watcher.hours()
-    return {"hours": h, "checking": watcher.checking(), "enabled": env_values().get("WATCH_ENABLED", "1") != "0",
+    return {"hours": h, "checking": watcher.checking(), "profiles": [p["name"] for p in profiles.load()], "enabled": env_values().get("WATCH_ENABLED", "1") != "0",
             "channels": [{"sec_uid": c["sec_uid"], "url": c["url"], "name": c.get("name", ""), "count": c.get("count", 0),
+                          "kind": c.get("kind") or "normal", "profile": c.get("profile") or "",
                           "last_check": c.get("last_check", 0), "last_new": c.get("last_new", 0),
                           "next_check": (c.get("last_check") or 0) + h * 3600, "error": c.get("last_error", ""),
                           "started": c.get("seen") is not None} for c in chs]}
@@ -1405,6 +1414,44 @@ def add_watch(body: dict):
         raise HTTPException(400, str(e))
     watch_check_now()                          # lần đầu: ghi nhớ video đang có, báo tên kênh
     return watch_state()
+
+
+@app.patch("/api/watch/{sec_uid}")
+def set_watch_kind(sec_uid: str, body: dict):
+    """{kind: normal|meme} hoặc {profile: tên hồ sơ | ""}."""
+    ok = True
+    if "profile" in body:
+        if body["profile"] and not profiles.get(body["profile"]):
+            raise HTTPException(404, "Không có hồ sơ này")
+        ok = watcher.set_profile(sec_uid, body["profile"])
+    if "kind" in body:
+        ok = ok and watcher.set_kind(sec_uid, body["kind"])
+    if not ok:
+        raise HTTPException(404, "Không có kênh này")
+    return watch_state()
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    return [{**p, "summary": profiles.summary(p)} for p in profiles.load()]
+
+
+@app.post("/api/profiles")
+def save_profile(body: dict):
+    try:
+        profiles.upsert(body.get("name", ""), body.get("options") or {})
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return list_profiles()
+
+
+@app.delete("/api/profiles/{name}")
+def delete_profile(name: str):
+    profiles.delete(name)
+    for c in watcher.load()["channels"]:          # kênh đang gắn hồ sơ này → về loại video của kênh
+        if (c.get("profile") or "").casefold() == name.casefold():
+            watcher.set_profile(c["sec_uid"], "")
+    return list_profiles()
 
 
 @app.delete("/api/watch/{sec_uid}")

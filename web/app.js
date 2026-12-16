@@ -277,11 +277,11 @@ function voiceOptions(selected, { inherit = "" } = {}) {
 // ------------------------------------------------------------------ bảng tuỳ chọn khi thêm video
 function closeSheet() { $$(".scrim, .sheet").forEach((n) => n.remove()); }
 
-function openNewSheet({ file, url }) {
+function openNewSheet({ file, url, preset }) {
   stopPreview();
   closeSheet();                                            // không bao giờ mở chồng 2 bảng
   const st = STATUS || {};
-  const last = store.get("dd-options", {});
+  const last = preset ? { ...preset.options } : store.get("dd-options", {});   // hồ sơ: dùng đúng tuỳ chọn đã lưu
   const seed = st.addons?.seedvc, eleven = st.eleven, vieneu = st.addons?.vieneu;
   const o = { tts: seed ? "vc" : "edge", voice: "", mode: "narrate", burn_subs: true, review: true, sync: true, orig_vol: 0.12, ...last };
   if (seed && (!last.tts || (last.tts === "edge" && !last.tts_manual))) o.tts = "vc";        // có Seed-VC thì mặc định giọng người gốc
@@ -302,6 +302,14 @@ function openNewSheet({ file, url }) {
       <div class="file-chip">${ICON.film}<div><b>${esc(file ? file.name : url)}</b>
         <span class="muted">${file ? `${(file.size / 1048576).toFixed(1)} MB` : "Tải từ link khi bắt đầu"}</span></div></div>
 
+      <div class="group"><h3>Hồ sơ cấu hình</h3>
+        <p class="muted">Mỗi kênh đăng (vd TikTok A) 1 bộ tuỳ chọn. Chọn hồ sơ để điền sẵn mọi thứ bên dưới; chỉnh xong bấm Lưu để cập nhật / tạo hồ sơ mới.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <select id="profSel" style="flex:1;min-width:200px"><option value="">Không dùng hồ sơ</option>
+            ${preset ? `<option value="${esc(preset.name)}" selected>${esc(preset.name)}</option>` : ""}</select>
+          <button type="button" class="btn" id="profSave">Lưu thành hồ sơ…</button></div>
+      </div>
+
       <div class="group voice-group"><h3>Giọng đọc tiếng Việt</h3>
         <p class="muted">Bấm ▶ để nghe thử rồi chọn. Đổi giọng riêng cho từng nhân vật được ở tab Người nói sau khi dịch.</p>
         <label class="field sample">Câu nghe thử<input type="text" id="sampleText" maxlength="200"></label>
@@ -309,7 +317,15 @@ function openNewSheet({ file, url }) {
         <label class="switch"><input type="checkbox" name="single_speaker" ${o.single_speaker ? "checked" : ""}>Chỉ có 1 người nói — bỏ qua phân tích nhân vật, cả video dùng 1 giọng</label>
       </div>
 
-      <div class="group"><h3>Lấy lời để dịch từ</h3>
+      <div class="group"><h3>Loại video</h3>
+        <div class="segmented" role="radiogroup" aria-label="Loại video">
+          <label><input type="radio" name="video_kind" value="normal" ${o.video_kind !== "meme" ? "checked" : ""}>Video thường</label>
+          <label><input type="radio" name="video_kind" value="meme" ${o.video_kind === "meme" ? "checked" : ""}>Video meme / toàn chữ</label>
+        </div>
+        <p class="muted" id="kindHelp"></p>
+      </div>
+
+      <div class="group" id="textFromGroup"><h3>Lấy lời để dịch từ</h3>
         <div class="segmented" role="radiogroup" aria-label="Lấy lời để dịch từ">
           <label><input type="radio" name="text_from" value="auto" ${!["speech", "screen"].includes(o.text_from) ? "checked" : ""}>Tự động</label>
           <label><input type="radio" name="text_from" value="speech" ${o.text_from === "speech" ? "checked" : ""}>Giọng nói</label>
@@ -331,7 +347,7 @@ function openNewSheet({ file, url }) {
         <select name="style" aria-label="Văn phong dịch">${Object.entries(st.styles || { tu_nhien: "Tự nhiên" }).map(([k, n]) =>
           `<option value="${k}" ${(o.style || "tu_nhien") === k ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>
         <label class="field">Ghi chú cho AI <span class="help">Không bắt buộc. Vd: nhân vật chính là Tiểu Quất, khi cãi nhau xưng tao – mày; giữ nguyên tên món ăn.</span>
-          <textarea name="notes" rows="2" placeholder="Điều AI cần biết riêng về video này"></textarea></label>
+          <textarea name="notes" rows="2" placeholder="Điều AI cần biết riêng về video này">${preset ? esc(o.notes || "") : ""}</textarea></label>
         <p class="muted small">Sửa sâu hơn ở trang <a href="#/prompts">Prompt AI</a>.</p>
       </div>
 
@@ -346,7 +362,7 @@ function openNewSheet({ file, url }) {
           ${url ? `<label class="field">Lấy cookie từ trình duyệt (dự phòng)<span class="help">Thường không cần: app tự tải Douyin, và dùng cookie đã dán ở Cài đặt nếu có. Chrome/Edge phải tắt hẳn trình duyệt mới đọc được; Firefox ổn nhất.</span>
             <select name="cookies"><option value="">Không dùng</option><option value="firefox">Firefox</option><option value="chrome">Chrome</option><option value="edge">Edge</option></select></label>` : ""}
           <label class="field">Tên riêng và xưng hô<span class="help">Mỗi dòng một cặp, ví dụ: 师父 = sư phụ</span>
-            <textarea name="glossary" rows="3" placeholder="师父 = sư phụ&#10;小李 = Tiểu Lý"></textarea></label>
+            <textarea name="glossary" rows="3" placeholder="师父 = sư phụ&#10;小李 = Tiểu Lý">${preset ? esc(o.glossary || "") : ""}</textarea></label>
         </div>
       </details>
     </div>
@@ -417,21 +433,62 @@ function openNewSheet({ file, url }) {
   };
   $$("input[name=text_from]", sheet).forEach((r) => (r.onchange = textFromHelp));
   textFromHelp();
+  const kindHelp = (changed) => {
+    const meme = $("input[name=video_kind]:checked", sheet).value === "meme";
+    $("#kindHelp", sheet).textContent = meme
+      ? "Video chủ yếu là chữ (meme, ảnh chế, chữ chú thích): đọc toàn bộ chữ Trung trên hình, dịch kiểu meme, làm mờ chữ Trung và in chữ Việt đè đúng chỗ đó (chữ đậm, màu, viền dày). Chữ nhỏ trên đồ vật chỉ in, không đọc. Mặc định giữ nhạc gốc (Chỉ phụ đề), muốn có giọng đọc thì chọn kiểu âm thanh khác."
+      : "Video có người nói (phim, vlog, review…): dịch lời nói, chữ Trung in sẵn được che và thay bằng phụ đề Việt.";
+    $("#textFromGroup", sheet).hidden = meme;
+    if (meme) {
+      $("input[name=text_from][value=screen]", sheet).checked = true;
+      if (changed) { $("input[name=mode][value=subs]", sheet).checked = true; modeHelp(); }
+    } else if (changed) {
+      $("input[name=text_from][value=auto]", sheet).checked = true;
+    }
+    textFromHelp();
+  };
+  $$("input[name=video_kind]", sheet).forEach((r) => (r.onchange = () => kindHelp(true)));
+  kindHelp(false);
   $("input[name=orig_vol]", sheet).oninput = (e) => ($("#volOut", sheet).textContent = `${Math.round(e.target.value * 100)}%`);
 
-  sheet.onsubmit = async (e) => {
-    e.preventDefault();
+  let profList = [];
+  api("/profiles").then((ps) => {
+    profList = ps;
+    $("#profSel", sheet).innerHTML = `<option value="">Không dùng hồ sơ</option>` + ps.map((p) =>
+      `<option value="${esc(p.name)}" ${preset && preset.name === p.name ? "selected" : ""}>${esc(p.name)} — ${esc(p.summary)}</option>`).join("");
+  }).catch(() => {});
+  $("#profSel", sheet).onchange = (e) => {
+    const p = profList.find((x) => x.name === e.target.value);
+    openNewSheet({ file, url, preset: p });
+  };
+  const collect = () => {
     const f = new FormData(sheet);
     const v = f.get("voice") || pick;
     const engine = ["vc", "eleven", "clone"].includes(v) ? v : "edge";
-    stopPreview();
-    const opts = {
+    return {
       tts: engine, voice: engine === "edge" && v !== "auto" ? v : "",
-      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), text_from: f.get("text_from") || "auto", burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), single_speaker: !!f.get("single_speaker"), review: !!f.get("review"),
+      tts_manual: engine === "edge" && (seed || v !== "auto"), mode: f.get("mode"), video_kind: f.get("video_kind") || "normal", text_from: f.get("video_kind") === "meme" ? "screen" : (f.get("text_from") || "auto"), burn_subs: f.get("mode") === "subs" || !!f.get("burn_subs"), single_speaker: !!f.get("single_speaker"), review: !!f.get("review"),
       sync: !!f.get("sync"), orig_vol: Number(f.get("orig_vol")), cookies: f.get("cookies") || "", glossary: f.get("glossary") || "",
       style: f.get("style") || "tu_nhien", notes: (f.get("notes") || "").trim(),
     };
-    store.set("dd-options", { ...opts, glossary: "", cookies: "", notes: "" });
+  };
+  $("#profSave", sheet).onclick = async () => {
+    const name = (prompt("Tên hồ sơ (vd: TikTok A). Trùng tên thì ghi đè.", $("#profSel", sheet).value || "") || "").trim();
+    if (!name) return;
+    try {
+      const { cookies, ...opts } = collect();
+      profList = await api("/profiles", { method: "POST", body: { name, options: opts } });
+      $("#profSel", sheet).innerHTML = `<option value="">Không dùng hồ sơ</option>` + profList.map((p) =>
+        `<option value="${esc(p.name)}" ${p.name.toLowerCase() === name.toLowerCase() ? "selected" : ""}>${esc(p.name)} — ${esc(p.summary)}</option>`).join("");
+      toast(`Đã lưu hồ sơ “${name}”`);
+    } catch (err) { toast(err.message, true); }
+  };
+
+  sheet.onsubmit = async (e) => {
+    e.preventDefault();
+    stopPreview();
+    const opts = { ...collect(), profile: $("#profSel", sheet).value || "" };
+    if (!opts.profile) store.set("dd-options", { ...opts, glossary: "", cookies: "", notes: "", profile: "" });
     const body = new FormData();
     if (file) body.append("file", file);
     if (url) body.append("url", url);
@@ -912,7 +969,7 @@ async function viewProject(main, id) {
         <h3>Thông số</h3>
         <p class="muted">${o.mode === "subs" ? "" : `Giọng: ${esc(o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || o.tts || "—"))}. `}Kiểu: ${(MODE_NAME[o.mode] || "Thuyết minh").toLowerCase()}.
           Phụ đề: ${o.burn_subs === false ? "không in" : "in vào video"}.
-          Lời lấy từ: ${S.job.text_source === "screen" ? "chữ trên video" : S.job.text_source === "speech" ? "giọng nói" : ({ screen: "chữ trên video", speech: "giọng nói" }[o.text_from] || "tự động")}.
+          ${o.video_kind === "meme" ? "Video meme. " : ""}Lời lấy từ: ${S.job.text_source === "screen" ? "chữ trên video" : S.job.text_source === "speech" ? "giọng nói" : ({ screen: "chữ trên video", speech: "giọng nói" }[o.text_from] || "tự động")}.
           ${sync ? `Đồng bộ: ${sync.ok}/${sync.parts} đoạn khớp.` : ""} Thư mục: jobs/${esc(id)}</p>
         ${slow ? `<p class="muted">Bước lâu nhất: ${esc(slow)}</p>` : ""}
       </div>
@@ -1246,6 +1303,13 @@ async function viewSettings(main) {
           <button type="button" class="btn" id="ckSave">Lưu cookie</button>
           <button type="button" class="btn" id="ckDel">Xoá cookie</button></div>
       </section>
+      <section class="panel section" id="profiles"><h2>Hồ sơ cấu hình</h2>
+        <p>Mỗi kênh đăng (TikTok / YouTube / Facebook) 1 bộ tuỳ chọn: video meme hay thường, lồng tiếng / thuyết minh / chỉ phụ đề,
+          giọng, văn phong, ghi chú cho AI. Tạo bằng cách mở bảng <b>Dịch video</b>, chọn tuỳ chọn rồi bấm <b>Lưu thành hồ sơ</b>.
+          Dùng: chọn hồ sơ khi dịch; gửi Telegram <code>link @tên-hồ-sơ</code>; hoặc gắn cho kênh Douyin đang theo dõi bên dưới.
+          Video làm theo hồ sơ nào thì tin chờ duyệt ghi rõ “Đăng lên: …” và được xếp vào thư mục riêng của hồ sơ đó.</p>
+        <div id="pList" class="muted">Đang tải…</div>
+      </section>
       <section class="panel section" id="watch"><h2>Theo dõi kênh Douyin</h2>
         <p>Dán link trang cá nhân của kênh. App định kỳ mở trang kênh (bằng Edge/Chrome trên máy, chạy ẩn); kênh đăng video mới là
           app tự lấy link và chạy với tuỳ chọn của video gần nhất, xong thì báo Telegram để duyệt như thường. Lần đầu chỉ ghi nhớ
@@ -1350,7 +1414,20 @@ async function viewSettings(main) {
           <div class="muted" style="font-size:.9em">${c.error ? `<span style="color:var(--err)">${esc(c.error)}</span>`
             : !c.started ? "Đang ghi nhớ video hiện có…" : `${c.count} video · kiểm tra ${ago(c.last_check)}`
               + (c.last_new ? ` · video mới gần nhất ${ago(c.last_new)}` : "")}</div></div>
-        <button type="button" class="btn" data-unwatch="${esc(c.sec_uid)}">Bỏ</button></li>`).join("")}</ul>`;
+        <div style="display:flex;gap:6px;align-items:center">
+          <select data-kind="${esc(c.sec_uid)}" aria-label="Video mới của kênh làm theo">
+            <option value="normal" ${!c.profile && c.kind !== "meme" ? "selected" : ""}>Video thường</option>
+            <option value="meme" ${!c.profile && c.kind === "meme" ? "selected" : ""}>Video meme</option>
+            ${(w.profiles || []).map((n) => `<option value="p:${esc(n)}" ${c.profile === n ? "selected" : ""}>Hồ sơ: ${esc(n)}</option>`).join("")}</select>
+          <button type="button" class="btn" data-unwatch="${esc(c.sec_uid)}">Bỏ</button></div></li>`).join("")}</ul>`;
+    $$("[data-kind]", box).forEach((s) => (s.onchange = async () => {
+      const prof = s.value.startsWith("p:") ? s.value.slice(2) : "";
+      const body = prof ? { profile: prof } : { profile: "", kind: s.value };
+      try { wShow(await api(`/watch/${encodeURIComponent(s.dataset.kind)}`, { method: "PATCH", body }));
+        toast(prof ? `Video mới của kênh này làm theo hồ sơ “${prof}”`
+          : s.value === "meme" ? "Video mới của kênh này sẽ làm kiểu meme" : "Video mới của kênh này sẽ làm kiểu thường"); }
+      catch (e) { toast(e.message); }
+    }));
     $$("[data-unwatch]", box).forEach((b) => (b.onclick = async () => {
       if (!confirm("Bỏ theo dõi kênh này?")) return;
       wShow(await api(`/watch/${encodeURIComponent(b.dataset.unwatch)}`, { method: "DELETE" }));
@@ -1358,6 +1435,21 @@ async function viewSettings(main) {
     if (w.checking) setTimeout(() => api("/watch").then(wShow).catch(() => {}), 5000);
   };
   api("/watch").then(wShow).catch(() => ($("#wList", f).textContent = ""));
+  const pShow = (ps) => {
+    const box = $("#pList", f);
+    if (!ps.length) { box.textContent = "Chưa có hồ sơ nào."; return; }
+    box.classList.remove("muted");
+    box.innerHTML = `<ul style="list-style:none;margin:0;padding:0;display:grid;gap:8px">${ps.map((p) => `
+      <li style="display:flex;gap:10px;align-items:center;justify-content:space-between">
+        <div><b>${esc(p.name)}</b><div class="muted" style="font-size:.9em">${esc(p.summary)}</div></div>
+        <button type="button" class="btn" data-pdel="${esc(p.name)}">Xoá</button></li>`).join("")}</ul>`;
+    $$("[data-pdel]", box).forEach((b) => (b.onclick = async () => {
+      if (!confirm(`Xoá hồ sơ “${b.dataset.pdel}”? Kênh đang gắn hồ sơ này sẽ về kiểu video của kênh.`)) return;
+      pShow(await api(`/profiles/${encodeURIComponent(b.dataset.pdel)}`, { method: "DELETE" }));
+      api("/watch").then(wShow).catch(() => {});
+    }));
+  };
+  api("/profiles").then(pShow).catch(() => ($("#pList", f).textContent = ""));
   $("#wAdd", f).onclick = async (ev) => {
     const b = ev.currentTarget, url = $("#wUrl", f).value.trim();
     if (!url) return toast("Dán link trang cá nhân của kênh", true);
