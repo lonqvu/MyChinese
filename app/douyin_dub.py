@@ -960,7 +960,7 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
     xuống dòng vẫn đọc rõ mà không cần nền to. Không có chữ Trung → chỉ in phụ đề.
     Video meme: chữ Việt kiểu meme (đậm, màu, viền dày); chữ Trung ở chỗ khác trên hình cũng được làm mờ."""
     global _MASK_DIR
-    _MASK_DIR = wd
+    _MASK_DIR = None if os.getenv("BLUR_MASK", "1") == "0" else wd   # 0 = làm mờ kiểu cũ (geq): chậm nhưng chắc
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     meme = meme_mode(wd)
     if meme:
@@ -3112,6 +3112,23 @@ def subtitle_font(wd: Path) -> tuple[str, str]:
     return "Be Vietnam Pro SemiBold", "fonts"
 
 
+def render_vf(wd: Path, w: int, h: int) -> str:
+    """Filter xuất video: làm mờ chữ Trung + in phụ đề Việt."""
+    # cỡ chữ theo khung hình: ~5.5% chiều cao, khung dọc hẹp thì theo bề ngang (≈ 22 ký tự/dòng)
+    em = min(h * 0.055, w * 0.05) * SUB_SCALE
+    size = em / 0.65 / (h / 288)       # libass: cỡ em ≈ 0.65 × FontSize, toạ độ cao 288
+    font, fdir = subtitle_font(wd)
+    style = (f"FontName={font},FontSize={size:.1f},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
+             f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000,"
+             f"MarginL=12,MarginR=12,MarginV=24")
+    vf = cover_filter(wd, style, w, h)
+    if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
+        vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
+    if (wd / "vi.ass").exists() and meme_mode(wd):     # meme: có dòng in đúng chỗ riêng → bản ASS
+        vf = vf.replace("subtitles=vi.srt:", "subtitles=vi.ass:")
+    return vf
+
+
 def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False):
     print("[8] Xuất video" + (" (chỉ phụ đề, giữ nguyên tiếng gốc)" if subs_only else ""))
     if done(wd, "output.mp4", force=force):
@@ -3127,19 +3144,7 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         w, h = map(int, subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
              "-of", "csv=p=0", "input.mp4"], capture_output=True, text=True, cwd=wd).stdout.strip().split(","))
-        # cỡ chữ theo khung hình: ~5.5% chiều cao, khung dọc hẹp thì theo bề ngang (≈ 22 ký tự/dòng)
-        em = min(h * 0.055, w * 0.05) * SUB_SCALE
-        size = em / 0.65 / (h / 288)       # libass: cỡ em ≈ 0.65 × FontSize, toạ độ cao 288
-        font, fdir = subtitle_font(wd)
-        style = (f"FontName={font},FontSize={size:.1f},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
-                 f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000,"
-                 f"MarginL=12,MarginR=12,MarginV=24")
-        vf = cover_filter(wd, style, w, h)
-        if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
-            vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
-        if (wd / "vi.ass").exists() and meme_mode(wd):     # meme: có dòng in đúng chỗ riêng → bản ASS
-            vf = vf.replace("subtitles=vi.srt:", "subtitles=vi.ass:")
-        cmd += ["-vf", vf, *video_encoder()]
+        cmd += ["-vf", render_vf(wd, w, h), *video_encoder()]
     else:
         cmd += ["-c:v", "copy"]
     cmd += ["-movflags", "+faststart", "output.mp4"]          # xem online / đăng lên mạng phát được ngay
@@ -3152,7 +3157,7 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
     if not ok and "h264_nvenc" in cmd:
         # GPU treo / lỗi giữa chừng (driver, app khác chiếm NVENC, hết VRAM...) → làm lại bằng CPU, không bỏ job
         global _ENC
-        print(f"  ! Mã hoá bằng GPU NVIDIA hỏng ({err}) → làm lại bằng CPU (libx264). "
+        print(f"  ! Mã hoá bằng GPU NVIDIA hỏng ({err}) → thử lại bằng CPU (libx264). "
               "Muốn luôn dùng CPU: đặt VIDEO_ENCODER=cpu trong .env")
         i = cmd.index("-c:v")
         j = cmd.index("-pix_fmt")
@@ -3160,11 +3165,23 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         os.environ["VIDEO_ENCODER"] = "cpu"
         cmd = cmd[:i] + video_encoder()[:-2] + cmd[j:]
         ok, err = run_ffmpeg_progress(cmd, wd, total)
+    if not ok and "-vf" in cmd and "movie=" in cmd[cmd.index("-vf") + 1]:
+        # làm mờ bằng mặt nạ ảnh (movie= + alphamerge) không chạy trên máy này → kiểu cũ (geq): chậm hơn, chắc ăn
+        print(f"  ! Xuất video vẫn hỏng ({err}) → thử lại với cách làm mờ cũ (chậm hơn). "
+              "Muốn luôn dùng cách này: đặt BLUR_MASK=0 trong .env")
+        os.environ["BLUR_MASK"] = "0"
+        k = cmd.index("-vf") + 1
+        w, h = video_size(wd)
+        cmd[k] = render_vf(wd, w, h)
+        ok, err = run_ffmpeg_progress(cmd, wd, total)
+        if ok:
+            print("  ✓ Xuất được với cách làm mờ cũ — máy này nên đặt BLUR_MASK=0 trong .env")
     if not ok:
         raise RuntimeError(f"ffmpeg (xuất video) lỗi: {err}")
 
 
 RENDER_STALL_SEC = float(os.getenv("RENDER_STALL_SEC", "180"))
+RENDER_START_SEC = float(os.getenv("RENDER_START_SEC", "90"))   # chưa ra nổi khung hình đầu tiên quá lâu → treo
 
 
 def run_ffmpeg_progress(cmd: list, wd: Path, total: float) -> tuple[bool, str]:
@@ -3194,14 +3211,14 @@ def run_ffmpeg_progress(cmd: list, wd: Path, total: float) -> tuple[bool, str]:
                 if us > last:                      # ffmpeg báo "out_time_us=..." → % đã xuất
                     last, t_last = us, time.time()
                     progress(us / 1e6 / total)
-            if time.time() - t_last > RENDER_STALL_SEC:
+            if time.time() - t_last > (RENDER_STALL_SEC if last > 0 else RENDER_START_SEC):
                 stalled = True
                 p.kill()
                 break
         rc = p.wait()
     tail = [x for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
     if stalled:
-        return False, f"treo {int(RENDER_STALL_SEC)} giây không nhích ở {last / 1e6 if last > 0 else 0:.0f}s" + \
+        return False, f"treo {int(RENDER_STALL_SEC if last > 0 else RENDER_START_SEC)} giây không nhích ở {last / 1e6 if last > 0 else 0:.0f}s" + \
             (f"; {tail[-1][:200]}" if tail else "")
     if rc != 0:
         return False, f"mã {rc}" + (f": {tail[-1][:200]}" if tail else "")
