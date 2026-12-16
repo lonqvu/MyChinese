@@ -3148,12 +3148,64 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
     print("  $", " ".join(map(str, cmd))[:160])
     total = duration(wd / "input.mp4") or 1
     cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
-    p = subprocess.Popen(list(map(str, cmd)), cwd=wd, stdout=subprocess.PIPE, text=True)
-    for line in p.stdout:                               # ffmpeg báo "out_time_us=..." → % đã xuất
-        if line.startswith("out_time_us=") and line.strip().split("=")[1].isdigit():
-            progress(int(line.strip().split("=")[1]) / 1e6 / total)
-    if p.wait() != 0:
-        raise subprocess.CalledProcessError(p.returncode, "ffmpeg (xuất video)")
+    ok, err = run_ffmpeg_progress(cmd, wd, total)
+    if not ok and "h264_nvenc" in cmd:
+        # GPU treo / lỗi giữa chừng (driver, app khác chiếm NVENC, hết VRAM...) → làm lại bằng CPU, không bỏ job
+        global _ENC
+        print(f"  ! Mã hoá bằng GPU NVIDIA hỏng ({err}) → làm lại bằng CPU (libx264). "
+              "Muốn luôn dùng CPU: đặt VIDEO_ENCODER=cpu trong .env")
+        i = cmd.index("-c:v")
+        j = cmd.index("-pix_fmt")
+        _ENC = None
+        os.environ["VIDEO_ENCODER"] = "cpu"
+        cmd = cmd[:i] + video_encoder()[:-2] + cmd[j:]
+        ok, err = run_ffmpeg_progress(cmd, wd, total)
+    if not ok:
+        raise RuntimeError(f"ffmpeg (xuất video) lỗi: {err}")
+
+
+RENDER_STALL_SEC = float(os.getenv("RENDER_STALL_SEC", "180"))
+
+
+def run_ffmpeg_progress(cmd: list, wd: Path, total: float) -> tuple[bool, str]:
+    """Chạy ffmpeg có -progress pipe:1, cập nhật %. Quá RENDER_STALL_SEC giây không nhích → coi là treo, dừng.
+    Trả (thành công, lý do lỗi)."""
+    import queue
+    log = wd / "render_ffmpeg.log"
+    with open(log, "w", encoding="utf-8", errors="replace") as ef:
+        p = subprocess.Popen(list(map(str, cmd)), cwd=wd, stdout=subprocess.PIPE, stderr=ef, text=True)
+        q: "queue.Queue[str | None]" = queue.Queue()
+
+        def pump():
+            for ln in p.stdout:
+                q.put(ln)
+            q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        last, t_last, stalled = -1, time.time(), False
+        while True:
+            try:
+                line = q.get(timeout=5)
+            except queue.Empty:
+                line = ""
+            if line is None:
+                break
+            if line.startswith("out_time_us=") and line.strip().split("=")[1].isdigit():
+                us = int(line.strip().split("=")[1])
+                if us > last:                      # ffmpeg báo "out_time_us=..." → % đã xuất
+                    last, t_last = us, time.time()
+                    progress(us / 1e6 / total)
+            if time.time() - t_last > RENDER_STALL_SEC:
+                stalled = True
+                p.kill()
+                break
+        rc = p.wait()
+    tail = [x for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+    if stalled:
+        return False, f"treo {int(RENDER_STALL_SEC)} giây không nhích ở {last / 1e6 if last > 0 else 0:.0f}s" + \
+            (f"; {tail[-1][:200]}" if tail else "")
+    if rc != 0:
+        return False, f"mã {rc}" + (f": {tail[-1][:200]}" if tail else "")
+    return True, ""
 
 
 # ---------------------------------------------------------------- main
