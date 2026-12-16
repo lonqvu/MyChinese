@@ -874,6 +874,7 @@ def _blur_box(src: str, dst: str, x: int, y: int, w: int, h: int, line_h: float,
         return f"[{src}]null[{dst}]"
     sides = [(x - x0, "X"), (x0 + bw - (x + w), "(W-1-X)"), (y - y0, "Y"), (y0 + bh - (y + h), "(H-1-Y)")]
     alpha = "*".join(f"clip({v}/{d},0,1)" for d, v in sides if d > 2) or "1"
+    mask = _mask_png(dst, bw, bh, sides)
     rad = max(2, min(int(line_h * 0.35), bh // 4 - 1, bw // 4 - 1, 24))   # đủ để không đọc được chữ Trung
     enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
     px, py = str(x0), str(y0)
@@ -882,9 +883,37 @@ def _blur_box(src: str, dst: str, x: int, y: int, w: int, h: int, line_h: float,
         ey = _piecewise([(t, vy - fy) for t, _, vy in track])
         px = f"'clip(2*floor(({ex})/2),0,{W - bw})'"
         py = f"'clip(2*floor(({ey})/2),0,{H - bh})'"
-    return (f"[{src}]split[{dst}a][{dst}b];[{dst}b]crop={bw}:{bh}:{px}:{py},boxblur={rad}:2,eq=brightness=-0.06,"
-            f"format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*{alpha}'[{dst}m];"
-            f"[{dst}a][{dst}m]overlay={px}:{py}:format=auto{enable}[{dst}]")
+    head = f"[{src}]split[{dst}a][{dst}b];[{dst}b]crop={bw}:{bh}:{px}:{py},boxblur={rad}:2,eq=brightness=-0.06,"
+    if mask:              # mặt nạ mép mờ vẽ sẵn 1 lần (ảnh) → nhanh gấp nhiều lần tính geq cho từng điểm ảnh mỗi khung
+        mid = (f"format=yuva420p[{dst}c];movie={mask},format=gray[{dst}k];"
+               f"[{dst}c][{dst}k]alphamerge[{dst}m];")
+    else:
+        mid = f"format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*{alpha}'[{dst}m];"
+    return head + mid + f"[{dst}a][{dst}m]overlay={px}:{py}:format=auto{enable}[{dst}]"
+
+
+_MASK_DIR: Path | None = None     # thư mục dự án lúc dựng filter xuất video (ffmpeg chạy với cwd = thư mục này)
+
+
+def _mask_png(name: str, bw: int, bh: int, sides: list) -> str:
+    """Vẽ mặt nạ độ trong của vùng mờ (giữa đặc, mép mờ dần) ra cover_<name>.png trong thư mục dự án.
+    Trả tên file (tương đối) hoặc "" nếu không vẽ được → dùng geq như cũ."""
+    if _MASK_DIR is None:
+        return ""
+    try:
+        import cv2
+        X, Y = np.arange(bw, dtype=np.float32)[None, :], np.arange(bh, dtype=np.float32)[:, None]
+        val = {"X": X, "(W-1-X)": bw - 1 - X, "Y": Y, "(H-1-Y)": bh - 1 - Y}
+        a = np.ones((bh, bw), np.float32)
+        for d, v in sides:
+            if d > 2:
+                a = a * np.clip(val[v] / d, 0, 1)
+        fn = f"cover_{name}_{bw}x{bh}.png"
+        if not cv2.imwrite(str(_MASK_DIR / fn), np.round(a * 255).astype(np.uint8)):
+            return ""
+        return fn
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _meme_boxes(wd: Path, W: int, H: int) -> list[dict]:
@@ -930,6 +959,8 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
     chữ Trung hiện), rồi in chữ Việt CÙNG CỠ chữ Trung, căn giữa đúng chỗ đó; chữ trắng viền đen + bóng nên câu dài
     xuống dòng vẫn đọc rõ mà không cần nền to. Không có chữ Trung → chỉ in phụ đề.
     Video meme: chữ Việt kiểu meme (đậm, màu, viền dày); chữ Trung ở chỗ khác trên hình cũng được làm mờ."""
+    global _MASK_DIR
+    _MASK_DIR = wd
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     meme = meme_mode(wd)
     if meme:
