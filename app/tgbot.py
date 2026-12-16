@@ -524,6 +524,7 @@ HELP = """<b>Douyin Dub</b> — điều khiển qua Telegram
 • /tieude 2 tiêu đề mới · /mota 2 mô tả mới
 • /kieu 2 longtieng — đổi kiểu (longtieng / thuyetminh / phude), không dịch lại
 • /dung 2 · /video 2
+• <b>Theo dõi kênh</b>: /theodoi link-kênh — có video mới là tự làm · /kenh — danh sách · /kiemtra · /botheodoi 1
 Tên bước: lay, tach, phude, nghe, ngudieu, giong, thuatngu, dich, doc, dongbo, srt, tron, xuat, tieude
 Video làm xong sẽ <b>chờ bạn duyệt</b>, chưa duyệt thì không đăng."""
 
@@ -545,6 +546,8 @@ def on_message(m: dict):
         _start_from_existing_dir(d, name, str(src), ai=ai)
         return
     url = URL_RE.search(text)
+    if url and not text.startswith("/") and re.search(r"douyin\.com/user/", url.group(0)):
+        return watch_cmd("/theodoi", [url.group(0)])      # link trang cá nhân → theo dõi kênh, không phải 1 video
     if url and not text.startswith("/"):
         name = re.sub(r"^https?://(www\.)?", "", url.group(0))[:60]
         rest = share_notes(text[:url.start()], text[url.end():])
@@ -569,6 +572,8 @@ def on_message(m: dict):
             return say("Chưa có dự án nào. Gửi link hoặc video để bắt đầu.")
         return say("\n".join(f"{i}. {STATUS_VI.get(j['status'], j['status'])} {esc(j['name'][:50])}"
                              for i, j in enumerate(js, 1)) + "\n\n/xem số để xem chi tiết")
+    if cmd in ("/theodoi", "/kenh", "/botheodoi", "/kiemtra"):
+        return watch_cmd(cmd, args)
     # các lệnh còn lại cần 1 dự án; số đầu tiên (nếu có) là số thứ tự dự án
     arg = args[0] if args and (args[0].isdigit() or (S.JOBS / args[0]).is_dir()) else None
     if arg:
@@ -619,6 +624,52 @@ def on_message(m: dict):
         S.save_segments(d.name, {str(segs[i - 1]["id"]): " ".join(args[1:])})
         return say(f"Đã sửa câu {i}. Sửa xong hết thì bấm:", [[btn("🔁 Làm lại giọng + video", f"rebuild:{key(d.name)}")]])
     say("Không có lệnh này. Gõ /help.")
+
+
+def _ago(t: float) -> str:
+    if not t:
+        return "chưa"
+    m = int((time.time() - t) // 60)
+    return f"{m} phút trước" if m < 90 else f"{m // 60} giờ trước" if m < 48 * 60 else f"{m // 1440} ngày trước"
+
+
+def watch_cmd(cmd: str, args: list[str]):
+    """Theo dõi kênh Douyin: /theodoi link · /kenh · /botheodoi số · /kiemtra"""
+    import watcher
+    if cmd == "/theodoi":
+        if not args:
+            return say("Cú pháp: <code>/theodoi link-trang-cá-nhân-kênh</code>\n"
+                       "Trên Douyin: mở kênh → ⋯ / Chia sẻ → Sao chép liên kết, rồi dán vào đây.")
+        try:
+            ch = watcher.add(" ".join(args))
+        except ValueError as e:
+            return say(f"❌ {esc(e)}")
+        S.watch_check_now()
+        return say(f"📡 Đã thêm kênh. App đang mở trang kênh để ghi nhớ các video hiện có (chừng 1 phút); "
+                   f"từ giờ cứ {watcher.hours():g} tiếng kiểm tra 1 lần, có video mới là tự làm.\n"
+                   f"<code>{esc(ch['sec_uid'][:24])}…</code>")
+    chs = watcher.load()["channels"]
+    if cmd == "/botheodoi":
+        if not args:
+            return say("Cú pháp: <code>/botheodoi số</code> (số trong /kenh)")
+        hit = watcher.remove(args[0])
+        return say(f"Đã bỏ theo dõi <b>{esc(hit.get('name') or hit['sec_uid'][:16])}</b>." if hit else "Không có kênh số này. Gõ /kenh.")
+    if cmd == "/kiemtra":
+        if not chs:
+            return say("Chưa theo dõi kênh nào. Gõ /theodoi link-kênh.")
+        if watcher.checking():
+            return say("Đang kiểm tra rồi, đợi chút.")
+        S.watch_check_now()
+        return say(f"🔎 Đang kiểm tra {len(chs)} kênh… có video mới sẽ báo ở đây.")
+    if not chs:
+        return say("Chưa theo dõi kênh nào. Gõ <code>/theodoi link-kênh</code> để thêm.")
+    rows = []
+    for i, c in enumerate(chs, 1):
+        st = f"⚠️ {esc(c['last_error'][:120])}" if c.get("last_error") else \
+            f"kiểm tra {_ago(c.get('last_check'))}" + (f", video mới gần nhất {_ago(c['last_new'])}" if c.get("last_new") else "")
+        rows.append(f"{i}. <b>{esc(c.get('name') or c['sec_uid'][:16])}</b> — {st}")
+    return say(f"📡 Đang theo dõi ({watcher.hours():g} tiếng/lần):\n" + "\n".join(rows)
+               + "\n\n/kiemtra — kiểm tra ngay · /botheodoi số — bỏ theo dõi")
 
 
 def _start_from_existing_dir(d: Path, name: str, src: str, ai: str | None = None):
@@ -743,6 +794,9 @@ def _loop():
                     {"command": "video", "description": "Gửi video thành phẩm"},
                     {"command": "kieu", "description": "Đổi lồng tiếng / thuyết minh / phụ đề"},
                     {"command": "dung", "description": "Dừng"},
+                    {"command": "kenh", "description": "Kênh Douyin đang theo dõi"},
+                    {"command": "theodoi", "description": "Theo dõi kênh Douyin (dán link kênh)"},
+                    {"command": "kiemtra", "description": "Kiểm tra kênh có video mới ngay"},
                     {"command": "help", "description": "Hướng dẫn"}])
                 announced = token
             except notify.TelegramError as err:

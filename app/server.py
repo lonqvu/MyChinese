@@ -33,6 +33,7 @@ import publish
 import prompt_store as ps
 import voices_lib
 import fetch_video
+import watcher
 
 HERE = portable.ROOT                 # thư mục gốc (.env, jobs/, web/)
 APP = portable.APP                   # thư mục code
@@ -1020,6 +1021,7 @@ def _start_probe():
         print(f"Đã dọn {n} file tạm cũ trong {portable.TMP}")
     threading.Thread(target=_probe_loop, daemon=True, name="probe").start()
     threading.Thread(target=_cc_loop, daemon=True, name="claude-check").start()
+    watcher.start_loop(watch_start_job, COOKIES_FILE, watch_notify)
 
 
 def disks() -> list[dict]:
@@ -1142,7 +1144,8 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE"]
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE",
+                "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -1349,6 +1352,74 @@ def save_styles(body: dict):
 def set_job_style(job_id: str, body: dict):
     write_ai_style(job_dir(job_id), {k: body[k] for k in ("style", "notes") if k in body})
     return {"ok": True}
+
+
+# ================================================================== theo dõi kênh Douyin
+def watch_start_job(v: dict, channel: str) -> str:
+    """Video mới của kênh đang theo dõi → tạo dự án và chạy luôn, cùng tuỳ chọn như gửi link qua Telegram
+    (kiểu âm thanh / phụ đề / văn phong của dự án gần nhất; giọng, ghi chú… về mặc định)."""
+    last = list_jobs()
+    o = tgbot.reset_defaults(dict(last[0]["options"]) if last else {})
+    name = (v.get("desc") or "").split("#")[0].strip()[:60] or f"{channel or 'douyin'}-{v['id']}"
+    d = new_job_dir(name)
+    start_new_job(d, name, f"https://www.douyin.com/video/{v['id']}", o, is_file=False)
+    save_job_state(d, watch={"channel": channel, "video_id": v["id"], "posted": v.get("time")})
+    return d.name
+
+
+def watch_notify(text: str):
+    """Tin báo của phần theo dõi kênh → Telegram (nếu đã kết nối) + cửa sổ app."""
+    print("[watch] " + re.sub(r"<[^>]+>", "", text), flush=True)
+    e = env_values()
+    if e.get("TELEGRAM_BOT_TOKEN") and e.get("TELEGRAM_CHAT_ID"):
+        try:
+            tgbot.say(text)
+        except Exception as err:  # noqa: BLE001
+            print(f"[watch] không gửi được Telegram: {err}", flush=True)
+
+
+def watch_state() -> dict:
+    chs = watcher.load()["channels"]
+    h = watcher.hours()
+    return {"hours": h, "checking": watcher.checking(), "enabled": env_values().get("WATCH_ENABLED", "1") != "0",
+            "channels": [{"sec_uid": c["sec_uid"], "url": c["url"], "name": c.get("name", ""), "count": c.get("count", 0),
+                          "last_check": c.get("last_check", 0), "last_new": c.get("last_new", 0),
+                          "next_check": (c.get("last_check") or 0) + h * 3600, "error": c.get("last_error", ""),
+                          "started": c.get("seen") is not None} for c in chs]}
+
+
+def watch_check_now():
+    start_thread(lambda: watcher.check_all(watch_start_job, COOKIES_FILE, watch_notify, force=True))
+
+
+@app.get("/api/watch")
+def get_watch():
+    return watch_state()
+
+
+@app.post("/api/watch")
+def add_watch(body: dict):
+    try:
+        watcher.add(body.get("url") or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    watch_check_now()                          # lần đầu: ghi nhớ video đang có, báo tên kênh
+    return watch_state()
+
+
+@app.delete("/api/watch/{sec_uid}")
+def del_watch(sec_uid: str):
+    watcher.remove(sec_uid)
+    return watch_state()
+
+
+@app.post("/api/watch/check")
+def check_watch():
+    if watcher.checking():
+        return watch_state()
+    watch_check_now()
+    time.sleep(0.3)
+    return watch_state()
 
 
 # ================================================================== web

@@ -14,3 +14,5 @@ tools/
 models/
 setup/lock/*.tmp
 cookies.txt
+watch.json
+watch.tmp
