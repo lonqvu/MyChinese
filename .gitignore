@@ -16,3 +16,5 @@ setup/lock/*.tmp
 cookies.txt
 watch.json
 watch.tmp
+profiles.json
+profiles.tmp

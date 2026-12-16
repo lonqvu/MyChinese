@@ -7,6 +7,7 @@ dùng sau này. Mỗi nền tảng sẽ là 1 hàm trong PLATFORMS, đọc từ 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -37,7 +38,8 @@ def publish(d: Path, env: dict) -> str:
     desc = (pkg.get("description") or "").strip()
     tags = " ".join(pkg.get("hashtags", []))
 
-    out = QUEUE / f"{time.strftime('%Y%m%d')}_{d.name}"
+    prof = re.sub(r'[<>:"/\\|?*]+', "_", (st.get("options") or {}).get("profile") or "").strip(" .")
+    out = (QUEUE / prof if prof else QUEUE) / f"{time.strftime('%Y%m%d')}_{d.name}"   # mỗi hồ sơ (kênh đăng) 1 thư mục
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(d / "output.mp4", out / "video.mp4")
     if (d / "vi.srt").exists():

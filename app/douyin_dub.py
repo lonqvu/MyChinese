@@ -252,49 +252,176 @@ def fast_ocr(ocr):
     return ocr
 
 
-def _overlay_events(found: list[tuple], H: int) -> list[dict]:
-    """Stable centered/top on-screen text events, sampled at one frame per second."""
+def _kmeans(px, k: int):
+    """Gom màu: trả (tâm các cụm BGR, số điểm mỗi cụm), cụm đông nhất trước."""
+    import cv2
+    px = px.reshape(-1, 3).astype(np.float32)
+    if len(px) > 3000:
+        px = px[np.random.default_rng(0).choice(len(px), 3000, replace=False)]
+    k = max(1, min(k, len(px)))
+    _, lab, cen = cv2.kmeans(px, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0), 2,
+                             cv2.KMEANS_PP_CENTERS)
+    cnt = np.bincount(lab.ravel(), minlength=k)
+    order = np.argsort(-cnt)
+    return cen[order], cnt[order]
+
+
+def text_colors(img, x1, y1, x2, y2):
+    """Màu chữ + màu viền của 1 dòng chữ trên hình (ảnh BGR) → ("RRGGBB" chữ, "RRGGBB" viền hoặc None).
+    Nền = vành quanh hộp chữ (có thể 2 màu); điểm khác nền = nét chữ → gom 2 màu chính; màu nào nằm sát nền nhiều
+    hơn là viền, màu còn lại là chữ."""
+    import cv2
+    Hh, Ww = img.shape[:2]
+    x1, y1, x2, y2 = int(max(x1, 0)), int(max(y1, 0)), int(min(x2, Ww)), int(min(y2, Hh))
+    h = y2 - y1
+    if h < 10 or x2 - x1 < 10:
+        return None
+    p, q = max(int(h * 0.35), 4), max(int(h * 0.12), 2)   # viền chữ có thể lấn ra ngoài hộp OCR → vành nền lùi ra
+    X1, Y1, X2, Y2 = max(x1 - p, 0), max(y1 - p, 0), min(x2 + p, Ww), min(y2 + p, Hh)
+    big = img[Y1:Y2, X1:X2].astype(np.float32)
+    ring = np.ones(big.shape[:2], bool)
+    ring[max(y1 - Y1 - q, 0):y2 - Y1 + q, max(x1 - X1 - q, 0):x2 - X1 + q] = False
+    if ring.sum() < 40:
+        return None
+    cen, cnt = _kmeans(big[ring], 2)
+    bgs = [c for c, n in zip(cen, cnt) if n >= 0.15 * cnt.sum()]
+    box = big[y1 - Y1:y2 - Y1, x1 - X1:x2 - X1]
+    dist = np.min([np.abs(box - c).sum(axis=2) for c in bgs], axis=0)
+    mask = dist > 100
+    if not 0.05 <= mask.mean() <= 0.92:
+        return None
+    cen, cnt = _kmeans(box[mask], 3)
+    keep = [i for i, n in enumerate(cnt) if n >= 0.12 * cnt.sum()][:2]
+    main, mcnt = [cen[i] for i in keep], [cnt[i] for i in keep]
+    hexc = lambda c: "%02X%02X%02X" % (int(c[2]), int(c[1]), int(c[0]))   # noqa: E731  BGR → RRGGBB
+    if len(main) < 2 or np.abs(main[0] - main[1]).sum() < 200:
+        return hexc(main[0]), None
+    d = lambda a, b: float(np.abs(a - b).sum())   # noqa: E731
+    # màu thứ 2 ít điểm và nằm "giữa" màu chữ với nền → chỉ là răng cưa ở mép chữ, chữ không có viền
+    bg = min(bgs, key=lambda c: d(c, main[1]))
+    if mcnt[1] < 0.6 * mcnt[0] and d(main[0], main[1]) + d(main[1], bg) < 1.08 * d(main[0], bg):
+        return hexc(main[0]), None
+    # màu nằm sâu bên trong nét (xa nền hơn) là màu chữ, màu bao ngoài là viền
+    depth = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 3)[mask]
+    pix = box[mask]
+    lab = np.argmin([np.abs(pix - c).sum(axis=1) for c in main], axis=0)
+    deep = [depth[lab == i].mean() if (lab == i).any() else 0 for i in range(2)]
+    fill, out = (main[0], main[1]) if deep[0] > deep[1] else (main[1], main[0])
+    return hexc(fill), hexc(out)
+
+
+def _vote_colors(cols: list) -> dict:
+    """Nhiều lần đo màu của cùng 1 dòng chữ → màu hay gặp nhất (bỏ lần đo lệch do nền lẫn vào)."""
+    from collections import Counter
+    cols = [c for c in cols if c]
+    if len(cols) < 2:
+        return {}
+    q = lambda h: tuple(int(h[i:i + 2], 16) // 48 for i in (0, 2, 4))   # noqa: E731  gom màu gần nhau
+    best, n = Counter(q(c[0]) for c in cols).most_common(1)[0]
+    if n < max(2, 0.4 * len(cols)):
+        return {}
+    same = [c for c in cols if q(c[0]) == best]
+    fill = same[len(same) // 2][0]
+    outs = [c[1] for c in same if c[1]]
+    out = Counter(q(o) for o in outs).most_common(1)[0] if outs else None
+    res = {"fill": fill}
+    if out and out[1] >= max(2, 0.4 * len(same)):
+        res["outline"] = next(o for o in outs if q(o) == out[0])
+    return res
+
+
+def _track(pts: list, W: int, H: int) -> list | None:
+    """Vị trí 1 dòng chữ qua các khung [(giây, x1, y1, x2, y2)] → None nếu đứng yên; chữ chạy → các mốc
+    [giây, x1, y1, x2, y2] (tỉ lệ khung) đã làm mượt, bỏ bớt mốc nằm trên đường thẳng giữa 2 mốc kề."""
+    a = np.array(pts, dtype=float)
+    cx, cy = (a[:, 1] + a[:, 3]) / 2, (a[:, 2] + a[:, 4]) / 2
+    if max(np.abs(cx - np.median(cx)).max() / W, np.abs(cy - np.median(cy)).max() / H) < 0.025:
+        return None
+    if len(a) >= 3:                                   # trung vị 3 điểm: bỏ lần OCR lệch hộp
+        sm = a.copy()
+        for i in range(1, len(a) - 1):
+            sm[i, 1:] = np.median(a[i - 1:i + 2, 1:], axis=0)
+        a = sm
+    keep = [0]
+    for i in range(1, len(a) - 1):
+        t0, t1 = a[keep[-1], 0], a[i + 1, 0]
+        f = (a[i, 0] - t0) / max(t1 - t0, 1e-6)
+        guess = a[keep[-1], 1:] + (a[i + 1, 1:] - a[keep[-1], 1:]) * f
+        if np.abs(guess - a[i, 1:]).max() > min(W, H) * 0.008:
+            keep.append(i)
+    keep.append(len(a) - 1)
+    keep = keep[::max(1, len(keep) // 60 + 1)] if len(keep) > 60 else keep
+    return [[round(a[i, 0], 2), round(a[i, 1] / W, 4), round(a[i, 2] / H, 4), round(a[i, 3] / W, 4),
+             round(a[i, 4] / H, 4)] for i in keep]
+
+
+def _overlay_events(found: list[tuple], H: int, W: int = 0, fps: float = 1.0) -> list[dict]:
+    """Stable centered/top on-screen text events.
+    Mỗi dòng kèm vị trí (tỉ lệ khung hình: x1, y1, x2, y2) để chế độ meme in chữ Việt đúng chỗ chữ Trung;
+    meme: chữ chạy trên hình → theo dấu từng khung (track), màu chữ / màu viền gốc (fill / outline)."""
     groups = []
-    for t, text, x1, y1, x2, y2 in sorted(found):
-        cy = (y1 + y2) / 2
-        if cy >= H * 0.70 or _han_count(text) < 2:
+    step = 1.0 / fps
+    for row in sorted(found, key=lambda r: r[:6]):
+        t, text, x1, y1, x2, y2 = row[:6]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        if (cy >= H * 0.70 and not MEME) or _han_count(text) < 2:
             continue
+        # meme: chữ có thể chạy → nhận là cùng dòng nếu cùng chữ và chỉ dịch đi một quãng hợp lý mỗi khung
+        near = (lambda g: abs(cy - g["cy"]) < H * 0.18 and abs(cx - g["cx"]) < W * 0.25) if MEME else \
+            (lambda g: abs(cy - g["cy"]) < H * 0.05)
         group = next((g for g in reversed(groups)
-                      if t - g["last"] <= 1.6 and abs(cy - g["cy"]) < H * 0.05
+                      if 0 < t - g["last"] <= max(1.6, 2.5 * step) and near(g)
                       and _same_line(text, g["votes"][-1])), None)
         if group:
             group["votes"].append(text)
             group["last"] = t
+            group["box"].append((x1, y1, x2, y2))
+            group["pts"].append((t, x1, y1, x2, y2))
+            group["cols"].append(row[6] if len(row) > 6 else None)
+            if MEME:
+                group["cx"], group["cy"] = cx, cy
         else:
-            groups.append({"first": t, "last": t, "cy": cy, "votes": [text]})
+            groups.append({"first": t, "last": t, "cx": cx, "cy": cy, "votes": [text], "box": [(x1, y1, x2, y2)],
+                           "pts": [(t, x1, y1, x2, y2)], "cols": [row[6] if len(row) > 6 else None]})
     from collections import Counter
     lines = []
+    half = max(0.5 * step, 0.15)
     for g in groups:
         if len(g["votes"]) < 2 and _han_count(Counter(g["votes"]).most_common(1)[0][0]) < 3:
             continue
         text = Counter(g["votes"]).most_common(1)[0][0]
-        start, end = max(g["first"] - 0.5, 0), g["last"] + 0.5
+        start, end = max(g["first"] - half, 0), g["last"] + half
         if end - start < 0.8:
             end = start + 0.8
-        lines.append({"start": round(start, 2), "end": round(end, 2), "zh": text})
+        line = {"start": round(start, 2), "end": round(end, 2), "zh": text}
+        if W and H:
+            b = np.median(np.array(g["box"], dtype=float), axis=0)
+            line["box"] = [round(b[0] / W, 4), round(b[1] / H, 4), round(b[2] / W, 4), round(b[3] / H, 4)]
+            if MEME:
+                tr = _track(g["pts"], W, H)
+                if tr:
+                    line["track"] = tr
+                line.update(_vote_colors(g["cols"]))
+        lines.append(line)
     return lines
 
 
 def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
     """OCR one frame per second; keep bottom subtitles for masking and save centered text separately."""
     wide = TEXT_FROM == "screen"
+    fps = MEME_FPS if MEME else 1.0           # meme: đọc dày hơn để theo kịp chữ chạy trên hình
     fdir = wd / "frames"
     shutil.rmtree(fdir, ignore_errors=True)       # ảnh cũ của lần chạy trước (video khác độ dài) không lẫn vào
     fdir.mkdir()
-    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", "fps=1",
-        fdir / "%04d.jpg"])
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", f"fps={fps}",
+        fdir / "%05d.jpg"])
     try:
-        return _ocr_frames(wd, sorted(fdir.glob("*.jpg")), cv2, RapidOCR, wide)
+        return _ocr_frames(wd, sorted(fdir.glob("*.jpg")), cv2, RapidOCR, wide, fps)
     finally:
         shutil.rmtree(fdir, ignore_errors=True)   # 1 ảnh/giây: video dài tốn hàng trăm MB, đọc xong là bỏ
 
 
-def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
+def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 1.0) -> dict:
     if not frames:
         print("  Không trích được khung hình để đọc chữ")
         write_json(wd / "screen_overlay_text.json", [])
@@ -314,8 +441,9 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
             ys, xs = [pt[1] for pt in box], [pt[0] for pt in box]
             x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
             cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-            row = (k + 0.5, text.strip(), x1, y1, x2, y2)
-            if abs(cx - W / 2) < W * 0.35 and cy < H * 0.70:
+            row = ((k + 0.5) / fps, text.strip(), x1, y1, x2, y2,
+                   text_colors(img, x1, y1, x2, y2) if SUB_MATCH_STYLE else None)   # màu chữ / viền gốc
+            if MEME or (abs(cx - W / 2) < W * 0.35 and cy < H * 0.70):   # meme: chữ ở đâu trên hình cũng lấy
                 overlay_found.append(row)
             if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
                 found.append(row)
@@ -324,7 +452,7 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
         # → bỏ ra, nếu không cùng 1 câu sẽ bị dịch và hiện 2 lần.
         rows = [r for r in overlay_found
                 if not band or not band[0] <= (r[3] + r[5]) / 2 <= band[1]]
-        write_json(wd / "screen_overlay_text.json", _overlay_events(rows, H) if H else [])
+        write_json(wd / "screen_overlay_text.json", _overlay_events(rows, H, W, fps) if H else [])
 
     if not found:
         save_overlays()
@@ -337,18 +465,19 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
     near = np.abs(bins - mode) <= 1
     keep = [f for f, ok in zip(found, np.abs(cy - np.median(cy[near])) < np.median(hh[near]) * 0.6) if ok]
     frames_with_text = len({f[0] for f in keep})
+    half = 0.5 / fps
     if frames_with_text < len(frames) * 0.2:
         save_overlays()
         print(f"  Không thấy phụ đề Trung lặp lại ({frames_with_text}/{len(frames)} khung)")
         return {}
     texts = []
-    for t, text, *_ in sorted(keep):
+    for t, text, *_ in sorted(keep, key=lambda r: r[:6]):
         if texts and texts[-1]["zh"] == text and t - texts[-1]["end"] <= 1.5:
-            texts[-1]["end"] = t + 0.5
+            texts[-1]["end"] = t + half
         else:
-            texts.append({"start": t - 0.5, "end": t + 0.5, "zh": text})
+            texts.append({"start": max(t - half, 0), "end": t + half, "zh": text})
     write_json(wd / "hardsub_text.json", texts)
-    b = np.array([f[2:] for f in keep])
+    b = np.array([f[2:6] for f in keep])
     pad = int(H * 0.015)
     y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
     y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
@@ -361,7 +490,11 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
         x1, x2 = 0, W
     print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, x={x1}..{x2}/{W} y={y1}..{y2}/{H}px")
     line_h = int(np.median([f[5] - f[3] for f in keep]))       # cao 1 dòng chữ Trung → chữ Việt in cùng cỡ
-    return {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H, "line_h": line_h}
+    out = {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H, "line_h": line_h}
+    out.update(_vote_colors([f[6] for f in keep]))       # màu chữ / màu viền của phụ đề gốc
+    if out.get("fill"):
+        print(f"  Kiểu chữ gốc: chữ #{out['fill']}" + (f", viền #{out['outline']}" if out.get("outline") else ""))
+    return out
 
 
 def attach_ocr(wd: Path, segs: list) -> int:
@@ -380,6 +513,11 @@ def attach_ocr(wd: Path, segs: list) -> int:
 
 # ---------------------------------------------------------------- [3e] lời từ chữ trên video
 MISSED_FROM_OCR = os.getenv("MISSED_FROM_OCR", "1") != "0"   # bổ sung câu bị nhận dạng giọng nói bỏ sót từ phụ đề in sẵn
+MEME = False               # --meme: video meme/chữ — lời lấy từ chữ trên hình, chữ Việt in đè đúng chỗ chữ Trung,
+                           # kiểu chữ meme (đậm, màu, viền dày), chữ nhỏ trên đồ vật chỉ in không đọc
+MEME_COLOR = os.getenv("MEME_COLOR", "FFE100").lstrip("#")     # màu chữ meme khi không đo được màu gốc (RRGGBB)
+MEME_FPS = float(os.getenv("MEME_FPS") or "4")      # meme: số khung/giây đọc chữ (dày → theo kịp chữ chạy)
+SUB_MATCH_STYLE = os.getenv("SUB_MATCH_STYLE", "1") != "0"   # chữ Việt dùng màu chữ / màu viền như chữ Trung gốc
 TEXT_FROM = "auto"         # --text-from: auto | speech (giọng nói) | screen (chữ Trung in trên video)
 SCREEN_FPS = float(os.getenv("SCREEN_FPS", "4"))     # số khung/giây khi đọc chữ để lấy lời (dày → mốc hiện/tắt chuẩn hơn)
 _SCREEN: dict = {}
@@ -605,14 +743,183 @@ def step_screen(wd: Path, force=False):
              "zh": line["zh"], "from_screen": True,
              "clauses": [whole_clause(line["zh"], line["start"], line["end"])]}
             for i, line in enumerate(lines)]
+    if MEME:
+        for s, line in zip(segs, lines):
+            if line.get("box"):                   # chữ ngoài dải chính: in đúng chỗ của nó (chạy theo nếu chữ chạy)
+                s.update({k: line[k] for k in ("box", "track", "fill", "outline") if k in line})
+                if _han_count(line["zh"]) <= 4:   # chữ nhỏ trên đồ vật ("保险" trên tờ giấy): chỉ in, không đọc
+                    s["overlay_text"] = True
     write_json(wd / "segments.zh.json", segs)
     if not (wd / "audio/no_vocals.wav").exists():
         (wd / "audio").mkdir(exist_ok=True)
         sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vn", "-ac", "2", "-ar", SR,
             wd / "audio/no_vocals.wav"])
-    write_json(wd / "text_source.json", {"source": "screen", "lines": len(segs), "hybrid_ocr": True})
+    write_json(wd / "text_source.json", {"source": "screen", "lines": len(segs), "hybrid_ocr": True, "meme": MEME})
     _SCREEN[str(wd)] = True
     print(f"  Nguồn lời: chữ trên video ({len(segs)} dòng)")
+
+
+def video_size(wd: Path) -> tuple[int, int]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                          "-of", "csv=p=0", str(wd / "input.mp4")], capture_output=True, text=True).stdout.strip()
+    try:
+        w, h = map(int, out.split(",")[:2])
+        return w, h
+    except ValueError:
+        return 1080, 1920
+
+
+def ass_play_x(W: int, H: int) -> int:
+    """Bề ngang hệ toạ độ của vi.ass: cao 288 (như SRT qua libass), ngang theo đúng tỉ lệ khung → toạ độ không méo."""
+    return max(int(round(288 * W / H)), 1)
+
+
+def ass_color(hexrgb: str) -> str:
+    """"RRGGBB" → màu ASS &HBBGGRR&."""
+    return f"&H{hexrgb[4:6]}{hexrgb[2:4]}{hexrgb[0:2]}&"
+
+
+def outline_for(fill: str, outline: str | None) -> str:
+    """Màu viền: của chữ gốc nếu đo được; không có viền → màu tương phản để chữ vẫn nổi trên nền đã làm mờ."""
+    if outline:
+        return outline
+    r, g, b = (int(fill[i:i + 2], 16) for i in (0, 2, 4))
+    return "101010" if 0.299 * r + 0.587 * g + 0.114 * b > 110 else "F2F2F2"
+
+
+def color_tags(seg: dict | None) -> str:
+    if not (SUB_MATCH_STYLE and seg and seg.get("fill")):
+        return ""
+    return "\\1c%s\\3c%s" % (ass_color(seg["fill"]), ass_color(outline_for(seg["fill"], seg.get("outline"))))
+
+
+def box_tags(box: list, W: int, H: int, text: str = "", seg: dict | None = None, pos: str = "") -> str:
+    """Thẻ libass đặt 1 dòng chữ Việt vào giữa chỗ chữ Trung `box` (tỉ lệ x1,y1,x2,y2), cùng cỡ, cùng màu chữ gốc.
+    `pos` (vd "\\move(…)") thay cho vị trí đứng yên. Chỉ dùng trong vi.ass (ffmpeg bỏ thẻ {\\…} trong SRT trừ {\\anN})."""
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2 * ass_play_x(W, H), (y1 + y2) / 2 * 288
+    k = H / 288
+    em = float(np.clip((y2 - y1) * H * 0.92, H * 0.022, min(H * 0.075, W * 0.05)))
+    if text:              # chữ Việt dài hơn chữ Trung nhiều → thu nhỏ cho vừa chỗ (rộng tối đa ~1.8 lần chữ Trung)
+        fit = max((x2 - x1) * W * 1.8, W * 0.1) / (0.55 * max(len(text), 1))
+        em = max(min(em, fit), H * 0.03)
+    fs = em * SUB_SCALE / 0.65 / k
+    where = pos or "\\pos(%.1f,%.1f)" % (cx, cy)
+    return "{\\an5%s\\fs%.1f\\bord%.1f\\shad%.1f%s}" % (where, fs, max(fs * (0.14 if MEME else 0.09), 1),
+                                                     max(fs * 0.06, 0.6), color_tags(seg))
+
+
+def moving_events(seg: dict, start: float, end: float, text: str, W: int, H: int) -> list:
+    """Chữ Trung chạy trên hình → chữ Việt chạy theo: tách thành từng đoạn giữa 2 mốc, mỗi đoạn \\move từ mốc
+    trước tới mốc sau (libass nội suy từng khung), trước mốc đầu / sau mốc cuối thì đứng yên."""
+    px = ass_play_x(W, H)
+    pts = [(t, (x1 + x2) / 2 * px, (y1 + y2) / 2 * 288) for t, x1, y1, x2, y2 in seg["track"]]
+    out, box = [], seg["box"]
+    tag = lambda where: box_tags(box, W, H, text, seg, where)   # noqa: E731
+    if start < pts[0][0]:
+        out.append((start, pts[0][0], tag("\\pos(%.1f,%.1f)" % pts[0][1:]) + text))
+    for (ta, xa, ya), (tb, xb, yb) in zip(pts, pts[1:]):
+        a, b = max(ta, start), min(tb, end)
+        if b - a < 0.02:
+            continue
+        f0, f1 = (a - ta) / (tb - ta), (b - ta) / (tb - ta)          # đoạn bị cắt bớt → nội suy lại 2 đầu
+        p0 = (xa + (xb - xa) * f0, ya + (yb - ya) * f0)
+        p1 = (xa + (xb - xa) * f1, ya + (yb - ya) * f1)
+        out.append((a, b, tag("\\move(%.1f,%.1f,%.1f,%.1f)" % (*p0, *p1)) + text))
+    if end > pts[-1][0]:
+        out.append((max(pts[-1][0], start), end, tag("\\pos(%.1f,%.1f)" % pts[-1][1:]) + text))
+    return out
+
+
+def write_ass(path: Path, events: list, W: int, H: int):
+    """Phụ đề có vị trí riêng từng dòng (meme) → file ASS. Kiểu mặc định giống SRT qua ffmpeg để force_style
+    (cỡ chữ, viền, màu…) áp y như với vi.srt."""
+    def t(x):
+        cs = int(round(x * 100))
+        return f"{cs // 360000}:{cs // 6000 % 60:02}:{cs // 100 % 60:02}.{cs % 100:02}"
+    head = ["[Script Info]", "ScriptType: v4.00+", f"PlayResX: {ass_play_x(W, H)}", "PlayResY: 288",
+            "ScaledBorderAndShadow: yes", "WrapStyle: 0", "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+            "MarginR, MarginV, Encoding",
+            "Style: Default,Arial,16,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1",
+            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    body = ["Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (t(a), t(b), x.replace("\n", "\\N")) for a, b, x in events]
+    path.write_text("\n".join(head + body) + "\n", encoding="utf-8")
+
+
+def meme_mode(wd: Path) -> bool:
+    p = wd / "text_source.json"
+    return MEME or bool(p.exists() and read_json(p).get("meme"))
+
+
+def _piecewise(pts: list) -> str:
+    """[(giây, giá trị)] → biểu thức ffmpeg theo t, nội suy thẳng giữa các mốc (đứng yên ngoài 2 đầu)."""
+    expr = f"{pts[-1][1]:.1f}"
+    for (ta, va), (tb, vb) in reversed(list(zip(pts, pts[1:]))):
+        expr = f"if(lt(t,{tb:.3f}),{va:.1f}+({vb - va:.1f})*(t-{ta:.3f})/{max(tb - ta, 1e-3):.3f},{expr})"
+    return f"if(lt(t,{pts[0][0]:.3f}),{pts[0][1]:.1f},{expr})"
+
+
+def _blur_box(src: str, dst: str, x: int, y: int, w: int, h: int, line_h: float, W: int, H: int,
+              spans: list[tuple[float, float]], track: list | None = None) -> str:
+    """Làm mờ vừa khít 1 vùng chữ Trung: che kín vùng chữ, mép mờ dần ra NGOÀI (không lấn vào chữ, không cạnh cắt),
+    tối nhẹ, chỉ bật trong `spans` (trống = suốt video). Trả 1 đoạn filtergraph [src] → [dst]."""
+    fy, fx = max(int(h * 0.45), 4), max(int(min(w * 0.12, W * 0.08)), 4)
+    x0, x1 = max(x - fx, 0) // 2 * 2, min(x + w + fx, W)
+    y0, y1 = max(y - fy, 0) // 2 * 2, min(y + h + fy, H)
+    bw, bh = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+    if bw < 8 or bh < 8:
+        return f"[{src}]null[{dst}]"
+    sides = [(x - x0, "X"), (x0 + bw - (x + w), "(W-1-X)"), (y - y0, "Y"), (y0 + bh - (y + h), "(H-1-Y)")]
+    alpha = "*".join(f"clip({v}/{d},0,1)" for d, v in sides if d > 2) or "1"
+    rad = max(2, min(int(line_h * 0.35), bh // 4 - 1, bw // 4 - 1, 24))   # đủ để không đọc được chữ Trung
+    enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
+    px, py = str(x0), str(y0)
+    if track:             # chữ chạy: vùng mờ chạy theo (toạ độ góc trên-trái của hộp chữ theo thời gian)
+        ex = _piecewise([(t, vx - fx) for t, vx, _ in track])
+        ey = _piecewise([(t, vy - fy) for t, _, vy in track])
+        px = f"'clip(2*floor(({ex})/2),0,{W - bw})'"
+        py = f"'clip(2*floor(({ey})/2),0,{H - bh})'"
+    return (f"[{src}]split[{dst}a][{dst}b];[{dst}b]crop={bw}:{bh}:{px}:{py},boxblur={rad}:2,eq=brightness=-0.06,"
+            f"format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*{alpha}'[{dst}m];"
+            f"[{dst}a][{dst}m]overlay={px}:{py}:format=auto{enable}[{dst}]")
+
+
+def _meme_boxes(wd: Path, W: int, H: int) -> list[dict]:
+    """Các chỗ chữ Trung ngoài dải chính (meme) → vùng làm mờ: chữ đứng yên gộp theo chỗ, chữ chạy mỗi dòng 1 vùng
+    chạy theo nó."""
+    p = wd / "segments.vi.json"
+    places: dict = {}
+    moving = []
+    for s in (read_json(p) if p.exists() else []):
+        b = s.get("box")
+        if not b:
+            continue
+        span = (max(s["start"] - 0.3, 0), s["end"] + 0.3)
+        if s.get("track"):
+            moving.append((s["track"], span))
+            continue
+        key = (round(b[0], 2), round(b[1], 2), round(b[2], 2), round(b[3], 2))
+        places.setdefault(key, []).append(span)
+    out = []
+    for (x1, y1, x2, y2), spans in places.items():
+        pad = (y2 - y1) * H * 0.2
+        x, y = int(x1 * W - pad), int(y1 * H - pad)
+        w, h = int((x2 - x1) * W + 2 * pad), int((y2 - y1) * H + 2 * pad)
+        x, y = max(x, 0), max(y, 0)
+        out.append({"x": x, "y": y, "w": min(w, W - x), "h": min(h, H - y), "line_h": (y2 - y1) * H,
+                    "spans": sorted(spans)})
+    for track, span in moving:
+        bw = max((x2 - x1) for _, x1, _, x2, _ in track) * W
+        bh = max((y2 - y1) for _, _, y1, _, y2 in track) * H
+        pad = bh * 0.2
+        w, h = int(min(bw + 2 * pad, W)), int(min(bh + 2 * pad, H))
+        pts = [(t, (x1 + x2) / 2 * W - w / 2, (y1 + y2) / 2 * H - h / 2) for t, x1, y1, x2, y2 in track]
+        out.append({"x": int(pts[0][1]), "y": int(pts[0][2]), "w": w, "h": h, "line_h": bh, "spans": [span],
+                    "track": pts})
+    return out[:40]                               # quá nhiều vùng → ffmpeg chậm
 
 
 SUB_SCALE = float(os.getenv("SUB_SCALE") or "1.0")     # cỡ chữ Việt so với chữ Trung gốc (che phụ đề in sẵn)
@@ -621,10 +928,23 @@ SUB_SCALE = float(os.getenv("SUB_SCALE") or "1.0")     # cỡ chữ Việt so v�
 def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
     """Filter ffmpeg. Có phụ đề Trung in sẵn → làm mờ VỪA KHÍT dòng chữ Trung (mép mờ dần vào hình, tối nhẹ, chỉ lúc
     chữ Trung hiện), rồi in chữ Việt CÙNG CỠ chữ Trung, căn giữa đúng chỗ đó; chữ trắng viền đen + bóng nên câu dài
-    xuống dòng vẫn đọc rõ mà không cần nền to. Không có chữ Trung → chỉ in phụ đề."""
+    xuống dòng vẫn đọc rõ mà không cần nền to. Không có chữ Trung → chỉ in phụ đề.
+    Video meme: chữ Việt kiểu meme (đậm, màu, viền dày); chữ Trung ở chỗ khác trên hình cũng được làm mờ."""
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
+    meme = meme_mode(wd)
+    if meme:
+        c = MEME_COLOR if re.fullmatch(r"[0-9A-Fa-f]{6}", MEME_COLOR) else "FFE100"
+        style = re.sub(r"(PrimaryColour|Bold)=[^,]*,?", "", style).rstrip(",")
+        style += f",PrimaryColour=&H00{c[4:6]}{c[2:4]}{c[0:2]},Bold=1"          # ASS: &HAABBGGRR
+    boxes = _meme_boxes(wd, W, H) if meme and W and H else []
     if not r:
-        return f"subtitles=vi.srt:force_style='{style}'"
+        if meme:                                  # meme không có dải chữ cố định: chữ Việt dày viền hơn
+            style = re.sub(r"Outline=[^,]*", "Outline=2.2", style)
+        if not boxes:
+            return f"subtitles=vi.srt:force_style='{style}'"
+        parts = [_blur_box("in" if i == 0 else f"v{i}", f"v{i + 1}", bx["x"], bx["y"], bx["w"], bx["h"],
+                           bx["line_h"], W, H, bx["spans"], bx.get("track")) for i, bx in enumerate(boxes)]
+        return ";".join(parts) + f";[v{len(boxes)}]subtitles=vi.srt:force_style='{style}'[out]"
     x, y, w, h = r["x"], r["y"], r["w"], r["h"]
     H = H or r["H"]
     W = W or r.get("W") or int(H * 9 / 16)
@@ -637,26 +957,24 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
     em = float(np.clip(line_h * 0.92, H * 0.022, min(H * 0.075, W * 0.05))) * SUB_SCALE
     size = em / 0.65 / k                                      # libass: cỡ em ≈ 0.65 × FontSize (đo thật với font đi kèm)
     cy = y + h / 2
-    margin_v = max(int((H - (cy + em * 0.62)) / k), 2)        # đáy dòng chữ Việt (1 dòng) → chữ nằm giữa vùng chữ Trung
-    style = re.sub(r"(FontSize|MarginV|Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "", style).rstrip(",")
-    style += (f",FontSize={size:.1f},MarginV={margin_v},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
+    if cy < H * 0.45:                 # chữ Trung ở nửa trên: dòng Việt có {\\an8} (step_subtitle) → MarginV tính từ mép trên
+        margin_v = max(int((cy - em * 0.62) / k), 2)
+    else:
+        margin_v = max(int((H - (cy + em * 0.62)) / k), 2)    # đáy dòng chữ Việt → nằm giữa vùng chữ Trung
+    style = re.sub(r"(FontSize|MarginV|Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "",
+                   style).rstrip(",")
+    style += (f",FontSize={size:.1f},MarginV={margin_v},BorderStyle=1,"
+              f"Outline={max(size * (0.14 if meme else 0.09), 1):.1f},"
               f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000")
-    # vùng che = dải chữ Trung (đã có lề) che KÍN, cộng thêm phần mép mờ dần ra NGOÀI (không lấn vào chữ Trung,
-    # không có cạnh cắt thẳng). Mép chạm khung hình thì không cần mờ dần.
-    fy, fx = max(int(h * 0.45), 4), max(int(min(w * 0.12, W * 0.08)), 4)
-    x0, x1 = max(x - fx, 0) // 2 * 2, min(x + w + fx, W)
-    y0, y1 = max(y - fy, 0) // 2 * 2, min(y + h + fy, H)
-    bw, bh = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
-    sides = [(x - x0, "X"), (x0 + bw - (x + w), "(W-1-X)"), (y - y0, "Y"), (y0 + bh - (y + h), "(H-1-Y)")]
-    alpha = "*".join(f"clip({v}/{d},0,1)" for d, v in sides if d > 2) or "1"
-    alpha = f"255*{alpha}"
-    rad = max(2, min(int(line_h * 0.35), bh // 4 - 1, 24))   # đủ để không đọc được chữ Trung, không nhoè cả mảng
-    spans = hardsub_spans(wd)
-    enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
-    return (f"split[a][b];[b]crop={bw}:{bh}:{x0}:{y0},boxblur={rad}:2,eq=brightness=-0.06,format=yuva444p,"
-            f"geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{alpha}'[m];"
-            f"[a][m]overlay={x0}:{y0}:format=auto{enable},format=yuv420p,"
-            f"subtitles=vi.srt:force_style='{style}'")
+    if SUB_MATCH_STYLE and r.get("fill"):          # chữ Việt cùng màu chữ / màu viền với phụ đề Trung gốc
+        fill, out = r["fill"], outline_for(r["fill"], r.get("outline"))
+        style = re.sub(r"(PrimaryColour|OutlineColour)=[^,]*,?", "", style).rstrip(",")
+        style += f",PrimaryColour=&H00{fill[4:6]}{fill[2:4]}{fill[0:2]},OutlineColour=&H00{out[4:6]}{out[2:4]}{out[0:2]}"
+    chain = [_blur_box("in", "v1", x, y, w, h, line_h, W, H, hardsub_spans(wd))]
+    for i, bx in enumerate(boxes, 1):
+        chain.append(_blur_box(f"v{i}", f"v{i + 1}", bx["x"], bx["y"], bx["w"], bx["h"], bx["line_h"], W, H,
+                               bx["spans"], bx.get("track")))
+    return ";".join(chain) + f";[v{len(chain)}]format=yuv420p,subtitles=vi.srt:force_style='{style}'[out]"
 
 
 def hardsub_spans(wd: Path, pad: float = 0.6, gap: float = 1.0) -> list[tuple[float, float]]:
@@ -1606,8 +1924,17 @@ def step_subtitle(wd: Path, force=False):
         return
     rows = list(iter_parts(read_json(wd / "segments.vi.json")))
     lines, corrected = [], 0
-    track = lambda s: "top" if s.get("overlay_text") else "silent" if s.get("silent") else "main"   # noqa: E731
-    last_end = {"top": 0.0, "silent": 0.0, "main": 0.0}
+    def track(s):
+        if s.get("box"):                          # meme: chữ in đúng chỗ của nó → mỗi chỗ 1 hàng riêng
+            return "box%.2f,%.2f" % (s["box"][0], s["box"][1])
+        return "top" if s.get("overlay_text") else "silent" if s.get("silent") else "main"
+    vw, vh = video_size(wd) if any(s.get("box") for s in read_json(wd / "segments.vi.json")) else (0, 0)
+    hs = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
+    # chữ Trung nằm ở nửa trên (meme / chữ trên video) → dòng chữ Việt neo mép trên ({\\an8}), câu dài xuống dòng
+    # tràn xuống chứ không bị đẩy lên mất ở mép trên. (Alignment trong force_style bị libass hiểu theo kiểu SSA cũ.)
+    band_top = bool(hs) and (hs["y"] + hs["h"] / 2) < hs["H"] * 0.45
+    events = []                                       # (bắt đầu, kết thúc, chữ có thẻ vị trí) → vi.ass cho meme
+    last_end: dict = {}
     last_spk = None                                   # (người nói, lúc tắt) của dòng lời thoại gần nhất
     for n, (s, j, c, p) in enumerate(rows, 1):
         if s.get("silent"):                       # dự án làm bằng bản trước: câu nói chồng chỉ có phụ đề → bỏ
@@ -1623,21 +1950,34 @@ def step_subtitle(wd: Path, force=False):
         # Mỗi loại dòng có hàng riêng, chỉ bị cắt bởi dòng kế tiếp cùng loại: chữ trên hình (góc trên),
         # câu chỉ phụ đề (người nói chồng lên người khác — libass tự xếp lên trên dòng đang hiện), lời thoại.
         tr = track(s)
-        start = max(start, last_end[tr])          # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
+        start = max(start, last_end.get(tr, 0.0))          # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
         nxt = next((r for r in rows[n:] if track(r[0]) == tr and not r[0].get("silent")), None)
         if nxt:
             end = min(end, max(nxt[2]["start"], start + 0.5))
         end = max(end, start + 0.5)               # dòng quá ngắn vẫn đủ để đọc; dòng sau sẽ lùi lại cho khớp
         last_end[tr] = end
         text = p
-        if tr != "top":
+        tag = ""
+        if s.get("box") and vw:
+            tag = box_tags(s["box"], vw, vh, p, s)
+        elif tr != "top":
             spk = resolve_spk(wd, s.get("spk", 0))
             # đổi người nói ngay sau người trước (hoặc nói chồng) → gạch đầu dòng, đọc không tưởng là 1 người
             if SUB_DASH and last_spk and last_spk[0] != spk and start - last_spk[1] < 0.6:
                 text = "– " + text
             last_spk = (spk, end)
-        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if tr == "top" else "") + text, ""]
+        if not tag and (tr == "top" or (tr == "main" and band_top)):
+            tag = "{\\an8}"
+        lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("" if "pos(" in tag else tag) + text, ""]
+        if s.get("box") and s.get("track") and vw:
+            events += moving_events(s, start, end, text, vw, vh)
+        else:
+            events.append((start, end, tag + text))
     (wd / "vi.srt").write_text("\n".join(lines), encoding="utf-8")
+    if vw and any("pos(" in e[2] or "move(" in e[2] for e in events):
+        write_ass(wd / "vi.ass", events, vw, vh)
+    else:
+        (wd / "vi.ass").unlink(missing_ok=True)
     if corrected:
         print(f"  Dùng hoạt động giọng nói để sửa mốc thời gian {corrected} phụ đề")
 
@@ -2741,6 +3081,8 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         vf = cover_filter(wd, style, w, h)
         if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
             vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
+        if (wd / "vi.ass").exists() and meme_mode(wd):     # meme: có dòng in đúng chỗ riêng → bản ASS
+            vf = vf.replace("subtitles=vi.srt:", "subtitles=vi.ass:")
         cmd += ["-vf", vf, *video_encoder()]
     else:
         cmd += ["-c:v", "copy"]
@@ -2882,6 +3224,8 @@ def main():
     p.add_argument("--text-from", choices=["auto", "speech", "screen"], default="auto",
                    help="lấy lời để dịch từ: auto (giọng nói; video không có lời nói mà có chữ Trung thì tự đọc chữ) | "
                         "speech (giọng nói) | screen (chữ Trung in trên video)")
+    p.add_argument("--meme", action="store_true",
+                   help="video meme / toàn chữ: lời lấy từ chữ trên hình, chữ Việt in đè đúng chỗ chữ Trung, kiểu chữ meme")
     p.add_argument("--subs-only", action="store_true",
                    help="chỉ dịch + in phụ đề tiếng Việt, giữ nguyên tiếng gốc (bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm)")
     p.add_argument("--tts", choices=["edge", "piper", "clone", "eleven", "vc"], default="edge",
@@ -2893,9 +3237,10 @@ def main():
     a = p.parse_args()
     if a.ai == "chatgpt":
         os.environ["LLM_PROVIDER"] = "codex"
-    global TTS_ENGINE, DEFAULT_VOICE, SINGLE_SPEAKER, TEXT_FROM
+    global TTS_ENGINE, DEFAULT_VOICE, SINGLE_SPEAKER, TEXT_FROM, MEME
     TTS_ENGINE = a.tts
-    TEXT_FROM = a.text_from
+    MEME = a.meme
+    TEXT_FROM = "screen" if MEME else a.text_from
     SINGLE_SPEAKER = a.single_speaker
     DEFAULT_VOICE = a.voice or None
     if TTS_ENGINE == "vc" and _seedvc_python() == sys.executable:      # không thấy venv của Seed-VC
@@ -3001,6 +3346,8 @@ def main():
         skip = (SUBS_SKIP if a.subs_only else set()) | (SCREEN_SKIP if TEXT_FROM == "screen" else set())
         return [n for n in names if n not in skip]
 
+    if MEME:
+        print("ℹ Video meme: lấy lời từ chữ trên hình, in chữ Việt đè đúng chỗ chữ Trung", flush=True)
     if TEXT_FROM == "screen":
         print("ℹ Lấy lời từ chữ Trung trên video: bỏ tách giọng, nhận dạng lời nói, đo ngữ điệu, giọng mẫu", flush=True)
     if a.subs_only:

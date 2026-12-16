@@ -124,6 +124,27 @@ Bước `hardsub` tự dò bằng OCR (1 frame/giây). Nếu video có phụ đ�
 sẽ làm mờ dải đó và đặt phụ đề Việt vào đúng chỗ. Không có thì tự bỏ qua. Kết quả ở `hardsub.json`
 (sửa tay được nếu muốn chỉnh vùng che, hoặc ghi `{}` để tắt).
 
+## Video meme / toàn chữ
+
+Chọn **Video meme / toàn chữ** khi dịch (hoặc gõ `meme` kèm link trên Telegram). App đọc chữ Trung ở mọi chỗ trên hình
+(4 khung/giây, `MEME_FPS`), dịch theo kiểu meme, làm mờ chữ Trung và in chữ Việt đè **đúng chỗ**:
+- chữ chạy trên hình → vùng mờ và chữ Việt chạy theo cùng quỹ đạo;
+- chữ nhỏ trên đồ vật (vd 保险 trên tờ giấy) chỉ in, không đọc;
+- mặc định chỉ phụ đề (giữ nhạc gốc), muốn có giọng đọc thì chọn kiểu âm thanh khác.
+
+Mọi video (meme hay thường): chữ Việt lấy **màu chữ + màu viền của chữ Trung gốc** (vd chữ đen viền vàng → chữ Việt
+đen viền vàng). Tắt bằng `SUB_MATCH_STYLE=0`.
+
+## Hồ sơ cấu hình (mỗi kênh đăng 1 bộ tuỳ chọn)
+
+Mở bảng **Dịch video**, chọn tuỳ chọn (meme / thường, lồng tiếng / thuyết minh / chỉ phụ đề, giọng, văn phong, ghi chú AI)
+→ **Lưu thành hồ sơ…** (vd `TikTok A`). Dùng:
+- web: chọn hồ sơ ở đầu bảng Dịch video;
+- Telegram: `link @TikTok A` (gõ thêm chữ khác vẫn áp thêm), `/hoso` xem danh sách;
+- theo dõi kênh Douyin: Cài đặt → Theo dõi kênh → chọn hồ sơ cho từng kênh, hoặc `/theodoi link-kênh @TikTok A`.
+
+Tin chờ duyệt ghi rõ **Đăng lên: TikTok A**; video đã duyệt nằm trong `publish_queue/TikTok A/`.
+
 ## Khớp thời gian theo từng vế
 ASR trả mốc thời gian từng chữ → mỗi câu tách thành các vế (theo dấu câu). Bước dịch dịch theo từng vế,
 độ dài mỗi vế tính theo tốc độ đọc thật của giọng TTS (tự đo, lưu ở `tts_cps.json`). Bước TTS đặt từng vế

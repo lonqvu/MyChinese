@@ -102,18 +102,52 @@ def resolve(text: str) -> str:
     return m.group(1)
 
 
+MEME_WORD = re.compile(r"\bmeme\b|toàn\s*chữ|toan\s*chu", re.I)
+
+
 def add(text: str) -> dict:
-    sec_uid = resolve(text)
+    """Thêm kênh. Có chữ "meme" kèm link → video của kênh làm theo kiểu video meme / toàn chữ."""
+    kind = "meme" if MEME_WORD.search(text) else None
+    sec_uid = resolve(MEME_WORD.sub(" ", text))
     with _LOCK:
         data = load()
         for ch in data["channels"]:
             if ch["sec_uid"] == sec_uid:
+                if kind and ch.get("kind") != kind:
+                    ch["kind"] = kind
+                    save(data)
                 return ch
-        ch = {"sec_uid": sec_uid, "url": f"https://www.douyin.com/user/{sec_uid}", "name": "",
+        ch = {"sec_uid": sec_uid, "url": f"https://www.douyin.com/user/{sec_uid}", "name": "", "kind": kind or "normal",
               "added": time.time(), "seen": None, "last_check": 0, "last_error": "", "last_new": 0, "count": 0}
         data["channels"].append(ch)
         save(data)
     return ch
+
+
+def set_kind(sec_uid: str, kind: str) -> bool:
+    """Đổi loại video của kênh: normal (video thường) | meme (video meme / toàn chữ)."""
+    if kind not in ("normal", "meme"):
+        return False
+    with _LOCK:
+        data = load()
+        for ch in data["channels"]:
+            if ch["sec_uid"] == sec_uid:
+                ch["kind"] = kind
+                save(data)
+                return True
+    return False
+
+
+def set_profile(sec_uid: str, profile: str) -> bool:
+    """Gắn hồ sơ cấu hình cho kênh ("" = bỏ, dùng loại video của kênh)."""
+    with _LOCK:
+        data = load()
+        for ch in data["channels"]:
+            if ch["sec_uid"] == sec_uid:
+                ch["profile"] = profile or ""
+                save(data)
+                return True
+    return False
 
 
 def remove(sec_uid_or_index: str) -> dict | None:
@@ -263,7 +297,7 @@ def check(ch: dict, start_job, cookie_file: Path | None) -> list[dict]:
     started = []
     for v in new:
         try:
-            start_job(v, name or ch.get("name") or "")
+            start_job(v, name or ch.get("name") or "", ch.get("kind") or "normal", ch.get("profile") or "")
             started.append(v)
         except Exception as e:  # noqa: BLE001
             print(f"[watch] không tạo được dự án cho video {v['id']}: {e}", flush=True)

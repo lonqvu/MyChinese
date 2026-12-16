@@ -78,7 +78,17 @@ def ai_style(wd: Path | None) -> dict:
         st = json.loads(t) if t else {}
     key = st.get("style") or DEFAULT_STYLE
     s = styles().get(key) or styles()[DEFAULT_STYLE]
-    return {"style": st.get("style_text") or s["text"], "notes": (st.get("notes") or "").strip()}
+    notes = (st.get("notes") or "").strip()
+    src = _read(Path(wd) / "text_source.json") if wd is not None else None
+    if src and json.loads(src).get("meme"):
+        notes = (MEME_NOTE + (" " + notes if notes else "")).strip()
+    return {"style": st.get("style_text") or s["text"], "notes": notes}
+
+
+MEME_NOTE = ("Đây là video MEME: mỗi dòng là chữ chú thích in trên hình (caption hài), không phải lời thoại. "
+             "Dịch ngắn gọn, đúng chất meme / cách nói trên mạng của người Việt, giữ đúng chỗ gây cười, "
+             "câu dịch dài gần bằng câu gốc để vừa chỗ chữ Trung. Chữ rất ngắn (nhãn trên đồ vật, vd 保险) "
+             "dịch thành nhãn ngắn (vd \"Bảo hiểm\").")
 
 
 def sheet_text(sh: dict) -> str:
