@@ -26,7 +26,6 @@ import argparse
 import asyncio
 import json
 import os
-import math
 import re
 import shutil
 import subprocess
@@ -361,7 +360,8 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool) -> dict:
     if x2 - x1 > W * 0.85:
         x1, x2 = 0, W
     print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, x={x1}..{x2}/{W} y={y1}..{y2}/{H}px")
-    return {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H}
+    line_h = int(np.median([f[5] - f[3] for f in keep]))       # cao 1 dòng chữ Trung → chữ Việt in cùng cỡ
+    return {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H, "line_h": line_h}
 
 
 def attach_ocr(wd: Path, segs: list) -> int:
@@ -514,44 +514,44 @@ def _add_overlay_segments(segs: list[dict], lines: list[dict], subtitle_lines: l
     return added
 
 
-def _fuzzy_in(a: str, b: str) -> bool:
+def _fuzzy_in(a: str, b: str, need: float = 0.6) -> bool:
     """Phần lớn chữ Hán của a có trong b (theo thứ tự) — chịu được lỗi nhận dạng / OCR vài chữ."""
     import difflib
     a, b = "".join(HAN.findall(a)), "".join(HAN.findall(b))
     if not a or not b:
         return False
     hit = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
-    return hit >= 0.6 * len(a)
+    return hit >= need * len(a)
 
 
 def _add_missed_lines(segs: list[dict], ocr: list[dict]) -> tuple[int, int]:
-    """Phụ đề Trung in sẵn có câu mà nhận dạng giọng nói bỏ sót (hay gặp khi 2 người nói chồng nhau)
-    → thêm câu đó. Không đè lên lời ai → đọc lồng tiếng (giọng người nói gần nhất);
-    đè lên lời người khác → chỉ hiện phụ đề (silent), không đọc chồng 2 giọng. Trả (số câu đọc, số câu chỉ phụ đề)."""
+    """Phụ đề Trung in sẵn có câu mà nhận dạng giọng nói bỏ sót → thêm câu đó, nhưng CHỈ khi chắc chắn:
+    lúc đó không ai đang nói (nằm trong khoảng lặng giữa các câu), đủ dài / đủ chữ để không phải OCR đọc nhầm khung
+    chuyển cảnh, và không giống lời nào trong ±2 giây quanh đó (nhận dạng hay sai chữ đồng âm, lệch giờ).
+    Câu nằm đè lên lời người khác thì KHÔNG thêm: thêm vào thành 2 dòng chồng nhau / trùng câu, rất rối mắt.
+    Trả (số câu thêm, 0)."""
     speech = [s for s in segs if not s.get("overlay_text")]
     next_id = max((int(s.get("id", -1)) for s in segs), default=-1) + 1
-    voiced = silent = 0
+    added = 0
     for t in ocr:
-        if _han_count(t["zh"]) < 2:
+        han, dur = _han_count(t["zh"]), t["end"] - t["start"]
+        if han < 3 or (dur < 1.5 and han < 6):              # 1 khung OCR + ít chữ → dễ là đọc nhầm
             continue
-        near = [s for s in speech if s["start"] < t["end"] + 1.0 and t["start"] < s["end"] + 1.0]
-        if any(_fuzzy_in(t["zh"], s.get("zh", "")) for s in near):
-            continue                                       # đã có trong lời nhận dạng
-        st, en = t["start"], max(t["end"], t["start"] + 0.8)
-        busy = any(s["start"] < en - 0.2 and st + 0.2 < s["end"] for s in speech)
+        st, en = t["start"], t["end"]
+        if any(s["start"] < en + 0.3 and st - 0.3 < s["end"] for s in speech):
+            continue                                         # đang có người nói → không chen thêm dòng
+        around = "".join(s.get("zh", "") for s in speech if s["start"] < en + 2.0 and st - 2.0 < s["end"])
+        if _fuzzy_in(t["zh"], around, 0.5):
+            continue                                         # đã có trong lời nhận dạng (lệch giờ / sai vài chữ)
         ref = min(speech, key=lambda s: min(abs(s["start"] - st), abs(s["end"] - st)), default=None)
         seg = {"id": next_id, "start": st, "end": en, "spk": ref["spk"] if ref else 0, "zh": t["zh"],
                "from_screen": True, "ocr_fill": True, "clauses": [whole_clause(t["zh"], st, en)]}
-        if busy:
-            seg["silent"] = True
-            silent += 1
-        else:
-            voiced += 1
         segs.append(seg)
         speech.append(seg)
         next_id += 1
+        added += 1
     segs.sort(key=lambda s: (s["start"], s["end"]))
-    return voiced, silent
+    return added, 0
 
 
 def step_screen(wd: Path, force=False):
@@ -580,8 +580,7 @@ def step_screen(wd: Path, force=False):
         if segs and (not region and not overlays or asr_chars >= max(8, 0.35 * ocr_chars)):
             voiced, silent = _add_missed_lines(segs, ocr) if MISSED_FROM_OCR else (0, 0)
             if voiced or silent:
-                print(f"  Phụ đề Trung có {voiced + silent} câu mà nhận dạng giọng nói bỏ sót → bổ sung"
-                      + (f" ({silent} câu nói chồng lên người khác: chỉ hiện phụ đề)" if silent else ""))
+                print(f"  Phụ đề Trung có {voiced} câu nằm trong khoảng lặng mà nhận dạng giọng nói bỏ sót → bổ sung")
             added = _add_overlay_segments(segs, overlays, ocr)
             if added:
                 print(f"  Bổ sung {added} dòng chữ riêng trên hình")
@@ -616,69 +615,47 @@ def step_screen(wd: Path, force=False):
     print(f"  Nguồn lời: chữ trên video ({len(segs)} dòng)")
 
 
-def _srt_sec(t: str) -> float:
-    h, m, rest = t.strip().split(":")
-    return int(h) * 3600 + int(m) * 60 + float(rest.replace(",", "."))
-
-
-def _sub_lines(wd: Path, font_px: float, avail_px: float) -> int:
-    """Số dòng nhiều nhất cùng hiện ở dải phụ đề dưới (không tính chữ trên hình): câu dài libass tự xuống dòng,
-    câu nói chồng (2 phụ đề cùng lúc) xếp chồng lên nhau → cộng dồn."""
-    srt = wd / "vi.srt"
-    if not srt.exists():
-        return 2
-    try:
-        from PIL import ImageFont
-        f = ImageFont.truetype(str(_FONT_FILE), 100)
-        sc = font_px * 0.65 / 100                   # đo thật: libass vẽ Be Vietnam Pro cỡ em ≈ 0.65 × FontSize
-        width = lambda t: f.getlength(t) * sc  # noqa: E731
-    except Exception:  # noqa: BLE001  (thiếu Pillow / font) → ước lượng theo số ký tự
-        width = lambda t: len(t) * font_px * 0.36  # noqa: E731
-    cues = []
-    for block in re.split(r"\n\s*\n", srt.read_text(encoding="utf-8")):
-        rows = block.strip().split("\n")
-        if len(rows) < 3 or "-->" not in rows[1] or "{\\an8}" in block:
-            continue
-        a, b = (_srt_sec(x) for x in rows[1].split("-->"))
-        n = math.ceil(width(" ".join(rows[2:])) * 1.08 / max(avail_px, 1))   # +8% dự phòng cách libass ngắt dòng
-        cues.append((a, b, max(n, 1)))
-    best = 1
-    for a, b, n in cues:
-        best = max(best, sum(m for a2, b2, m in cues if a2 < b and a < b2))   # các dòng đang cùng hiện với dòng này
-    return min(best, 4)
+SUB_SCALE = float(os.getenv("SUB_SCALE") or "1.0")     # cỡ chữ Việt so với chữ Trung gốc (che phụ đề in sẵn)
 
 
 def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
-    """Filter ffmpeg: có phụ đề Trung in cứng → 1 dải nền DUY NHẤT (làm mờ + tối) che chữ Trung, cao vừa đủ cho câu
-    Việt dài nhất; chữ Việt chỉ có viền, đặt trong dải (không thêm ô nền riêng → không còn 2 lớp).
-    Không có chữ Trung → chỉ in phụ đề."""
+    """Filter ffmpeg. Có phụ đề Trung in sẵn → làm mờ VỪA KHÍT dòng chữ Trung (mép mờ dần vào hình, tối nhẹ, chỉ lúc
+    chữ Trung hiện), rồi in chữ Việt CÙNG CỠ chữ Trung, căn giữa đúng chỗ đó; chữ trắng viền đen + bóng nên câu dài
+    xuống dòng vẫn đọc rõ mà không cần nền to. Không có chữ Trung → chỉ in phụ đề."""
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     if not r:
         return f"subtitles=vi.srt:force_style='{style}'"
     x, y, w, h = r["x"], r["y"], r["w"], r["h"]
     H = H or r["H"]
     W = W or r.get("W") or int(H * 9 / 16)
+    sx, sy = W / r.get("W", W), H / r["H"]                    # hardsub đo trên ảnh OCR → đổi sang cỡ video thật
+    x, w, y, h = int(x * sx), int(w * sx), int(y * sy), int(h * sy)
     k = H / 288                                               # SRT: libass dùng hệ toạ độ cao 288
-    size = float((re.search(r"FontSize=([\d.]+)", style) or [0, 16])[1])
-    margin_lr = int((re.search(r"MarginL=(\d+)", style) or [0, 12])[1])
-    font_px, pad = size * k, max(int(size * k * 0.35), 6)
-    n = _sub_lines(wd, font_px, W - 2 * margin_lr * W / 384)
-    bottom = min(y + h + pad // 2, H)
-    top = max(min(y, bottom - int(n * font_px * 1.02) - 2 * pad), 0)   # 1 dòng libass cao ≈ FontSize
-    x0, x1 = (0, W) if n > 1 else (max(min(x, int(W * 0.06)), 0), min(max(x + w, int(W * 0.94)), W))
-    x0, top = x0 // 2 * 2, top // 2 * 2
-    bw, bh = (x1 - x0) // 2 * 2, (bottom - top) // 2 * 2
-    # đáy chữ Việt cách đáy dải 1 khoảng đệm; câu nhiều dòng mọc lên trên, vẫn nằm trong dải
-    margin_v = max(int((H - (top + bh) + pad) / k), 2)
-    style = re.sub(r"MarginV=\d+", f"MarginV={margin_v}", style)
-    style = re.sub(r"(Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "", style).rstrip(",")
-    style += ",BorderStyle=1,Outline=1.6,Shadow=0,OutlineColour=&H00000000"
+    line_h = (r.get("line_h") or min(h - 2 * int(r["H"] * 0.015), H * 0.07)) * sy
+    # cỡ chữ Việt (px) ≈ chữ Trung; nhưng câu Việt dài hơn câu Trung ~1.6 lần → khung dọc hẹp giới hạn theo bề ngang
+    # (≈ 22 ký tự/dòng) để câu thường vẫn 1 dòng
+    em = float(np.clip(line_h * 0.92, H * 0.022, min(H * 0.075, W * 0.05))) * SUB_SCALE
+    size = em / 0.65 / k                                      # libass: cỡ em ≈ 0.65 × FontSize (đo thật với font đi kèm)
+    cy = y + h / 2
+    margin_v = max(int((H - (cy + em * 0.62)) / k), 2)        # đáy dòng chữ Việt (1 dòng) → chữ nằm giữa vùng chữ Trung
+    style = re.sub(r"(FontSize|MarginV|Outline|Shadow|BorderStyle|OutlineColour|BackColour)=[^,]*,?", "", style).rstrip(",")
+    style += (f",FontSize={size:.1f},MarginV={margin_v},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
+              f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000")
+    # vùng che = dải chữ Trung (đã có lề) che KÍN, cộng thêm phần mép mờ dần ra NGOÀI (không lấn vào chữ Trung,
+    # không có cạnh cắt thẳng). Mép chạm khung hình thì không cần mờ dần.
+    fy, fx = max(int(h * 0.45), 4), max(int(min(w * 0.12, W * 0.08)), 4)
+    x0, x1 = max(x - fx, 0) // 2 * 2, min(x + w + fx, W)
+    y0, y1 = max(y - fy, 0) // 2 * 2, min(y + h + fy, H)
+    bw, bh = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+    sides = [(x - x0, "X"), (x0 + bw - (x + w), "(W-1-X)"), (y - y0, "Y"), (y0 + bh - (y + h), "(H-1-Y)")]
+    alpha = "*".join(f"clip({v}/{d},0,1)" for d, v in sides if d > 2) or "1"
+    alpha = f"255*{alpha}"
+    rad = max(2, min(int(line_h * 0.35), bh // 4 - 1, 24))   # đủ để không đọc được chữ Trung, không nhoè cả mảng
     spans = hardsub_spans(wd)
     enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
-    # boxblur: bán kính ≤ nửa cạnh ngắn của mặt phẳng màu (chroma = 1/2 ảnh) — dải thấp thì 20 bị ffmpeg từ chối
-    rad = max(1, min(20, min(bw, bh) // 4 - 1))
-    return (f"split[a][b];[b]crop={bw}:{bh}:{x0}:{top},boxblur={rad}:4,"
-            f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.45:t=fill[m];[a][m]overlay={x0}:{top}{enable},"
+    return (f"split[a][b];[b]crop={bw}:{bh}:{x0}:{y0},boxblur={rad}:2,eq=brightness=-0.06,format=yuva444p,"
+            f"geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{alpha}'[m];"
+            f"[a][m]overlay={x0}:{y0}:format=auto{enable},format=yuv420p,"
             f"subtitles=vi.srt:force_style='{style}'")
 
 
@@ -1105,18 +1082,52 @@ def _logged_call(provider: str, prompt: str, model: str | None = None) -> str:
     return out
 
 
+def _json_values(text: str) -> list:
+    """Mọi giá trị JSON (mảng / object) nằm trong câu trả lời của AI, theo thứ tự.
+    AI hay viết thêm lời giải thích, khối ```json, hoặc trả 2 mảng liền nhau → không lấy "từ [ đầu tới ] cuối"
+    (gộp cả phần thừa → JSONDecodeError "Extra data") mà đọc từng giá trị trọn vẹn một."""
+    dec, out, i = json.JSONDecoder(), [], 0
+    while True:
+        m = re.compile(r"[\[{]").search(text, i)
+        if not m:
+            return out
+        try:
+            val, end = dec.raw_decode(text, m.start())
+        except ValueError:
+            i = m.start() + 1                     # dấu [ / { nằm trong lời giải thích → dò tiếp
+            continue
+        out.append(val)
+        i = end
+
+
 def parse_json_array(text: str) -> list:
-    m = re.search(r"\[.*\]", text, re.S)
-    if not m:
-        raise ValueError("LLM không trả JSON array:\n" + text[:500])
-    return json.loads(m.group(0))
+    """Mảng JSON trong câu trả lời. Nhiều mảng (vd AI trả bản dịch rồi trả thêm bản sửa) → nối lại theo thứ tự,
+    mục sau cùng id ghi đè mục trước khi gom. Object bọc mảng ({"items": [...]}) cũng nhận."""
+    vals = _json_values(text)
+    lists = [v for v in vals if isinstance(v, list)]
+    lists += [x for v in vals if isinstance(v, dict) for x in v.values() if isinstance(x, list)] if not lists else []
+    rows = [x for lst in lists for x in lst if isinstance(x, dict)]
+    if rows or any(isinstance(v, list) for v in vals):
+        return rows
+    raise ValueError("AI không trả mảng JSON:\n" + text[:500])
 
 
 def parse_json_object(text: str) -> dict:
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("LLM không trả JSON object:\n" + text[:500])
-    return json.loads(m.group(0))
+    objs = [v for v in _json_values(text) if isinstance(v, dict)]
+    if not objs:
+        raise ValueError("AI không trả object JSON:\n" + text[:500])
+    return max(objs, key=lambda o: len(json.dumps(o, ensure_ascii=False)))   # object chính = object lớn nhất
+
+
+def ask_json_array(prompt: str, kind: str = "main") -> list:
+    """Gọi AI, lấy mảng JSON; trả sai định dạng → hỏi lại 1 lần, nhắc chỉ trả đúng 1 mảng JSON."""
+    text = llm(prompt, kind=kind)
+    try:
+        return parse_json_array(text)
+    except ValueError:
+        print("  ! AI trả sai định dạng JSON → hỏi lại 1 lần", flush=True)
+    return parse_json_array(llm(prompt + "\n\nQUAN TRỌNG: chỉ trả về ĐÚNG 1 mảng JSON hợp lệ, "
+                                         "không giải thích, không markdown.", kind=kind))
 
 
 def max_chars(s: dict) -> int:
@@ -1386,9 +1397,16 @@ def _items(segs, cps, prosody=None, parts=None):
     return out
 
 
-def _collect(text: str, segs_by_id: dict, out: dict):
-    for t in parse_json_array(text):
-        sid, parts = int(t["id"]), [p.strip() for p in t.get("parts", []) if p and p.strip()]
+def _collect(rows, segs_by_id: dict, out: dict):
+    """rows: mảng đã đọc (hoặc câu trả lời thô của AI). Bỏ qua mục hỏng thay vì làm dừng cả bước."""
+    for t in (parse_json_array(rows) if isinstance(rows, str) else rows):
+        try:
+            sid = int(t["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        parts = t.get("parts", [])
+        parts = [parts] if isinstance(parts, str) else parts if isinstance(parts, list) else []
+        parts = [str(p).strip() for p in parts if p is not None and str(p).strip()]
         if sid in segs_by_id and parts:
             out[sid] = parts
 
@@ -1419,12 +1437,21 @@ def _context(segs, i0: int, vi: dict) -> str:
     return ("\n" + "\n".join(rows)) if rows else "(không có — đây là đầu video)"
 
 
-def _run_batches(label, jobs, frac0, frac1, segs_total):
-    """jobs: [(i0, i1, prompt)] → gọi AI song song (≤ LLM_PARALLEL), trả [(i0, i1, text)] theo thứ tự."""
+def _review_one(prompt: str) -> list:
+    """Soát 1 đoạn: AI trả sai định dạng cả 2 lần → giữ nguyên bản dịch đoạn đó (không làm hỏng cả bước dịch)."""
+    try:
+        return ask_json_array(prompt)
+    except ValueError as e:
+        print(f"  ! Lượt soát 1 đoạn không đọc được kết quả ({str(e)[:120]}) → giữ bản dịch lượt 1", flush=True)
+        return []
+
+
+def _run_batches(label, jobs, frac0, frac1, segs_total, fn=None):
+    """jobs: [(i0, i1, prompt)] → gọi AI song song (≤ LLM_PARALLEL), trả [(i0, i1, kết quả)] theo thứ tự."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     res, done_n = {}, 0
     with ThreadPoolExecutor(max(1, min(LLM_PARALLEL, len(jobs)))) as ex:
-        futs = {ex.submit(llm, prompt): (i0, i1) for i0, i1, prompt in jobs}
+        futs = {ex.submit(fn or llm, prompt): (i0, i1) for i0, i1, prompt in jobs}
         for f in as_completed(futs):
             i0, i1 = futs[f]
             res[i0] = (i0, i1, f.result())
@@ -1442,7 +1469,7 @@ def _translate_pass(segs, terms, cps, sheet, prosody=None) -> dict[int, list[str
     for n_, (i0, i1) in enumerate(chunks, 1):
         prompt = prompt_store.render("translate", WD, terms=terms, sheet=sheet, context=_context(segs, i0, out),
                                      items=_items(segs[i0:i1], cps, prosody))
-        _collect(llm(prompt), by_id, out)
+        _collect(ask_json_array(prompt), by_id, out)
         print(f"  lượt 1 (dịch): {i1}/{len(segs)} câu" + (f" — đoạn {n_}/{len(chunks)}" if len(chunks) > 1 else ""),
               flush=True)
         progress(0.5 * i1 / max(len(segs), 1))
@@ -1457,8 +1484,8 @@ def _review_pass(segs, draft, terms, cps, sheet) -> dict[int, list[str]]:
                                          items=_items(segs[i0:i1], cps, parts=draft)))
             for i0, i1 in _chunks(len(segs))]
     fixed = {}
-    for _, _, text in _run_batches("lượt 2 (soát)", jobs, 0.5, 0.9, len(segs)):
-        _collect(text, by_id, fixed)
+    for _, _, rows in _run_batches("lượt 2 (soát)", jobs, 0.5, 0.9, len(segs), fn=_review_one):
+        _collect(rows, by_id, fixed)
     out.update(fixed)
     return out
 
@@ -1477,7 +1504,10 @@ def _fix_lengths(segs, final, cps, sheet) -> int:
         return 0
     prompt = prompt_store.render("shorten", WD, sheet=sheet, items=bad)
     fixed = {}
-    _collect(llm(prompt), {b["id"]: b for b in bad}, fixed)
+    try:
+        _collect(ask_json_array(prompt), {b["id"]: b for b in bad}, fixed)
+    except ValueError as e:
+        print(f"  ! Không đọc được kết quả rút gọn ({str(e)[:120]}) → giữ câu cũ", flush=True)
     n = 0
     for b in bad:
         if len(fixed.get(b["id"], [])) == len(b["parts"]):   # sai số vế thì giữ bản cũ
@@ -1492,7 +1522,10 @@ def _repair_counts(segs, final, terms, cps, sheet) -> int:
     if not bad:
         return 0
     prompt = prompt_store.render("repair_counts", WD, terms=terms, sheet=sheet, items=_items(bad, cps, parts=final))
-    _collect(llm(prompt), {s["id"]: s for s in bad}, final)
+    try:
+        _collect(ask_json_array(prompt), {s["id"]: s for s in bad}, final)
+    except ValueError as e:
+        print(f"  ! Không đọc được kết quả hỏi lại ({str(e)[:120]}) → gộp cả câu", flush=True)
     return len(bad)
 
 
@@ -1577,6 +1610,8 @@ def step_subtitle(wd: Path, force=False):
     last_end = {"top": 0.0, "silent": 0.0, "main": 0.0}
     last_spk = None                                   # (người nói, lúc tắt) của dòng lời thoại gần nhất
     for n, (s, j, c, p) in enumerate(rows, 1):
+        if s.get("silent"):                       # dự án làm bằng bản trước: câu nói chồng chỉ có phụ đề → bỏ
+            continue
         start, end = c["start"], max(c["end"], c["speech_end"])
         if not s.get("from_screen") and not s.get("overlay_text") and not screen_mode(wd):
             bounds = audio_speech_bounds(wd, c["start"], end)
@@ -1589,7 +1624,7 @@ def step_subtitle(wd: Path, force=False):
         # câu chỉ phụ đề (người nói chồng lên người khác — libass tự xếp lên trên dòng đang hiện), lời thoại.
         tr = track(s)
         start = max(start, last_end[tr])          # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
-        nxt = next((r for r in rows[n:] if track(r[0]) == tr), None)
+        nxt = next((r for r in rows[n:] if track(r[0]) == tr and not r[0].get("silent")), None)
         if nxt:
             end = min(end, max(nxt[2]["start"], start + 0.5))
         end = max(end, start + 0.5)               # dòng quá ngắn vẫn đủ để đọc; dòng sau sẽ lùi lại cho khớp
@@ -1598,7 +1633,7 @@ def step_subtitle(wd: Path, force=False):
         if tr != "top":
             spk = resolve_spk(wd, s.get("spk", 0))
             # đổi người nói ngay sau người trước (hoặc nói chồng) → gạch đầu dòng, đọc không tưởng là 1 người
-            if SUB_DASH and (tr == "silent" or last_spk and last_spk[0] != spk and start - last_spk[1] < 1.5):
+            if SUB_DASH and last_spk and last_spk[0] != spk and start - last_spk[1] < 0.6:
                 text = "– " + text
             last_spk = (spk, end)
         lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if tr == "top" else "") + text, ""]
@@ -2479,7 +2514,12 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict, sheet: str = "") -> 
     prompt = prompt_store.render("sync_rewrite", WD, terms=terms, sheet=sheet or "(chưa có)", items=items)
     want = {k for k, _ in bad}
     out = {}
-    for t in parse_json_array(llm(prompt, kind="fast")):
+    try:
+        rows = ask_json_array(prompt, kind="fast")
+    except ValueError as e:
+        print(f"  ! Không đọc được câu viết lại ({str(e)[:120]}) → giữ nguyên vòng này", flush=True)
+        rows = []
+    for t in rows:
         try:
             k = int(t.get("key"))
         except (TypeError, ValueError):
@@ -2691,10 +2731,13 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         w, h = map(int, subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
              "-of", "csv=p=0", "input.mp4"], capture_output=True, text=True, cwd=wd).stdout.strip().split(","))
-        size = 9 if h > w else 16          # video dọc (Douyin/TikTok) khung hẹp → chữ nhỏ hơn để không quá 2-3 dòng
+        # cỡ chữ theo khung hình: ~5.5% chiều cao, khung dọc hẹp thì theo bề ngang (≈ 22 ký tự/dòng)
+        em = min(h * 0.055, w * 0.05) * SUB_SCALE
+        size = em / 0.65 / (h / 288)       # libass: cỡ em ≈ 0.65 × FontSize, toạ độ cao 288
         font, fdir = subtitle_font(wd)
-        style = (f"FontName={font},FontSize={size},Outline=1.5,Shadow=0.6,BackColour=&H80000000,"
-                 f"MarginL=12,MarginR=12,MarginV=40")
+        style = (f"FontName={font},FontSize={size:.1f},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
+                 f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000,"
+                 f"MarginL=12,MarginR=12,MarginV=24")
         vf = cover_filter(wd, style, w, h)
         if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
             vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
@@ -2729,7 +2772,7 @@ def step_package(wd: Path, force=False):
     prompt = prompt_store.render("package", WD, name=st.get("name", ""), terms=terms, script=script)
     try:
         text = llm(prompt, kind="light")
-        pkg = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+        pkg = parse_json_object(text)
     except Exception as e:  # noqa: BLE001  — bước phụ: hỏng thì vẫn giữ video, tiêu đề sửa tay lúc duyệt
         print(f"  ! Không viết được tiêu đề/mô tả ({type(e).__name__}: {str(e)[:200]}). Sửa tay lúc duyệt.")
         return
