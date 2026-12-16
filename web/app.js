@@ -1246,6 +1246,24 @@ async function viewSettings(main) {
           <button type="button" class="btn" id="ckSave">Lưu cookie</button>
           <button type="button" class="btn" id="ckDel">Xoá cookie</button></div>
       </section>
+      <section class="panel section" id="watch"><h2>Theo dõi kênh Douyin</h2>
+        <p>Dán link trang cá nhân của kênh. App định kỳ mở trang kênh (bằng Edge/Chrome trên máy, chạy ẩn); kênh đăng video mới là
+          app tự lấy link và chạy với tuỳ chọn của video gần nhất, xong thì báo Telegram để duyệt như thường. Lần đầu chỉ ghi nhớ
+          các video đang có, không làm lại cả kênh. Máy phải đang mở app thì mới kiểm tra được.</p>
+        <div id="wList" class="muted">Đang tải…</div>
+        <div class="form-foot" style="flex-wrap:wrap">
+          <input type="text" id="wUrl" placeholder="https://www.douyin.com/user/… hoặc link chia sẻ kênh" style="flex:1;min-width:260px">
+          <button type="button" class="btn" id="wAdd">Theo dõi</button>
+          <button type="button" class="btn" id="wCheck">Kiểm tra ngay</button></div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <label class="field">Kiểm tra mỗi<select name="WATCH_HOURS">
+            ${["1", "3", "6", "12", "24"].map((h) => `<option value="${h}" ${(s.WATCH_HOURS || "6") === h ? "selected" : ""}>${h} tiếng</option>`).join("")}</select></label>
+          <label class="field">Tối đa video mới mỗi lần<select name="WATCH_MAX_NEW">
+            ${["1", "3", "5", "10"].map((h) => `<option value="${h}" ${(s.WATCH_MAX_NEW || "3") === h ? "selected" : ""}>${h}</option>`).join("")}</select></label>
+          <label class="field">Tự động<select name="WATCH_ENABLED">
+            <option value="1" ${s.WATCH_ENABLED !== "0" ? "selected" : ""}>Bật</option>
+            <option value="0" ${s.WATCH_ENABLED === "0" ? "selected" : ""}>Tạm tắt</option></select></label></div>
+      </section>
       <section class="panel section"><h2>Thiết bị</h2>
         <label class="field">Chạy model trên<select name="DEVICE">
           <option value="" ${!s.DEVICE ? "selected" : ""}>Tự chọn (GPU nếu có)</option>
@@ -1314,6 +1332,46 @@ async function viewSettings(main) {
   $("#ckDel", f).onclick = async () => {
     ckShow(await api("/cookies", { method: "DELETE" }));
     toast("Đã xoá cookie");
+  };
+  const ago = (t) => {
+    if (!t) return "chưa";
+    const m = Math.round((Date.now() / 1000 - t) / 60);
+    return m < 90 ? `${m} phút trước` : m < 2880 ? `${Math.round(m / 60)} giờ trước` : `${Math.round(m / 1440)} ngày trước`;
+  };
+  const wShow = (w) => {
+    const box = $("#wList", f);
+    $("#wCheck", f).disabled = w.checking || !w.channels.length;
+    $("#wCheck", f).textContent = w.checking ? "Đang kiểm tra…" : "Kiểm tra ngay";
+    if (!w.channels.length) { box.textContent = "Chưa theo dõi kênh nào."; return; }
+    box.classList.remove("muted");
+    box.innerHTML = `<ul style="list-style:none;margin:0;padding:0;display:grid;gap:8px">${w.channels.map((c) => `
+      <li style="display:flex;gap:10px;align-items:center;justify-content:space-between">
+        <div><a href="${esc(c.url)}" target="_blank" rel="noopener"><b>${esc(c.name || c.sec_uid.slice(0, 18) + "…")}</b></a>
+          <div class="muted" style="font-size:.9em">${c.error ? `<span style="color:var(--err)">${esc(c.error)}</span>`
+            : !c.started ? "Đang ghi nhớ video hiện có…" : `${c.count} video · kiểm tra ${ago(c.last_check)}`
+              + (c.last_new ? ` · video mới gần nhất ${ago(c.last_new)}` : "")}</div></div>
+        <button type="button" class="btn" data-unwatch="${esc(c.sec_uid)}">Bỏ</button></li>`).join("")}</ul>`;
+    $$("[data-unwatch]", box).forEach((b) => (b.onclick = async () => {
+      if (!confirm("Bỏ theo dõi kênh này?")) return;
+      wShow(await api(`/watch/${encodeURIComponent(b.dataset.unwatch)}`, { method: "DELETE" }));
+    }));
+    if (w.checking) setTimeout(() => api("/watch").then(wShow).catch(() => {}), 5000);
+  };
+  api("/watch").then(wShow).catch(() => ($("#wList", f).textContent = ""));
+  $("#wAdd", f).onclick = async (ev) => {
+    const b = ev.currentTarget, url = $("#wUrl", f).value.trim();
+    if (!url) return toast("Dán link trang cá nhân của kênh", true);
+    b.disabled = true;
+    try {
+      wShow(await api("/watch", { method: "POST", body: { url } }));
+      $("#wUrl", f).value = "";
+      toast("Đã thêm kênh. App đang ghi nhớ các video hiện có.");
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+  };
+  $("#wCheck", f).onclick = async () => {
+    try { wShow(await api("/watch/check", { method: "POST" })); toast("Đang kiểm tra các kênh…"); }
+    catch (err) { toast(err.message, true); }
   };
   $("#tgConnect", f).onclick = async (ev) => {
     const b = ev.currentTarget; b.disabled = true; tgOut("Đang kết nối…", true);

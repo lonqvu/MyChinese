@@ -20,3 +20,4 @@ opencv-python
 fastapi
 uvicorn
 python-multipart
+playwright              # theo dõi kênh Douyin: mở trang kênh bằng Edge/Chrome trên máy để lấy video mới
