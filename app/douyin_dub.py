@@ -3043,12 +3043,16 @@ def step_mix(wd: Path, orig_voice_vol: float, force=False):
 
 # ---------------------------------------------------------------- [8] render
 def video_encoder() -> list[str]:
-    """Mã hoá video bằng GPU NVIDIA (h264_nvenc) nếu có — nhanh hơn CPU nhiều lần; không thì libx264."""
+    """Mã hoá video bằng GPU NVIDIA (h264_nvenc) nếu có — nhanh hơn CPU nhiều lần; không thì libx264.
+    Thử NVENC kể cả khi torch không thấy GPU (mã hoá video không cần torch); không dùng được thì ghi rõ lý do."""
     global _ENC
     if _ENC is None:
         hq = os.getenv("VIDEO_QUALITY", "high") != "fast"     # high: chậm hơn ~2x nhưng nét hơn, ít vỡ khối
         _ENC = ["-c:v", "libx264", "-preset", "medium" if hq else "veryfast", "-crf", "18" if hq else "20"]
-        if DEVICE.startswith("cuda") and os.getenv("VIDEO_ENCODER", "auto") != "cpu":
+        why = ""
+        if os.getenv("VIDEO_ENCODER", "auto") == "cpu" or DEVICE == "cpu" and os.getenv("DEVICE"):
+            why = "đã chọn mã hoá bằng CPU (VIDEO_ENCODER=cpu / DEVICE=cpu)"
+        else:
             nv = ["-c:v", "h264_nvenc", "-preset", "p6" if hq else "p4", "-tune", "hq",
                   "-rc", "vbr", "-cq", "19" if hq else "21", "-b:v", "0"]
             # thử mã hoá 1 khung thật với đúng tuỳ chọn sẽ dùng: có encoder chưa chắc driver hỗ trợ;
@@ -3056,16 +3060,37 @@ def video_encoder() -> list[str]:
             for cand in (nv, nv[:4] + nv[6:]):
                 try:
                     r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                                        "color=c=black:s=256x256:d=0.1", *cand, "-f", "null", "-"],
-                                       capture_output=True, timeout=30)
-                    if r.returncode == 0:
-                        _ENC = cand
-                        break
-                except Exception:  # noqa: BLE001
+                                        "color=c=black:s=640x360:d=0.1", *cand, "-f", "null", "-"],
+                                       capture_output=True, text=True, timeout=30)
+                except Exception as e:  # noqa: BLE001
+                    why = f"không chạy được ffmpeg để thử NVENC ({type(e).__name__})"
                     break
+                if r.returncode == 0:
+                    _ENC, why = cand, ""
+                    break
+                why = nvenc_reason(r.stderr)
         _ENC += ["-pix_fmt", "yuv420p"]                         # 10-bit / 4:4:4 → điện thoại, TikTok mở được
-        print(f"  mã hoá video: {' '.join(_ENC[1:6])}")
+        print(f"  mã hoá video: {' '.join(_ENC[1:6])}" + (f" — không dùng GPU NVIDIA: {why}" if why else ""))
     return _ENC
+
+
+def nvenc_reason(err: str) -> str:
+    """Lỗi ffmpeg khi thử h264_nvenc → lý do dễ hiểu."""
+    e = err or ""
+    m = re.search(r"Required:\s*([\d.]+)\s*Found:\s*([\d.]+)", e)
+    if m or re.search(r"nvenc API version|minimum required Nvidia driver", e, re.I):
+        need = f" (ffmpeg cần NVENC API {m.group(1)}, driver đang có {m.group(2)})" if m else ""
+        return "driver NVIDIA quá cũ so với ffmpeg" + need + " → cập nhật driver NVIDIA bản mới nhất"
+    if re.search(r"Cannot load (nvcuda|libcuda|nvEncodeAPI|libnvidia-encode)", e, re.I):
+        return "không tải được thư viện NVENC của driver → máy không có card NVIDIA, hoặc driver chưa cài đúng"
+    if re.search(r"No capable devices found|OpenEncodeSessionEx failed|unsupported device|no NVENC capable", e, re.I):
+        return ("card NVIDIA này không có bộ mã hoá video NVENC (vd dòng MX, GT 1030) hoặc đang bị app khác chiếm hết "
+                "phiên mã hoá")
+    if re.search(r"Unknown encoder|Encoder not found", e, re.I):
+        return "bản ffmpeg đang dùng không có h264_nvenc → cập nhật ffmpeg (menu cài đặt)"
+    lines = [x for x in e.strip().splitlines() if x.strip()]
+    first = next((x for x in lines if "nvenc" in x.lower()), lines[0] if lines else "không rõ")
+    return "thử NVENC lỗi: " + re.sub(r"^\[[^]]*\]\s*", "", first)[:160]
 
 
 _ENC = None
