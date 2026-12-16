@@ -514,44 +514,44 @@ def _add_overlay_segments(segs: list[dict], lines: list[dict], subtitle_lines: l
     return added
 
 
-def _fuzzy_in(a: str, b: str) -> bool:
+def _fuzzy_in(a: str, b: str, need: float = 0.6) -> bool:
     """Phần lớn chữ Hán của a có trong b (theo thứ tự) — chịu được lỗi nhận dạng / OCR vài chữ."""
     import difflib
     a, b = "".join(HAN.findall(a)), "".join(HAN.findall(b))
     if not a or not b:
         return False
     hit = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
-    return hit >= 0.6 * len(a)
+    return hit >= need * len(a)
 
 
 def _add_missed_lines(segs: list[dict], ocr: list[dict]) -> tuple[int, int]:
-    """Phụ đề Trung in sẵn có câu mà nhận dạng giọng nói bỏ sót (hay gặp khi 2 người nói chồng nhau)
-    → thêm câu đó. Không đè lên lời ai → đọc lồng tiếng (giọng người nói gần nhất);
-    đè lên lời người khác → chỉ hiện phụ đề (silent), không đọc chồng 2 giọng. Trả (số câu đọc, số câu chỉ phụ đề)."""
+    """Phụ đề Trung in sẵn có câu mà nhận dạng giọng nói bỏ sót → thêm câu đó, nhưng CHỈ khi chắc chắn:
+    lúc đó không ai đang nói (nằm trong khoảng lặng giữa các câu), đủ dài / đủ chữ để không phải OCR đọc nhầm khung
+    chuyển cảnh, và không giống lời nào trong ±2 giây quanh đó (nhận dạng hay sai chữ đồng âm, lệch giờ).
+    Câu nằm đè lên lời người khác thì KHÔNG thêm: thêm vào thành 2 dòng chồng nhau / trùng câu, rất rối mắt.
+    Trả (số câu thêm, 0)."""
     speech = [s for s in segs if not s.get("overlay_text")]
     next_id = max((int(s.get("id", -1)) for s in segs), default=-1) + 1
-    voiced = silent = 0
+    added = 0
     for t in ocr:
-        if _han_count(t["zh"]) < 2:
+        han, dur = _han_count(t["zh"]), t["end"] - t["start"]
+        if han < 3 or (dur < 1.5 and han < 6):              # 1 khung OCR + ít chữ → dễ là đọc nhầm
             continue
-        near = [s for s in speech if s["start"] < t["end"] + 1.0 and t["start"] < s["end"] + 1.0]
-        if any(_fuzzy_in(t["zh"], s.get("zh", "")) for s in near):
-            continue                                       # đã có trong lời nhận dạng
-        st, en = t["start"], max(t["end"], t["start"] + 0.8)
-        busy = any(s["start"] < en - 0.2 and st + 0.2 < s["end"] for s in speech)
+        st, en = t["start"], t["end"]
+        if any(s["start"] < en + 0.3 and st - 0.3 < s["end"] for s in speech):
+            continue                                         # đang có người nói → không chen thêm dòng
+        around = "".join(s.get("zh", "") for s in speech if s["start"] < en + 2.0 and st - 2.0 < s["end"])
+        if _fuzzy_in(t["zh"], around, 0.5):
+            continue                                         # đã có trong lời nhận dạng (lệch giờ / sai vài chữ)
         ref = min(speech, key=lambda s: min(abs(s["start"] - st), abs(s["end"] - st)), default=None)
         seg = {"id": next_id, "start": st, "end": en, "spk": ref["spk"] if ref else 0, "zh": t["zh"],
                "from_screen": True, "ocr_fill": True, "clauses": [whole_clause(t["zh"], st, en)]}
-        if busy:
-            seg["silent"] = True
-            silent += 1
-        else:
-            voiced += 1
         segs.append(seg)
         speech.append(seg)
         next_id += 1
+        added += 1
     segs.sort(key=lambda s: (s["start"], s["end"]))
-    return voiced, silent
+    return added, 0
 
 
 def step_screen(wd: Path, force=False):
@@ -580,8 +580,7 @@ def step_screen(wd: Path, force=False):
         if segs and (not region and not overlays or asr_chars >= max(8, 0.35 * ocr_chars)):
             voiced, silent = _add_missed_lines(segs, ocr) if MISSED_FROM_OCR else (0, 0)
             if voiced or silent:
-                print(f"  Phụ đề Trung có {voiced + silent} câu mà nhận dạng giọng nói bỏ sót → bổ sung"
-                      + (f" ({silent} câu nói chồng lên người khác: chỉ hiện phụ đề)" if silent else ""))
+                print(f"  Phụ đề Trung có {voiced} câu nằm trong khoảng lặng mà nhận dạng giọng nói bỏ sót → bổ sung")
             added = _add_overlay_segments(segs, overlays, ocr)
             if added:
                 print(f"  Bổ sung {added} dòng chữ riêng trên hình")
@@ -1611,6 +1610,8 @@ def step_subtitle(wd: Path, force=False):
     last_end = {"top": 0.0, "silent": 0.0, "main": 0.0}
     last_spk = None                                   # (người nói, lúc tắt) của dòng lời thoại gần nhất
     for n, (s, j, c, p) in enumerate(rows, 1):
+        if s.get("silent"):                       # dự án làm bằng bản trước: câu nói chồng chỉ có phụ đề → bỏ
+            continue
         start, end = c["start"], max(c["end"], c["speech_end"])
         if not s.get("from_screen") and not s.get("overlay_text") and not screen_mode(wd):
             bounds = audio_speech_bounds(wd, c["start"], end)
@@ -1623,7 +1624,7 @@ def step_subtitle(wd: Path, force=False):
         # câu chỉ phụ đề (người nói chồng lên người khác — libass tự xếp lên trên dòng đang hiện), lời thoại.
         tr = track(s)
         start = max(start, last_end[tr])          # không bắt đầu trước khi dòng trước cùng loại tắt → không chồng
-        nxt = next((r for r in rows[n:] if track(r[0]) == tr), None)
+        nxt = next((r for r in rows[n:] if track(r[0]) == tr and not r[0].get("silent")), None)
         if nxt:
             end = min(end, max(nxt[2]["start"], start + 0.5))
         end = max(end, start + 0.5)               # dòng quá ngắn vẫn đủ để đọc; dòng sau sẽ lùi lại cho khớp
@@ -1632,7 +1633,7 @@ def step_subtitle(wd: Path, force=False):
         if tr != "top":
             spk = resolve_spk(wd, s.get("spk", 0))
             # đổi người nói ngay sau người trước (hoặc nói chồng) → gạch đầu dòng, đọc không tưởng là 1 người
-            if SUB_DASH and (tr == "silent" or last_spk and last_spk[0] != spk and start - last_spk[1] < 1.5):
+            if SUB_DASH and last_spk and last_spk[0] != spk and start - last_spk[1] < 0.6:
                 text = "– " + text
             last_spk = (spk, end)
         lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("{\\an8}" if tr == "top" else "") + text, ""]
