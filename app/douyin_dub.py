@@ -471,11 +471,15 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
         print(f"  Không thấy phụ đề Trung lặp lại ({frames_with_text}/{len(frames)} khung)")
         return {}
     texts = []
-    for t, text, *_ in sorted(keep, key=lambda r: r[:6]):
+    for t, text, x1, _, x2, *_ in sorted(keep, key=lambda r: r[:6]):
         if texts and texts[-1]["zh"] == text and t - texts[-1]["end"] <= 1.5:
             texts[-1]["end"] = t + half
+            texts[-1]["xs"].append((x1, x2))
         else:
-            texts.append({"start": max(t - half, 0), "end": t + half, "zh": text})
+            texts.append({"start": max(t - half, 0), "end": t + half, "zh": text, "xs": [(x1, x2)]})
+    for tx in texts:              # bề ngang riêng từng câu (px ảnh OCR) → vùng mờ vừa khít câu, không theo câu dài nhất
+        xs = np.array(tx.pop("xs"), dtype=float)
+        tx["x1"], tx["x2"] = int(np.median(xs[:, 0])), int(np.median(xs[:, 1]))
     write_json(wd / "hardsub_text.json", texts)
     b = np.array([f[2:6] for f in keep])
     pad = int(H * 0.015)
@@ -579,19 +583,23 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
         "-vf", f"fps={fps},crop={W}:{y2 - y1}:0:{y1}", "-q:v", "3", fdir / "%05d.jpg"])
     frames = sorted(fdir.glob("*.jpg"))
     ocr = fast_ocr(RapidOCR())
-    reads = []                                        # (giây, chữ)
+    reads = []                                        # (giây, chữ, (x trái, x phải) của chữ)
     for k, f in enumerate(frames):
         progress(0.9 * k / max(len(frames), 1))
         img = cv2.imdecode(np.fromfile(str(f), dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             continue
         result, _ = ocr(img)
-        reads.append(((k + 0.5) / fps, _frame_text(result, 0)))   # khung thứ k của fps= ứng với giữa khoảng [k, k+1]/fps
+        xs = [(min(q[0] for q in b), max(q[0] for q in b)) for b, tx, sc in (result or [])
+              if HAN.search(tx) and float(sc) > 0.6]
+        ext = (min(a for a, _ in xs), max(b for _, b in xs)) if xs else None
+        reads.append(((k + 0.5) / fps, _frame_text(result, 0), ext))   # khung thứ k ứng với giữa khoảng [k, k+1]/fps
     shutil.rmtree(fdir, ignore_errors=True)
     lines, cur, miss = [], None, 0
-    for t, text in reads:
+    for t, text, ext in reads:
         if text and cur and _same_line(text, cur["votes"][-1]):
             cur["votes"].append(text)
+            cur["xs"] += [ext] if ext else []
             cur["last"], miss = t, 0
             continue
         if not text and cur and miss < 1:            # 1 khung đọc trượt giữa chừng → chưa coi là chữ đã tắt
@@ -599,7 +607,7 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
             continue
         if cur:
             lines.append(cur)
-        cur, miss = ({"first": t, "last": t, "votes": [text]} if text else None), 0
+        cur, miss = ({"first": t, "last": t, "votes": [text], "xs": [ext] if ext else []} if text else None), 0
     if cur:
         lines.append(cur)
     out, half = [], 0.5 / fps
@@ -611,7 +619,11 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
         if out and out[-1]["zh"] == zh and st - out[-1]["end"] < 0.6:   # cùng câu bị ngắt quãng ngắn
             out[-1]["end"] = round(en, 2)
             continue
-        out.append({"start": round(st, 2), "end": round(en, 2), "zh": zh})
+        line = {"start": round(st, 2), "end": round(en, 2), "zh": zh}
+        if c["xs"]:                   # bề ngang câu (px) → vùng mờ vừa khít câu này
+            xs = np.array(c["xs"], dtype=float)
+            line["x1"], line["x2"] = int(np.percentile(xs[:, 0], 20)), int(np.percentile(xs[:, 1], 80))
+        out.append(line)
     return out
 
 
@@ -866,15 +878,15 @@ def _blur_box(src: str, dst: str, x: int, y: int, w: int, h: int, line_h: float,
               spans: list[tuple[float, float]], track: list | None = None) -> str:
     """Làm mờ vừa khít 1 vùng chữ Trung: che kín vùng chữ, mép mờ dần ra NGOÀI (không lấn vào chữ, không cạnh cắt),
     tối nhẹ, chỉ bật trong `spans` (trống = suốt video). Trả 1 đoạn filtergraph [src] → [dst]."""
-    fy, fx = max(int(h * 0.45), 4), max(int(min(w * 0.12, W * 0.08)), 4)
+    # mép mờ theo cỡ chữ (không theo bề ngang khung hình) → câu dài không bị mờ lố ra hai bên
+    fy = max(int(min(h * 0.45, line_h * 0.6)), 4)
+    fx = max(int(min(w * 0.12, line_h * 0.8)), 4)
     x0, x1 = max(x - fx, 0) // 2 * 2, min(x + w + fx, W)
     y0, y1 = max(y - fy, 0) // 2 * 2, min(y + h + fy, H)
     bw, bh = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
     if bw < 8 or bh < 8:
         return f"[{src}]null[{dst}]"
     sides = [(x - x0, "X"), (x0 + bw - (x + w), "(W-1-X)"), (y - y0, "Y"), (y0 + bh - (y + h), "(H-1-Y)")]
-    alpha = "*".join(f"clip({v}/{d},0,1)" for d, v in sides if d > 2) or "1"
-    mask = _mask_png(dst, bw, bh, sides)
     rad = max(2, min(int(line_h * 0.35), bh // 4 - 1, bw // 4 - 1, 24))   # đủ để không đọc được chữ Trung
     enable = f":enable='{'+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in spans)}'" if spans else ""
     px, py = str(x0), str(y0)
@@ -884,36 +896,63 @@ def _blur_box(src: str, dst: str, x: int, y: int, w: int, h: int, line_h: float,
         px = f"'clip(2*floor(({ex})/2),0,{W - bw})'"
         py = f"'clip(2*floor(({ey})/2),0,{H - bh})'"
     head = f"[{src}]split[{dst}a][{dst}b];[{dst}b]crop={bw}:{bh}:{px}:{py},boxblur={rad}:2,eq=brightness=-0.06,"
-    if mask:              # mặt nạ mép mờ vẽ sẵn 1 lần (ảnh) → nhanh gấp nhiều lần tính geq cho từng điểm ảnh mỗi khung
-        mid = (f"format=yuva420p[{dst}c];movie={mask},format=gray[{dst}k];"
-               f"[{dst}c][{dst}k]alphamerge[{dst}m];")
-    else:
+    if BLUR_MODE == "geq":     # kiểu cũ: tính độ trong từng điểm ảnh mỗi khung — chậm, dự phòng
+        alpha = "*".join(f"clip({v}/{d},0,1)" for d, v in sides if d > 2) or "1"
         mid = f"format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*{alpha}'[{dst}m];"
+    else:   # mặt nạ dựng ngay trong ffmpeg từ chính vùng cắt: trắng, mép đen, nhoè ra → mép mờ dần; nhanh, không cần file
+        dl, dr, dt, db = (d if d > 2 else 0 for d, _ in sides)
+        strips = []
+        for cond, box in ((dl, f"x=0:y=0:w={int(dl * 0.45)}:h=ih"), (dr, f"x=iw-{int(dr * 0.45)}:y=0:w={int(dr * 0.45)}:h=ih"),
+                          (dt, f"x=0:y=0:w=iw:h={int(dt * 0.45)}"), (db, f"x=0:y=ih-{int(db * 0.45)}:w=iw:h={int(db * 0.45)}")):
+            if int(cond * 0.45) > 0:
+                strips.append(f"drawbox={box}:color=black:t=fill")
+        sx = max(dl, dr) / 4
+        sy = max(dt, db) / 4
+        if strips:
+            mid = (f"split[{dst}c][{dst}k0];[{dst}k0]format=gray,lut=c0=255," + ",".join(strips)
+                   + f",gblur=sigma={max(sx, 0.5):.1f}:sigmaV={max(sy, 0.5):.1f}[{dst}k];"
+                   f"[{dst}c]format=yuva420p[{dst}c2];[{dst}c2][{dst}k]alphamerge[{dst}m];")
+        else:
+            mid = f"format=yuva420p[{dst}m];"
     return head + mid + f"[{dst}a][{dst}m]overlay={px}:{py}:format=auto{enable}[{dst}]"
 
 
-_MASK_DIR: Path | None = None     # thư mục dự án lúc dựng filter xuất video (ffmpeg chạy với cwd = thư mục này)
+BLUR_MODE = os.getenv("BLUR_MODE", "soft")      # soft: mép mờ tạo trong ffmpeg (nhanh) | geq: kiểu cũ (chậm, chắc)
 
 
-def _mask_png(name: str, bw: int, bh: int, sides: list) -> str:
-    """Vẽ mặt nạ độ trong của vùng mờ (giữa đặc, mép mờ dần) ra cover_<name>.png trong thư mục dự án.
-    Trả tên file (tương đối) hoặc "" nếu không vẽ được → dùng geq như cũ."""
-    if _MASK_DIR is None:
-        return ""
-    try:
-        import cv2
-        X, Y = np.arange(bw, dtype=np.float32)[None, :], np.arange(bh, dtype=np.float32)[:, None]
-        val = {"X": X, "(W-1-X)": bw - 1 - X, "Y": Y, "(H-1-Y)": bh - 1 - Y}
-        a = np.ones((bh, bw), np.float32)
-        for d, v in sides:
-            if d > 2:
-                a = a * np.clip(val[v] / d, 0, 1)
-        fn = f"cover_{name}_{bw}x{bh}.png"
-        if not cv2.imwrite(str(_MASK_DIR / fn), np.round(a * 255).astype(np.uint8)):
-            return ""
-        return fn
-    except Exception:  # noqa: BLE001
-        return ""
+def _band_boxes(wd: Path, x: int, y: int, w: int, h: int, sx: float, W: int) -> list[dict]:
+    """Dải phụ đề Trung → vài vùng mờ theo bề ngang từng câu (câu ngắn không bị mờ cả dải dài). Gom các câu dài gần
+    bằng nhau vào 1 vùng (tối đa 4 vùng cho ffmpeg nhanh). Dữ liệu cũ không có bề ngang từng câu → 1 vùng cả dải."""
+    p = wd / "hardsub_text.json"
+    lines = [t for t in (read_json(p) if p.exists() else []) if "x1" in t]
+    if not lines:
+        return [{"x": x, "w": w, "spans": hardsub_spans(wd)}]
+    pad = int(h * 0.12)
+    items = []
+    for t in lines:
+        a, b = max(int(t["x1"] * sx) - pad, x), min(int(t["x2"] * sx) + pad, x + w)
+        if b - a > 8:
+            items.append((b - a, a, b, t))
+    if not items:
+        return [{"x": x, "w": w, "spans": hardsub_spans(wd)}]
+    items.sort(key=lambda r: r[0])
+    groups = [[items[0]]]
+    for it in items[1:]:                       # câu rộng hơn câu hẹp nhất nhóm quá 12% → nhóm mới
+        (groups[-1].append(it) if it[0] <= groups[-1][0][0] * 1.12 else groups.append([it]))
+    while len(groups) > 4:                     # quá nhiều nhóm → gộp 2 nhóm liền kề chênh nhau ít nhất
+        i = min(range(len(groups) - 1), key=lambda k: groups[k + 1][-1][0] / groups[k][0][0])
+        groups[i:i + 2] = [groups[i] + groups[i + 1]]
+    out = []
+    for g in groups:
+        a, b = min(it[1] for it in g), max(it[2] for it in g)
+        spans = []
+        for s0, s1 in sorted((max(it[3]["start"] - 0.6, 0), it[3]["end"] + 0.6) for it in g):
+            if spans and s0 - spans[-1][1] < 1.0:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], s1))
+            else:
+                spans.append((s0, s1))
+        out.append({"x": a, "w": b - a, "spans": spans})
+    return out
 
 
 def _meme_boxes(wd: Path, W: int, H: int) -> list[dict]:
@@ -959,8 +998,6 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
     chữ Trung hiện), rồi in chữ Việt CÙNG CỠ chữ Trung, căn giữa đúng chỗ đó; chữ trắng viền đen + bóng nên câu dài
     xuống dòng vẫn đọc rõ mà không cần nền to. Không có chữ Trung → chỉ in phụ đề.
     Video meme: chữ Việt kiểu meme (đậm, màu, viền dày); chữ Trung ở chỗ khác trên hình cũng được làm mờ."""
-    global _MASK_DIR
-    _MASK_DIR = wd
     r = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     meme = meme_mode(wd)
     if meme:
@@ -1001,8 +1038,9 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
         fill, out = r["fill"], outline_for(r["fill"], r.get("outline"))
         style = re.sub(r"(PrimaryColour|OutlineColour)=[^,]*,?", "", style).rstrip(",")
         style += f",PrimaryColour=&H00{fill[4:6]}{fill[2:4]}{fill[0:2]},OutlineColour=&H00{out[4:6]}{out[2:4]}{out[0:2]}"
-    chain = [_blur_box("in", "v1", x, y, w, h, line_h, W, H, hardsub_spans(wd))]
-    for i, bx in enumerate(boxes, 1):
+    chain = [_blur_box("in" if i == 0 else f"v{i}", f"v{i + 1}", b["x"], y, b["w"], h, line_h, W, H, b["spans"])
+             for i, b in enumerate(_band_boxes(wd, x, y, w, h, sx, W))]
+    for i, bx in enumerate(boxes, len(chain)):
         chain.append(_blur_box(f"v{i}", f"v{i + 1}", bx["x"], bx["y"], bx["w"], bx["h"], bx["line_h"], W, H,
                                bx["spans"], bx.get("track")))
     return ";".join(chain) + f";[v{len(chain)}]format=yuv420p,subtitles=vi.srt:force_style='{style}'[out]"
@@ -3112,6 +3150,23 @@ def subtitle_font(wd: Path) -> tuple[str, str]:
     return "Be Vietnam Pro SemiBold", "fonts"
 
 
+def render_vf(wd: Path, w: int, h: int) -> str:
+    """Filter xuất video: làm mờ chữ Trung + in phụ đề Việt."""
+    # cỡ chữ theo khung hình: ~5.5% chiều cao, khung dọc hẹp thì theo bề ngang (≈ 22 ký tự/dòng)
+    em = min(h * 0.055, w * 0.05) * SUB_SCALE
+    size = em / 0.65 / (h / 288)       # libass: cỡ em ≈ 0.65 × FontSize, toạ độ cao 288
+    font, fdir = subtitle_font(wd)
+    style = (f"FontName={font},FontSize={size:.1f},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
+             f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000,"
+             f"MarginL=12,MarginR=12,MarginV=24")
+    vf = cover_filter(wd, style, w, h)
+    if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
+        vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
+    if (wd / "vi.ass").exists() and meme_mode(wd):     # meme: có dòng in đúng chỗ riêng → bản ASS
+        vf = vf.replace("subtitles=vi.srt:", "subtitles=vi.ass:")
+    return vf
+
+
 def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False):
     print("[8] Xuất video" + (" (chỉ phụ đề, giữ nguyên tiếng gốc)" if subs_only else ""))
     if done(wd, "output.mp4", force=force):
@@ -3127,19 +3182,7 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         w, h = map(int, subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
              "-of", "csv=p=0", "input.mp4"], capture_output=True, text=True, cwd=wd).stdout.strip().split(","))
-        # cỡ chữ theo khung hình: ~5.5% chiều cao, khung dọc hẹp thì theo bề ngang (≈ 22 ký tự/dòng)
-        em = min(h * 0.055, w * 0.05) * SUB_SCALE
-        size = em / 0.65 / (h / 288)       # libass: cỡ em ≈ 0.65 × FontSize, toạ độ cao 288
-        font, fdir = subtitle_font(wd)
-        style = (f"FontName={font},FontSize={size:.1f},BorderStyle=1,Outline={max(size * 0.09, 1):.1f},"
-                 f"Shadow={max(size * 0.06, 0.6):.1f},OutlineColour=&H00101010,BackColour=&H96000000,"
-                 f"MarginL=12,MarginR=12,MarginV=24")
-        vf = cover_filter(wd, style, w, h)
-        if fdir:                           # font đi kèm app: máy không cài font nào có đủ dấu tiếng Việt vẫn đẹp
-            vf = vf.replace("subtitles=vi.srt:", f"subtitles=vi.srt:fontsdir={fdir}:")
-        if (wd / "vi.ass").exists() and meme_mode(wd):     # meme: có dòng in đúng chỗ riêng → bản ASS
-            vf = vf.replace("subtitles=vi.srt:", "subtitles=vi.ass:")
-        cmd += ["-vf", vf, *video_encoder()]
+        cmd += ["-vf", render_vf(wd, w, h), *video_encoder()]
     else:
         cmd += ["-c:v", "copy"]
     cmd += ["-movflags", "+faststart", "output.mp4"]          # xem online / đăng lên mạng phát được ngay
@@ -3152,7 +3195,7 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
     if not ok and "h264_nvenc" in cmd:
         # GPU treo / lỗi giữa chừng (driver, app khác chiếm NVENC, hết VRAM...) → làm lại bằng CPU, không bỏ job
         global _ENC
-        print(f"  ! Mã hoá bằng GPU NVIDIA hỏng ({err}) → làm lại bằng CPU (libx264). "
+        print(f"  ! Mã hoá bằng GPU NVIDIA hỏng ({err}) → thử lại bằng CPU (libx264). "
               "Muốn luôn dùng CPU: đặt VIDEO_ENCODER=cpu trong .env")
         i = cmd.index("-c:v")
         j = cmd.index("-pix_fmt")
@@ -3160,11 +3203,24 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         os.environ["VIDEO_ENCODER"] = "cpu"
         cmd = cmd[:i] + video_encoder()[:-2] + cmd[j:]
         ok, err = run_ffmpeg_progress(cmd, wd, total)
+    if not ok and "-vf" in cmd and "alphamerge" in cmd[cmd.index("-vf") + 1]:
+        # cách làm mờ nhanh không chạy trên máy này → kiểu cũ (geq): chậm hơn, chắc ăn
+        global BLUR_MODE
+        print(f"  ! Xuất video vẫn hỏng ({err}) → thử lại với cách làm mờ cũ (chậm hơn). "
+              "Muốn luôn dùng cách này: đặt BLUR_MODE=geq trong .env")
+        BLUR_MODE = "geq"
+        k = cmd.index("-vf") + 1
+        w, h = video_size(wd)
+        cmd[k] = render_vf(wd, w, h)
+        ok, err = run_ffmpeg_progress(cmd, wd, total)
+        if ok:
+            print("  ✓ Xuất được với cách làm mờ cũ — máy này nên đặt BLUR_MODE=geq trong .env")
     if not ok:
         raise RuntimeError(f"ffmpeg (xuất video) lỗi: {err}")
 
 
 RENDER_STALL_SEC = float(os.getenv("RENDER_STALL_SEC", "180"))
+RENDER_START_SEC = float(os.getenv("RENDER_START_SEC", "90"))   # chưa ra nổi khung hình đầu tiên quá lâu → treo
 
 
 def run_ffmpeg_progress(cmd: list, wd: Path, total: float) -> tuple[bool, str]:
@@ -3194,14 +3250,14 @@ def run_ffmpeg_progress(cmd: list, wd: Path, total: float) -> tuple[bool, str]:
                 if us > last:                      # ffmpeg báo "out_time_us=..." → % đã xuất
                     last, t_last = us, time.time()
                     progress(us / 1e6 / total)
-            if time.time() - t_last > RENDER_STALL_SEC:
+            if time.time() - t_last > (RENDER_STALL_SEC if last > 0 else RENDER_START_SEC):
                 stalled = True
                 p.kill()
                 break
         rc = p.wait()
     tail = [x for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
     if stalled:
-        return False, f"treo {int(RENDER_STALL_SEC)} giây không nhích ở {last / 1e6 if last > 0 else 0:.0f}s" + \
+        return False, f"treo {int(RENDER_STALL_SEC if last > 0 else RENDER_START_SEC)} giây không nhích ở {last / 1e6 if last > 0 else 0:.0f}s" + \
             (f"; {tail[-1][:200]}" if tail else "")
     if rc != 0:
         return False, f"mã {rc}" + (f": {tail[-1][:200]}" if tail else "")
