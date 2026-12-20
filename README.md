@@ -271,6 +271,10 @@ App phải đang mở trên máy thì bot mới trả lời.
   Sửa tay: `/tieude`, `/mota`. Danh sách chờ: `/cho`. Trên web có nút **Duyệt đăng**.
 - **Chưa duyệt thì không bao giờ đăng** (`publish.py` kiểm tra `review == "approved"`). Hiện duyệt xong video được
   đóng gói vào `publish_queue/<ngày>_<dự án>/` (video, tiêu đề + mô tả, phụ đề); đăng tự động lên nền tảng sẽ thêm sau.
+- **Lấy video trên điện thoại qua Google Drive**: cài Google Drive cho máy tính (Drive for desktop), đăng nhập, rồi
+  Cài đặt → **Video đã duyệt** → *Tìm Google Drive trên máy* → Lưu. Duyệt xong, video + tiêu đề/mô tả được chép vào
+  thư mục đó (`PUBLISH_DIR`), Drive tự tải lên; mở app Google Drive trên điện thoại là có bản gốc để đăng.
+  Drive chưa mở thì video vẫn để tạm trong `publish_queue/` và tin báo nói rõ.
 
 ### Tuỳ chỉnh prompt AI
 
