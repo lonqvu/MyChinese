@@ -1148,7 +1148,7 @@ SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODE
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
                 "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE", "SUB_MATCH_STYLE", "MEME_FPS", "MEME_COLOR",
-                "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS"]
+                "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS", "PUBLISH_DIR"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -1224,6 +1224,14 @@ def approve_job(job_id: str):
         raise HTTPException(400, "Chưa có video thành phẩm")
     save_job_state(d, review="approved", approved_at=time.time())
     return {"ok": True, "where": publish.publish(d, env_values())}
+
+
+@app.get("/api/publish_dir")
+def publish_dir_info(path: str = ""):
+    """Cài đặt → thư mục video đã duyệt: gợi ý thư mục Google Drive + kiểm tra đường dẫn đang nhập."""
+    p = Path(path.strip().strip('"')).expanduser() if path.strip() else None
+    return {"drive": publish.drive_folders(), "default": str(publish.QUEUE),
+            "exists": bool(p and p.is_dir()), "path": str(p) if p else ""}
 
 
 @app.post("/api/llm/check")

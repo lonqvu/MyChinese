@@ -1328,6 +1328,15 @@ async function viewSettings(main) {
             <option value="1" ${s.WATCH_ENABLED !== "0" ? "selected" : ""}>Bật</option>
             <option value="0" ${s.WATCH_ENABLED === "0" ? "selected" : ""}>Tạm tắt</option></select></label></div>
       </section>
+      <section class="panel section" id="pubdir"><h2>Video đã duyệt</h2>
+        <p>Bấm <b>Duyệt</b> (trên web hoặc Telegram) là app chép video + tiêu đề, mô tả, hashtag vào thư mục này.
+          Muốn lấy trên điện thoại: cài <b>Google Drive cho máy tính</b> (Drive for desktop), đăng nhập, rồi chọn 1 thư mục trong
+          Google Drive (thường là <code>G:\\My Drive\\…</code>). Drive tự tải lên, điện thoại mở app Google Drive là thấy video bản gốc.</p>
+        <label class="field">Thư mục<span class="help">Để trống = thư mục <code>publish_queue</code> trong thư mục app.</span>
+          <input type="text" name="PUBLISH_DIR" value="${esc(s.PUBLISH_DIR || "")}" placeholder="G:\\My Drive\\Video da duyet"></label>
+        <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="pdFind">Tìm Google Drive trên máy</button>
+          <button type="button" class="btn" id="pdTest">Kiểm tra thư mục</button><span class="muted" id="pdOut"></span></div>
+      </section>
       <section class="panel section"><h2>Thiết bị</h2>
         <label class="field">Chạy model trên<select name="DEVICE">
           <option value="" ${!s.DEVICE ? "selected" : ""}>Tự chọn (GPU nếu có)</option>
@@ -1348,6 +1357,27 @@ async function viewSettings(main) {
     i.type = i.type === "password" ? "text" : "password";
     b.textContent = i.type === "password" ? "Hiện" : "Ẩn";
   }));
+  const pdIn = $("input[name=PUBLISH_DIR]", f), pdOut = $("#pdOut", f);
+  const pdSay = (t, ok) => { pdOut.textContent = t; pdOut.style.color = ok == null ? "" : ok ? "var(--ok)" : "var(--err)"; };
+  $("#pdFind", f).onclick = async () => {
+    try {
+      const r = await api("/publish_dir");
+      if (!r.drive.length) return pdSay("Chưa thấy Google Drive. Cài Google Drive cho máy tính, đăng nhập, rồi bấm lại.", false);
+      pdIn.value = r.drive[0].replace(/[\\/]+$/, "") + (r.drive[0].includes("\\") ? "\\" : "/") + "Video da duyet";
+      pdSay(`Tìm thấy ${r.drive[0]}. Bấm Lưu cài đặt (thư mục con sẽ tự tạo khi duyệt video đầu tiên).`, true);
+    } catch (e) { pdSay(e.message, false); }
+  };
+  $("#pdTest", f).onclick = async () => {
+    const v = pdIn.value.trim();
+    if (!v) return pdSay("Đang dùng thư mục publish_queue trong thư mục app.", null);
+    try {
+      const r = await api("/publish_dir?path=" + encodeURIComponent(v));
+      if (r.exists) return pdSay("Dùng được.", true);
+      const parent = v.replace(/[\\/][^\\/]+[\\/]?$/, "");
+      const p = parent && parent !== v ? await api("/publish_dir?path=" + encodeURIComponent(parent)) : { exists: false };
+      pdSay(p.exists ? "Thư mục chưa có, sẽ tự tạo khi duyệt video đầu tiên." : "Không thấy thư mục này. Google Drive đã mở chưa?", p.exists);
+    } catch (e) { pdSay(e.message, false); }
+  };
   const cx = $("#cxCheck", f);
   if (cx) cx.onclick = async () => {
     const out = $("#cxState", f);
