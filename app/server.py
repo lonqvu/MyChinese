@@ -783,7 +783,7 @@ def get_sheet(job_id: str):
               **({"vspk": s["vspk"]} if "vspk" in s else {}),
               **(roles.get(str(s["id"])) or {})} for s in segs if not s.get("overlay_text")]
     voices = {x.get("vspk", x["spk"]) for x in lines}
-    unknown = len(lines) >= 3 and (len(voices) >= 2 or not any("vspk" in x for x in segs)) and not meme_job(d)
+    unknown = len(lines) >= 3 and not meme_job(d)
     return {"exists": (d / "sheet.json").exists(), "summary": sh.get("summary", ""), "tone": sh.get("tone", ""),
             "characters": sh.get("characters") or [], "speakers": sh.get("speakers") or [],
             "address": sh.get("address") or [], "lines": lines, "roles": bool(roles), "unknown": unknown}

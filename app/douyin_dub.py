@@ -533,7 +533,7 @@ SUBS_ONLY = False          # --subs-only (đặt trong main)
 # Chỉ phụ đề + video có phụ đề Trung in sẵn → lời và mốc hiện/tắt lấy theo đúng từng dòng chữ Trung (không mất ý,
 # chữ Việt hiện lâu đúng bằng chữ gốc). 0 = theo giọng nói như cũ.
 SUBS_FOLLOW_SCREEN = os.getenv("SUBS_FOLLOW_SCREEN", "1") != "0"
-SUB_READ_CPS = float(os.getenv("SUB_READ_CPS") or "20")   # chỉ phụ đề: tốc độ đọc chữ (ký tự/giây) để tính độ dài câu
+SUB_READ_CPS = float(os.getenv("SUB_READ_CPS") or "16")   # chỉ phụ đề: tốc độ đọc chữ (ký tự/giây) để tính độ dài câu
 _SCREEN: dict = {}
 
 
@@ -713,7 +713,9 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
     return out
 
 
-SCREEN_GROUP = int(os.getenv("SCREEN_GROUP") or "3")   # ghép tối đa ngần này dòng phụ đề liền nhau thành 1 câu (1 = tắt)
+# ghép tối đa ngần này dòng phụ đề liền nhau (cùng giọng) thành 1 câu. Mặc định TẮT (1): máy nhận giọng hay gộp nhiều
+# người thành 1 giọng → ghép nhầm lời của nhiều người vào 1 câu, dịch sai hẳn.
+SCREEN_GROUP = int(os.getenv("SCREEN_GROUP") or "1")
 
 
 def group_screen_lines(segs: list, max_lines: int | None = None, gap: float = 0.45, max_sec: float = 9.0) -> list:
@@ -1853,14 +1855,12 @@ def voice_of(s: dict):
 
 
 def need_roles(wd: Path, segs: list) -> bool:
-    """Có cần AI chốt ai nói câu nào / nói với ai không: video có từ 2 giọng trở lên, hoặc máy không biết giọng
-    (dự án cũ chọn "1 người nói"). Video meme (chữ chú thích) và video 1 người nói thì không."""
+    """Có cần AI chốt ai nói câu nào / nói với ai không: mọi video có lời thoại (từ 3 câu). Không tin "máy chỉ nghe
+    ra 1 giọng" (nhạc nền, giọng giống nhau → máy gộp cả 5 người thành 1). Chỉ bỏ với video meme chữ chú thích."""
     segs = [s for s in segs if not s.get("overlay_text")]
     if len(segs) < 3 or (meme_mode(wd) and not dialogue_video(wd)):
         return False
-    known = any("vspk" in s for s in segs)
-    voices = {voice_of(s) for s in segs if voice_of(s) is not None}
-    return len(voices) >= 2 or not known
+    return True              # máy chỉ nghe ra 1 giọng KHÔNG có nghĩa là 1 người nói (hay gộp nhầm) → vẫn hỏi AI
 
 
 def speakers_unknown(segs: list) -> bool:
@@ -1956,7 +1956,8 @@ def apply_name_fixes(text: str, fixes: list, zh: str | None = None) -> str:
 def ask_roles(wd: Path, segs: list, sheet: dict, terms: dict | None = None) -> dict:
     """AI đọc cả bài → đặt tên nhân vật, đoán ai nói / nói với ai từng câu, xưng hô từng cặp nhân vật.
     Ghi vào sheet: characters, address (theo tên), lines {id: {who, to}}. Hỏng thì giữ sheet cũ."""
-    lab = lambda s: "?" if voice_of(s) is None or ("vspk" not in s and speakers_unknown(segs)) \
+    one_voice = len({voice_of(s) for s in segs if voice_of(s) is not None}) <= 1   # 1 giọng = máy không tách được
+    lab = lambda s: "?" if voice_of(s) is None or one_voice or ("vspk" not in s and speakers_unknown(segs)) \
         else chr(65 + int(voice_of(s)) % 26)   # noqa: E731
     transcript = "\n".join(f"[{s['id']}] (giọng {lab(s)}) {s.get('ocr') or s['zh']}"
                            for s in segs if not s.get("overlay_text"))[:30000]
@@ -2405,6 +2406,43 @@ def srt_time(t: float) -> str:
 
 
 SUB_DASH = os.getenv("SUB_DASH", "1") != "0"    # gạch "– " đầu dòng khi đổi người nói liền nhau
+SUB_READABLE = os.getenv("SUB_READABLE", "1") != "0"     # dòng hiện quá ngắn → kéo dài / hiện chung với dòng sau
+SUB_SHOW_CPS = float(os.getenv("SUB_SHOW_CPS") or "15")  # tốc độ đọc phụ đề thoải mái (ký tự/giây)
+
+
+def _need_sec(text: str) -> float:
+    return 0.5 + len(re.sub(r"\{[^}]*\}|– ", "", text)) / SUB_SHOW_CPS
+
+
+def readable_subs(subs: list) -> tuple[int, int]:
+    """Chữ Việt dài hơn chữ Trung ~2 lần: hiện đúng bằng thời gian dòng gốc (1-1,5 giây) thì không kịp đọc.
+    1) dòng thiếu thời gian → kéo dài vào khoảng trống trước dòng sau (không chồng lên dòng sau);
+    2) vẫn thiếu nhiều → hiện chung với dòng ngay sau thành phụ đề 2 dòng (khác người nói thì có gạch đầu dòng),
+       từ lúc dòng đầu hiện tới lúc dòng sau tắt → mỗi câu có gấp đôi thời gian. Chỉ áp cho lời thoại (không in đúng chỗ)."""
+    main = [e for e in subs if e["tr"] == "main" and not e["seg"].get("box")]
+    extended = merged = 0
+    i = 0
+    while i < len(main):
+        a = main[i]
+        b = main[i + 1] if i + 1 < len(main) else None
+        limit = b["start"] if b else a["end"] + 3.0
+        need = _need_sec(a["text"])
+        if a["end"] - a["start"] < need and limit > a["end"]:
+            a["end"] = min(a["start"] + need, limit)
+            extended += 1
+        short = a["end"] - a["start"] < need * 0.85
+        ta, tb = a["text"].removeprefix("– "), (b["text"].removeprefix("– ") if b else "")
+        if (short and b and "\n" not in a["text"] and "\n" not in b["text"] and b["start"] - a["end"] < 1.0
+                and len(ta) + len(tb) <= 80):
+            two = SUB_DASH and a["who"] != b["who"]
+            a["text"] = (f"– {ta}\n– {tb}" if two else f"{ta}\n{tb}")
+            nxt = main[i + 2]["start"] if i + 2 < len(main) else b["end"] + 3.0
+            a["end"] = min(max(b["end"], a["start"] + _need_sec(a["text"])), nxt)
+            subs.remove(b)
+            del main[i + 1]
+            merged += 1
+        i += 1
+    return extended, merged
 
 
 def step_subtitle(wd: Path, force=False):
@@ -2424,6 +2462,7 @@ def step_subtitle(wd: Path, force=False):
     # tràn xuống chứ không bị đẩy lên mất ở mép trên. (Alignment trong force_style bị libass hiểu theo kiểu SSA cũ.)
     band_top = bool(hs) and (hs["y"] + hs["h"] / 2) < hs["H"] * 0.45
     events = []                                       # (bắt đầu, kết thúc, chữ có thẻ vị trí) → vi.ass cho meme
+    subs = []                                         # từng dòng phụ đề trước khi chỉnh cho đủ thời gian đọc
     last_end: dict = {}
     last_spk = None                                   # (người nói, lúc tắt) của dòng lời thoại gần nhất
     for n, (s, j, c, p) in enumerate(rows, 1):
@@ -2458,6 +2497,14 @@ def step_subtitle(wd: Path, force=False):
             last_spk = (spk, end)
         if not tag and (tr == "top" or (tr == "main" and band_top)):
             tag = "{\\an8}"
+        subs.append({"start": start, "end": end, "tag": tag, "text": text, "tr": tr, "seg": s,
+                     "who": s.get("who") or f"spk{resolve_spk(wd, s.get('spk', 0))}"})
+    if SUB_READABLE:
+        nx, nm = readable_subs(subs)
+        if nx or nm:
+            print(f"  Phụ đề đủ thời gian đọc: kéo dài {nx} dòng, hiện chung {nm} cặp dòng ngắn liền nhau")
+    for n, e in enumerate(subs, 1):
+        start, end, tag, text, s = e["start"], e["end"], e["tag"], e["text"], e["seg"]
         lines += [str(n), f"{srt_time(start)} --> {srt_time(end)}", ("" if "pos(" in tag else tag) + text, ""]
         if s.get("box") and s.get("track") and vw:
             events += moving_events(s, start, end, text, vw, vh)
