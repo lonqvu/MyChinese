@@ -764,6 +764,11 @@ def save_segments(job_id: str, edits: dict):
     return {"saved": n}
 
 
+def meme_job(d: Path) -> bool:
+    return bool((read_json(d / "text_source.json", {}) or {}).get("meme")
+                or (read_json(d / "state.json", {}).get("options") or {}).get("video_kind") == "meme")
+
+
 @app.get("/api/jobs/{job_id}/sheet")
 def get_sheet(job_id: str):
     """Bộ quy ước dịch: nhân vật, xưng hô từng cặp, ai nói câu nào (khi máy không phân biệt được giọng)."""
@@ -772,8 +777,10 @@ def get_sheet(job_id: str):
     segs = read_json(d / "segments.vi.json") or read_json(d / "segments.zh.json") or []
     roles = sh.get("lines") or {}
     lines = [{"id": s["id"], "start": s["start"], "zh": s["zh"], "vi": s.get("vi", ""), "spk": s.get("spk", 0),
+              **({"vspk": s["vspk"]} if "vspk" in s else {}),
               **(roles.get(str(s["id"])) or {})} for s in segs if not s.get("overlay_text")]
-    unknown = len(lines) >= 4 and len({x["spk"] for x in lines}) <= 1
+    voices = {x.get("vspk", x["spk"]) for x in lines}
+    unknown = len(lines) >= 3 and (len(voices) >= 2 or not any("vspk" in x for x in segs)) and not meme_job(d)
     return {"exists": (d / "sheet.json").exists(), "summary": sh.get("summary", ""), "tone": sh.get("tone", ""),
             "characters": sh.get("characters") or [], "speakers": sh.get("speakers") or [],
             "address": sh.get("address") or [], "lines": lines, "roles": bool(roles), "unknown": unknown}

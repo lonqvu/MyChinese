@@ -924,8 +924,8 @@ async function viewProject(main, id) {
     const draw = () => {
       box.innerHTML = `
       ${sh.summary ? `<p class="muted" style="margin-bottom:10px"><b>Nội dung:</b> ${esc(sh.summary)}</p>` : ""}
-      ${sh.unknown && !roles ? `<div class="panel section" style="margin-bottom:12px"><p>Video này máy không phân biệt được ai nói câu nào
-        (chọn “1 người nói” hoặc lời lấy từ chữ trên video), nên xưng hô có thể lệch. Bấm <b>AI đoán ai nói câu nào</b> rồi dịch lại.</p>
+      ${sh.unknown && !roles ? `<div class="panel section" style="margin-bottom:12px"><p>Dự án này chưa có bảng ai nói câu nào, nói với ai
+        (làm từ bản cũ của app), nên xưng hô có thể lệch. Bấm <b>AI đoán ai nói câu nào</b> rồi dịch lại.</p>
         <div class="form-foot"><button class="btn dark" id="adRoles">AI đoán ai nói câu nào và dịch lại</button></div></div>` : ""}
       ${roles ? `<h3>Nhân vật</h3>
         <div class="ad-chars">${chars.map((c, i) => `<div class="ad-row"><b>${esc(c.name)}</b>
@@ -938,7 +938,7 @@ async function viewProject(main, id) {
         <label>xưng <input type="text" data-self="${i}" value="${esc(a.self)}" size="8"></label>
         <label>gọi <input type="text" data-other="${i}" value="${esc(a.other)}" size="8"></label></div>`).join("") || `<p class="muted">Chưa có cặp nào.</p>`}</div>
       ${roles ? `<h3 style="margin-top:14px">Ai nói câu nào</h3>
-        <p class="muted">AI đoán từ nội dung, có thể sai. Đổi người nói hoặc người nghe nếu sai, cặp mới sẽ tự thêm vào bảng xưng hô.</p>
+        <p class="muted">App tự chốt theo giọng nói và nội dung, thường không cần sửa. Thấy sai thì đổi người nói hoặc người nghe, cặp mới sẽ tự thêm vào bảng xưng hô.</p>
         <div class="ad-lines">${sh.lines.map((l) => `<div class="ad-line">
           <span class="muted t">${fmtTime(l.start)}</span>
           <select data-lwho="${l.id}" aria-label="Người nói câu ${l.id}">${opts(l.who || "", false)}</select> →

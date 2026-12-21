@@ -121,9 +121,14 @@ Sửa `terms.json` sau khi đã dịch thì chạy `--only translate --force` r�
 
 ### Xưng hô theo nhân vật
 Trước khi dịch, AI đọc cả bài và chốt **bộ quy ước** (`sheet.json`): ai là ai, xưng hô cố định cho từng cặp người nói.
-Khi máy **không biết ai nói câu nào** (chọn *1 người nói*, hoặc lời lấy từ *chữ trên video*), app hỏi AI thêm 1 lượt
-(prompt `roles`): đặt tên nhân vật theo vai ("Sếp", "Nhân viên"...), đoán **người nói và người nghe của từng câu** từ
-nội dung (cách gọi 老板 / 王总, ai hỏi ai đáp...), rồi dịch từng câu theo đúng cặp xưng hô đó. Giọng đọc không đổi.
+App tự làm 3 lớp để xưng hô đúng mà không phải sửa tay:
+1. **Nghe giọng**: luôn tách giọng người nói (`vspk`), kể cả khi chọn *1 người nói* (giọng đọc vẫn 1 người) hoặc
+   lời lấy từ *chữ trên video* (app vẫn nghe tiếng để biết dòng chữ nào của giọng nào, `asr_voices.json`;
+   tắt bằng `SCREEN_VOICES=0` cho nhanh hơn).
+2. **Chốt vai**: video có từ 2 giọng, AI thêm 1 lượt (prompt `roles`) đọc kịch bản kèm nhãn giọng A/B…, đặt tên nhân vật
+   ("Sếp", "Nhân viên"...), chốt **người nói và người nghe của từng câu**, rồi dịch từng câu theo đúng cặp xưng hô đó.
+3. **Soát sau khi dịch**: câu nào dùng đại từ lệch quy ước của cặp who → to (vd nhân viên nói với sếp mà xưng "tao")
+   được gửi AI sửa lại (prompt `fix_address`), chỉ sửa xưng hô, giữ nguyên số đoạn.
 
 Trên web: trang dự án → tab **Xưng hô** — sửa mô tả nhân vật, xưng hô từng cặp (ô trống = AI tự chọn), đổi người nói /
 người nghe từng câu nếu AI đoán sai, rồi **Lưu và dịch lại**. Dự án làm từ bản cũ có nút **AI đoán ai nói câu nào**.

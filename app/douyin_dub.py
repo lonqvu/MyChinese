@@ -755,6 +755,19 @@ def step_screen(wd: Path, force=False):
              "zh": line["zh"], "from_screen": True,
              "clauses": [whole_clause(line["zh"], line["start"], line["end"])]}
             for i, line in enumerate(lines)]
+    voices = read_json(wd / "asr_voices.json") if (wd / "asr_voices.json").exists() else []
+    if voices and not MEME:
+        n = 0
+        for sg in segs:
+            ov: dict = {}
+            for a, b, v in voices:
+                o = min(b, sg["end"]) - max(a, sg["start"])
+                if o > 0:
+                    ov[v] = ov.get(v, 0) + o
+            if ov:
+                sg["vspk"] = max(ov, key=ov.get)
+                n += 1
+        print(f"  Khớp giọng nói với chữ: {n}/{len(segs)} dòng biết giọng ai, {len({x[2] for x in voices})} giọng")
     if MEME:
         for s, line in zip(segs, lines):
             if line.get("box"):                   # chữ ngoài dải chính: in đúng chỗ của nó (chạy theo nếu chữ chạy)
@@ -1104,6 +1117,7 @@ def _one_speaker(wd: Path):
             segs = read_json(p)
             if any(s.get("spk", 0) != 0 for s in segs):
                 for s in segs:
+                    s.setdefault("vspk", s.get("spk", 0))      # vẫn nhớ giọng thật để biết ai nói câu nào
                     s["spk"] = 0
                 write_json(p, segs)
                 changed = True
@@ -1170,9 +1184,10 @@ def step_asr(wd: Path, force=False):
             res = model.generate(input=audio_path, batch_size_s=20)
     info = res[0].get("sentence_info") if res else None
     if not info:
-        if TEXT_FROM == "auto":                  # video không có lời nói → bước sau thử lấy lời từ chữ trên video
-            print("  → không nghe thấy lời nói nào (sẽ thử lấy lời từ chữ trên video)")
+        if TEXT_FROM in ("auto", "screen"):      # video không có lời nói → lấy lời từ chữ trên video
+            print("  → không nghe thấy lời nói nào" + (" (sẽ thử lấy lời từ chữ trên video)" if TEXT_FROM == "auto" else ""))
             write_json(wd / "segments.zh.json", [])
+            write_json(wd / "asr_voices.json", [])
             return
         raise RuntimeError("Không nhận dạng được lời nói nào. Video chỉ có chữ, không có tiếng nói? "
                            "Chọn \"Lấy lời từ: Chữ trên video\" rồi chạy lại.")
@@ -1184,9 +1199,11 @@ def step_asr(wd: Path, force=False):
         st, en = s["start"] / 1000, s["end"] / 1000
         cts = chars_ts_from_funasr(text, s.get("timestamp") or [])
         segs.append({"id": len(segs), "start": round(st, 3), "end": round(en, 3),
-                     "spk": 0 if SINGLE_SPEAKER else int(s.get("spk", 0)), "zh": text,
+                     "spk": 0 if SINGLE_SPEAKER else int(s.get("spk", 0)), "vspk": int(s.get("spk", 0)), "zh": text,
                      "clauses": split_clauses(cts, st, en) if cts else [whole_clause(text, st, en)]})
     merged = merge_segments(segs)
+    # giọng nào nói lúc nào (giữ riêng): lời lấy từ chữ trên video vẫn biết câu chữ nào là giọng ai
+    write_json(wd / "asr_voices.json", [[s["start"], s["end"], s["vspk"]] for s in segs])
     write_json(wd / "segments.zh.json", merged)
     n_cl = sum(len(s["clauses"]) for s in merged)
     print(f"  → {len(segs)} đoạn, gộp còn {len(merged)} câu, {n_cl} vế")
@@ -1262,7 +1279,7 @@ def merge_segments(segs, max_gap=0.8, short=2.0, max_dur=8.0):
         s = dict(s, clauses=list(s.get("clauses") or [whole_clause(s["zh"], s["start"], s["end"])]))
         prev = out[-1] if out else None
         gap = s["start"] - prev["end"] if prev else 0
-        if (prev and s["spk"] == prev["spk"]
+        if (prev and s["spk"] == prev["spk"] and s.get("vspk") == prev.get("vspk")   # khác giọng: không gộp
                 and not TURN_END.search(prev["zh"])
                 and gap <= (0.3 if re.search(r"[。.…]\s*$", prev["zh"]) else max_gap)
                 and (prev["end"] - prev["start"] < short or s["end"] - s["start"] < short)
@@ -1693,16 +1710,34 @@ def _print_sheet(sheet: dict):
               f"xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
 
 
+def voice_of(s: dict):
+    """Giọng thật của câu (máy nghe): vspk nếu có, không thì spk (dự án cũ); None = không biết."""
+    return s.get("vspk", s.get("spk"))
+
+
+def need_roles(wd: Path, segs: list) -> bool:
+    """Có cần AI chốt ai nói câu nào / nói với ai không: video có từ 2 giọng trở lên, hoặc máy không biết giọng
+    (dự án cũ chọn "1 người nói"). Video meme (chữ chú thích) và video 1 người nói thì không."""
+    segs = [s for s in segs if not s.get("overlay_text")]
+    if len(segs) < 3 or meme_mode(wd):
+        return False
+    known = any("vspk" in s for s in segs)
+    voices = {voice_of(s) for s in segs if voice_of(s) is not None}
+    return len(voices) >= 2 or not known
+
+
 def speakers_unknown(segs: list) -> bool:
-    """Máy không biết ai nói câu nào: cả bài 1 spk (chọn "1 người nói", lời lấy từ chữ trên video, hoặc nhận
-    giọng chỉ ra 1 người) mà có từ 4 câu trở lên — lúc đó xưng hô theo cặp spk vô nghĩa."""
-    return len(segs) >= 4 and len({s.get("spk", 0) for s in segs}) <= 1
+    """Máy không biết ai nói câu nào (mọi câu 1 spk, không có giọng thật vspk)."""
+    return len(segs) >= 4 and len({s.get("spk", 0) for s in segs}) <= 1 and not any("vspk" in s for s in segs)
 
 
 def ask_roles(wd: Path, segs: list, sheet: dict) -> dict:
     """AI đọc cả bài → đặt tên nhân vật, đoán ai nói / nói với ai từng câu, xưng hô từng cặp nhân vật.
     Ghi vào sheet: characters, address (theo tên), lines {id: {who, to}}. Hỏng thì giữ sheet cũ."""
-    transcript = "\n".join(f"[{s['id']}] {s.get('ocr') or s['zh']}" for s in segs)[:30000]
+    lab = lambda s: "?" if voice_of(s) is None or ("vspk" not in s and speakers_unknown(segs)) \
+        else chr(65 + int(voice_of(s)) % 26)   # noqa: E731
+    transcript = "\n".join(f"[{s['id']}] (giọng {lab(s)}) {s.get('ocr') or s['zh']}"
+                           for s in segs if not s.get("overlay_text"))[:30000]
     try:
         obj = parse_json_object(llm(prompt_store.render("roles", WD, transcript=transcript,
                                                         summary=sheet.get("summary") or "(chưa có)")))
@@ -1727,7 +1762,7 @@ def ask_roles(wd: Path, segs: list, sheet: dict) -> dict:
         return sheet
     out = {k: v for k, v in sheet.items() if k not in ("speakers", "address")}
     out.update(characters=chars, address=addr, lines=lines)
-    print(f"  Không phân biệt được giọng → AI đoán ai nói câu nào: {len(chars)} nhân vật, {len(addr)} cặp xưng hô, "
+    print(f"  AI chốt ai nói câu nào, nói với ai: {len(chars)} nhân vật, {len(addr)} cặp xưng hô, "
           f"{len(lines)}/{len(segs)} câu")
     for c in chars:
         print(f"    {c['name']}: {c['who']}")
@@ -1744,7 +1779,7 @@ def step_terms(wd: Path, user_glossary: dict, force=False):
     terms, sheet = _ask_terms(wd)
     terms.update(user_glossary)                       # glossary bạn tự nhập luôn ưu tiên hơn
     segs = read_json(wd / "segments.zh.json")
-    if speakers_unknown(segs):
+    if need_roles(wd, segs):
         attach_ocr(wd, segs)
         sheet = ask_roles(wd, segs, sheet)
         sheet.setdefault("roles_tried", True)
@@ -1965,6 +2000,74 @@ def _repair_counts(segs, final, terms, cps, sheet) -> int:
     return len(bad)
 
 
+# từ xưng hô giữa 2 người đang nói chuyện (bỏ "con", "mình", "ta": nghĩa khác quá nhiều, dễ báo nhầm)
+PRONOUNS = {"tôi", "tao", "tớ", "mày", "cậu", "anh", "em", "chị", "ông", "bà", "sếp", "bạn", "ngươi", "chú", "bác",
+            "cháu", "cô", "dì", "thầy", "huynh", "muội", "đệ", "tỷ", "tỉ", "thiếp", "nàng", "chàng"}
+THIRD = {"ấy", "ta", "kia", "đó", "nọ", "nó", "này", "già", "chủ", "xã", "con", "nhà", "ngoại", "nội", "cả", "hai",
+         "ba", "tư", "út", "lớn", "gái", "trai", "họ", "chồng", "vợ", "giáo", "đồng", "đồ", "bè", "hàng", "hai", "nhỏ"}
+
+
+def address_suspects(text: str, self_: str, other: str) -> list[str]:
+    """Từ xưng hô trong câu dịch không khớp quy ước (tự xưng self_, gọi người nghe other) → danh sách từ nghi sai.
+    Bỏ qua cách nói về người thứ ba ("anh ấy", "bà con", "ông chủ") và trước tên riêng ("anh Vương")."""
+    allowed = set(re.findall(r"\w+", f"{self_} {other}".lower()))
+    words = re.findall(r"\w+", text)
+    bad = []
+    for i, w in enumerate(words):
+        lw = w.lower()
+        if lw not in PRONOUNS or lw in allowed:
+            continue
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        prev = words[i - 1].lower() if i else ""
+        if nxt.lower() in THIRD or nxt[:1].isupper() or prev in ("các", "những", "mấy", "bà", "ông"):
+            continue
+        if lw not in bad:
+            bad.append(lw)
+    return bad
+
+
+def _check_address(segs, final, sheet_obj: dict, sheet: str) -> int:
+    """Lớp soát cuối: câu có người nói / người nghe mà xưng hô lệch bộ quy ước → hỏi AI sửa đúng những câu đó."""
+    pairs = {(str(a.get("from")), str(a.get("to"))): (a.get("self", ""), a.get("other", ""))
+             for a in sheet_obj.get("address") or [] if a.get("self") or a.get("other")}
+    if not pairs:
+        return 0
+    items = []
+    for s in segs:
+        if not s.get("who"):
+            continue
+        sf, ot = pairs.get((s["who"], s.get("to") or "khán giả"), ("", ""))
+        parts = final.get(s["id"], [])
+        if not (sf and ot) or not parts:
+            continue
+        bad = address_suspects(" ".join(parts), sf, ot)
+        if bad:
+            items.append({"id": s["id"], "who": s["who"], "to": s.get("to"), "xung": sf, "goi": ot,
+                          "parts_zh": [c["zh"] for c in seg_clauses(s)], "parts": parts, "nghi": bad})
+    if not items:
+        return 0
+    print(f"  soát xưng hô: {len(items)} câu nghi lệch quy ước → hỏi AI sửa")
+    n = 0
+    for k in range(0, len(items), 60):
+        batch = items[k:k + 60]
+        try:
+            rows = parse_json_array(llm(prompt_store.render("fix_address", WD, sheet=sheet, items=batch)))
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! soát xưng hô lỗi ({str(e)[:160]}) — giữ bản dịch")
+            continue
+        want = {it["id"]: len(it["parts"]) for it in batch}
+        for r in rows:
+            try:
+                i = int(r["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            parts = [str(x).strip() for x in (r.get("parts") or [])]
+            if i in want and len(parts) == want[i] and all(parts) and parts != final.get(i):
+                final[i] = parts
+                n += 1
+    return n
+
+
 def _assemble(s: dict, parts: list[str]) -> dict:
     """Gắn bản dịch vào câu. Nếu LLM trả sai số vế → gộp thành 1 vế cho cả câu (vẫn chạy được)."""
     cl = seg_clauses(s)
@@ -1986,7 +2089,7 @@ def step_translate(wd: Path, review: bool = True, force=False):
     cps = calibrate_cps(wd)
     ensure_sheet(wd)
     sh = read_json(wd / "sheet.json") if (wd / "sheet.json").exists() else {}
-    if speakers_unknown(segs) and not sh.get("characters") and not sh.get("roles_tried"):
+    if need_roles(wd, segs) and not sh.get("characters") and not sh.get("roles_tried"):
         sh = ask_roles(wd, segs, sh)               # dự án cũ / bộ quy ước chưa có ai nói câu nào → hỏi thêm 1 lần
         sh["roles_tried"] = True
         write_json(wd / "sheet.json", sh)
@@ -2002,6 +2105,9 @@ def step_translate(wd: Path, review: bool = True, force=False):
     n = _repair_counts(segs, final, terms, cps, sheet)
     if n:
         print(f"  hỏi lại {n} câu bị trả sai số vế")
+    n = _check_address(segs, final, sh, sheet)
+    if n:
+        print(f"  sửa xưng hô {n} câu")
     n = _fix_lengths(segs, final, cps, sheet)
     if n:
         print(f"  rút gọn thêm {n} câu quá dài")
@@ -3421,6 +3527,7 @@ STEPS = ["ingest", "separate", "hardsub", "asr", "screen", "prosody", "voices", 
 REBUILD = ["tts", "sync", "subtitle", "mix", "render"]     # chạy lại sau khi sửa tay segments.vi.json
 SUBS_SKIP = {"voices", "tts", "sync", "mix"}             # --subs-only: chỉ phụ đề, không lồng tiếng
 SCREEN_SKIP = {"separate", "asr", "prosody", "voices"}   # --text-from screen: lời lấy từ chữ, không cần nghe
+SCREEN_VOICES = os.getenv("SCREEN_VOICES", "1") != "0"    # lời từ chữ: vẫn tách + nghe giọng để biết ai nói câu nào
 
 
 def main():
@@ -3567,12 +3674,15 @@ def main():
 
     def plan(names: list[str]) -> list[str]:
         skip = (SUBS_SKIP if a.subs_only else set()) | (SCREEN_SKIP if TEXT_FROM == "screen" else set())
+        if TEXT_FROM == "screen" and not MEME and SCREEN_VOICES:     # vẫn nghe giọng để biết câu chữ nào ai nói
+            skip -= {"separate", "asr"}
         return [n for n in names if n not in skip]
 
     if MEME:
         print("ℹ Video meme: lấy lời từ chữ trên hình, in chữ Việt đè đúng chỗ chữ Trung", flush=True)
     if TEXT_FROM == "screen":
-        print("ℹ Lấy lời từ chữ Trung trên video: bỏ tách giọng, nhận dạng lời nói, đo ngữ điệu, giọng mẫu", flush=True)
+        print("ℹ Lấy lời từ chữ Trung trên video: " + ("vẫn nghe giọng để biết ai nói câu nào; bỏ đo ngữ điệu, giọng mẫu"
+              if SCREEN_VOICES and not MEME else "bỏ tách giọng, nhận dạng lời nói, đo ngữ điệu, giọng mẫu"), flush=True)
     if a.subs_only:
         print("ℹ Chế độ chỉ phụ đề: bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm — giữ nguyên tiếng gốc", flush=True)
     if a.rebuild:

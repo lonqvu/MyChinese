@@ -30,6 +30,7 @@ FORMAT = {
     "review": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "repair_counts": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "shorten": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
+    "fix_address": 'Chỉ trả JSON array các câu đã sửa: [{"id": <id>, "parts": [...]}] (không sửa câu nào thì trả [])',
     "sync_rewrite": 'Chỉ trả JSON array: [{"key": <key>, "vi": "..."}]',
     "package": 'Chỉ trả về JSON object: {"titles": [...], "description": "...", "hashtags": [...]}',
     "rules": "",
