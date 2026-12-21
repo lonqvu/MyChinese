@@ -587,6 +587,7 @@ async function viewProject(main, id) {
       if (j.has_output) a.append(el(`<a class="btn ${j.review === "pending" ? "" : "primary"}" href="/api/jobs/${id}/download">${ICON.down}Tải video</a>`));
       const more = el(`<details class="menu"><summary class="btn">Khác</summary>
         <div class="panel menu-pop">
+          <button class="btn ghost" data-act="rerender">Xuất lại video</button>
           <button class="btn ghost" data-act="restart">Chạy lại từ đầu</button>
           <button class="btn ghost danger" data-act="delete">Xoá dự án</button>
         </div></details>`);
@@ -594,6 +595,14 @@ async function viewProject(main, id) {
       document.addEventListener("click", outside);
       onCleanup(() => document.removeEventListener("click", outside));
       $("[data-act=restart]", more).onclick = () => runMode("restart", "Chạy lại từ đầu? Bản dịch và các chỉnh sửa hiện tại sẽ bị thay.");
+      $("[data-act=rerender]", more).onclick = async () => {
+        if (!confirm("Xuất lại video với cài đặt phụ đề hiện tại (cỡ chữ…)? Bản dịch và giọng đọc giữ nguyên.")) return;
+        try {
+          await api(`/jobs/${id}/run`, { body: { mode: "steps", steps: ["subtitle", "render"] } });
+          window.scrollTo({ top: 0 });
+          await reloadJob();
+        } catch (e) { toast(e.message, true); }
+      };
       $("[data-act=delete]", more).onclick = async () => {
         if (!confirm(`Xoá dự án “${j.name}”? Không khôi phục được.`)) return;
         await api(`/jobs/${id}`, { method: "DELETE" });
@@ -1418,6 +1427,13 @@ async function viewSettings(main) {
           <label class="field">Tự động<select name="WATCH_ENABLED">
             <option value="1" ${s.WATCH_ENABLED !== "0" ? "selected" : ""}>Bật</option>
             <option value="0" ${s.WATCH_ENABLED === "0" ? "selected" : ""}>Tạm tắt</option></select></label></div>
+      </section>
+      <section class="panel section"><h2>Phụ đề</h2>
+        <label class="field">Cỡ chữ phụ đề Việt<span class="help">So với chữ Trung gốc trên video. Câu Việt dài gần gấp đôi nên mặc định nhỏ hơn.
+          Đổi xong: mở dự án → <b>Khác</b> → <b>Xuất lại video</b> (không phải dịch lại).</span>
+          <select name="SUB_SCALE">
+          ${[["0.65", "Nhỏ"], ["0.8", "Vừa (mặc định)"], ["0.9", "Hơi to"], ["1.0", "Bằng chữ Trung gốc"]].map(([v, n]) =>
+            `<option value="${v}" ${(s.SUB_SCALE || "0.8") === v || (!["0.65", "0.8", "0.9", "1.0"].includes(s.SUB_SCALE || "0.8") && v === "0.8") ? "selected" : ""}>${n}</option>`).join("")}</select></label>
       </section>
       <section class="panel section" id="pubdir"><h2>Video đã duyệt</h2>
         <p>Bấm <b>Duyệt</b> (trên web hoặc Telegram) là app chép video + tiêu đề, mô tả, hashtag vào thư mục này.

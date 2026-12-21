@@ -1142,7 +1142,7 @@ def _meme_boxes(wd: Path, W: int, H: int) -> list[dict]:
     return out[:40]                               # quá nhiều vùng → ffmpeg chậm
 
 
-SUB_SCALE = float(os.getenv("SUB_SCALE") or "1.0")     # cỡ chữ Việt so với chữ Trung gốc (che phụ đề in sẵn)
+SUB_SCALE = float(os.getenv("SUB_SCALE") or "0.8")     # cỡ chữ Việt so với chữ Trung gốc (câu Việt dài gấp ~2 → nhỏ hơn)
 
 
 def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
@@ -1173,8 +1173,8 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
     k = H / 288                                               # SRT: libass dùng hệ toạ độ cao 288
     line_h = (r.get("line_h") or min(h - 2 * int(r["H"] * 0.015), H * 0.07)) * sy
     # cỡ chữ Việt (px) ≈ chữ Trung; nhưng câu Việt dài hơn câu Trung ~1.6 lần → khung dọc hẹp giới hạn theo bề ngang
-    # (≈ 22 ký tự/dòng) để câu thường vẫn 1 dòng
-    em = float(np.clip(line_h * 0.92, H * 0.022, min(H * 0.075, W * 0.05))) * SUB_SCALE
+    # (≈ 26 ký tự/dòng) để câu thường vẫn 1 dòng
+    em = float(np.clip(line_h * 0.92, H * 0.022, min(H * 0.07, W * 0.042))) * SUB_SCALE
     size = em / 0.65 / k                                      # libass: cỡ em ≈ 0.65 × FontSize (đo thật với font đi kèm)
     cy = y + h / 2
     if cy < H * 0.45:                 # chữ Trung ở nửa trên: dòng Việt có {\\an8} (step_subtitle) → MarginV tính từ mép trên
