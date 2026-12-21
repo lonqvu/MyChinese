@@ -588,6 +588,7 @@ async function viewProject(main, id) {
       const more = el(`<details class="menu"><summary class="btn">Khác</summary>
         <div class="panel menu-pop">
           <button class="btn ghost" data-act="rerender">Xuất lại video</button>
+          ${j.review === "approved" ? `<button class="btn ghost" data-act="republish">Lưu lại vào thư mục đăng (ghép khung)</button>` : ""}
           <button class="btn ghost" data-act="restart">Chạy lại từ đầu</button>
           <button class="btn ghost danger" data-act="delete">Xoá dự án</button>
         </div></details>`);
@@ -595,6 +596,14 @@ async function viewProject(main, id) {
       document.addEventListener("click", outside);
       onCleanup(() => document.removeEventListener("click", outside));
       $("[data-act=restart]", more).onclick = () => runMode("restart", "Chạy lại từ đầu? Bản dịch và các chỉnh sửa hiện tại sẽ bị thay.");
+      const rp = $("[data-act=republish]", more);
+      if (rp) rp.onclick = async () => {
+        more.open = false;
+        try {
+          const r = await api(`/jobs/${id}/publish`, { method: "POST" });
+          alert(r.where || "Đã lưu");
+        } catch (e) { toast(e.message, true); }
+      };
       $("[data-act=rerender]", more).onclick = async () => {
         if (!confirm("Xuất lại video với cài đặt phụ đề hiện tại (cỡ chữ…)? Bản dịch và giọng đọc giữ nguyên.")) return;
         try {

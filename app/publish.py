@@ -130,7 +130,10 @@ def _framed_copy(src: Path, png: Path, out: Path):
     try:
         apply_frame(src, png, out / "video.mp4")
         (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
+        (out / "loi_ghep_khung.txt").unlink(missing_ok=True)
+        print(f"✓ Đã ghép khung: {out / 'video.mp4'}", flush=True)
     except Exception as e:  # noqa: BLE001
+        print(f"! Ghép khung lỗi ({out.name}): {e}", flush=True)
         shutil.copy2(src, out / "video.mp4")
         (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
         (out / "loi_ghep_khung.txt").write_text(f"Không ghép được khung: {e}\nĐã để video không khung.\n", encoding="utf-8")
