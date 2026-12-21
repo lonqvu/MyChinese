@@ -137,8 +137,9 @@ người nghe từng câu nếu AI đoán sai, rồi **Lưu và dịch lại**. 
 ### Phụ đề in sẵn: đọc nhanh, dịch đúng
 - **Đọc chữ nhanh**: chỉ đọc lại khi nét chữ trong dải phụ đề đổi (nền video chạy cũng không sao), không phóng to ảnh
   dải chữ. Tắt bỏ khung bằng `OCR_SKIP_SAME=0`. Mỗi hàng chữ được đọc lại nguyên hàng nên không rơi chữ cuối (了).
-- **Câu bị cắt nhiều dòng**: các dòng liền nhau của cùng 1 giọng được dịch chung thành 1 câu (tối đa `SCREEN_GROUP=3`
-  dòng), rồi chia lại đúng từng dòng, mỗi dòng vẫn hiện đúng lúc chữ gốc. Không biết giọng thì không ghép.
+- **Câu bị cắt nhiều dòng**: mỗi dòng phụ đề dịch riêng, AI được dặn đọc dòng trước / sau để hiểu trọn câu.
+  Có thể bật ghép các dòng liền nhau cùng giọng thành 1 câu (`SCREEN_GROUP=3`), nhưng mặc định tắt vì máy nhận giọng
+  hay gộp nhiều người thành 1 giọng.
 - **Tên riêng đúng Hán Việt**: tên AI phiên âm sai (土总 → "sếp Tô") được sửa theo âm Hán Việt thật của chữ (→ "sếp Thổ"),
   áp cho cả bảng nhân vật và bản dịch. Dữ liệu ở `app/data/hanviet.json` (nguồn: `app/data/HANVIET_SOURCES.md`).
 - 您 không dịch thành "bạn"; truyện "hệ thống" giữ cách gọi "ký chủ" suốt video.
