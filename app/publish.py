@@ -84,6 +84,172 @@ def frame_hole(png: Path) -> dict:
     return {"W": ev(W), "H": ev(H), "x": ev(x), "y": ev(y), "w": ev(w), "h": ev(h)}
 
 
+# ------------------------------------------------------------------ thay tiêu đề in sẵn trên khung (FRAME_TITLE)
+_FONT = HERE / "web" / "fonts" / "BeVietnamPro-SemiBold.ttf"
+_OCR = None
+
+
+def _ocr():
+    global _OCR
+    if _OCR is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _OCR = RapidOCR()
+    return _OCR
+
+
+def clean_title(t: str) -> str:
+    """Bỏ emoji / hashtag / ký tự lạ khỏi tiêu đề trước khi in lên khung."""
+    t = re.sub(r"#\S+", " ", t or "")
+    t = "".join(ch for ch in t if ch.isalnum() or ch.isspace() or ch in ",.!?:;-–—'\"“”‘’()…%&/+")
+    return re.sub(r"\s+", " ", t).strip(" -–—,")
+
+
+def frame_text_lines(png: Path, hole: dict | None = None) -> list[dict]:
+    """Các dòng chữ in sẵn PHÍA TRÊN chỗ đặt video (tiêu đề mẫu của khung). Chữ nhỏ (tên kênh…) và chữ
+    phía dưới (vd "TẬP 01") giữ nguyên. Mỗi dòng: {box: [x0,y0,x1,y1], poly, color: (r,g,b)}."""
+    import numpy as np
+    from PIL import Image
+    hole = hole or frame_hole(png)
+    im = Image.open(png).convert("RGBA").resize((hole["W"], hole["H"]))
+    rgba = np.array(im)
+    rgb = (rgba[:, :, :3].astype(np.float32) * (rgba[:, :, 3:4] / 255.0)).astype(np.uint8)   # chỗ trong suốt → đen
+    res, _ = _ocr()(rgb[:, :, ::-1].copy())
+    out = []
+    for poly, txt, sc in res or []:
+        pts = np.array(poly, dtype=np.float32)
+        x0, y0 = pts.min(0)
+        x1, y1 = pts.max(0)
+        if y1 > hole["y"] + 4 or sc < 0.5:
+            continue
+        out.append({"box": [int(x0), int(y0), int(x1), int(y1)], "poly": pts.tolist(), "text": txt})
+    if not out:
+        return []
+    hmax = max(l["box"][3] - l["box"][1] for l in out)
+    out = [l for l in out if l["box"][3] - l["box"][1] >= hmax * 0.6]    # chữ nhỏ (tên kênh…) để nguyên
+    out.sort(key=lambda l: l["box"][1])
+    lum = rgb.astype(np.float32).mean(2)
+    for l in out:                                   # màu chữ: các điểm sáng nhất trong ô chữ
+        x0, y0, x1, y1 = l["box"]
+        reg, lr = rgb[y0:y1, x0:x1].reshape(-1, 3), lum[y0:y1, x0:x1].reshape(-1)
+        bg = float(np.median(lr))
+        ink = reg[lr > bg + max(40.0, (lr.max() - bg) * 0.5)]
+        l["color"] = tuple(int(v) for v in np.median(ink, 0)) if len(ink) else (255, 255, 255)
+    return out
+
+
+def _wrap(words: list[str], k: int, width) -> list[str]:
+    """Chia tiêu đề thành k dòng cân nhau (dòng dài nhất ngắn nhất)."""
+    import itertools
+    n = len(words)
+    if k <= 1 or n < 2:
+        return [" ".join(words)]
+    k = min(k, n)
+    best, bw = None, 1e18
+    for cuts in itertools.combinations(range(1, n), k - 1):
+        b = (0, *cuts, n)
+        lines = [" ".join(words[b[i]:b[i + 1]]) for i in range(k)]
+        w = max(width(t) for t in lines) + 0.01 * sum(len(t) for t in lines[:1])   # hoà thì dòng 1 ngắn hơn
+        punct = sum(1 for i in range(k - 1) if re.search(r"[,.!?:;…]$", lines[i]))
+        w *= 1 - 0.18 * punct / (k - 1)          # ưu tiên xuống dòng sau dấu phẩy / chấm (không cắt giữa cụm)
+        if w < bw:
+            best, bw = lines, w
+    return best
+
+
+def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | None = None) -> bool:
+    """Ảnh khung mới: xoá tiêu đề mẫu phía trên video, viết tiêu đề của video vào đúng chỗ đó (giữ màu từng dòng,
+    căn giữa, tự co chữ). Không thấy chữ trên khung → False (dùng khung gốc)."""
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    hole = frame_hole(png)
+    lines = frame_text_lines(png, hole) if lines is None else lines
+    if not lines:
+        return False
+    W, H = hole["W"], hole["H"]
+    rgba = np.array(Image.open(png).convert("RGBA").resize((W, H)))
+    rgb = np.ascontiguousarray(rgba[:, :, :3])
+    lum = rgb.astype(np.float32).mean(2)
+    mask = np.zeros((H, W), np.uint8)
+    for l in lines:                                 # xoá: chỉ các nét chữ (khác nền) trong ô chữ nới rộng cho dấu
+        x0, y0, x1, y1 = l["box"]
+        e = int((y1 - y0) * 0.22)
+        X0, Y0, X1, Y1 = max(x0 - 6, 0), max(y0 - e, 0), min(x1 + 6, W), min(y1 + e, hole["y"])
+        reg = lum[Y0:Y1, X0:X1]
+        bg = float(np.median(reg))
+        mask[Y0:Y1, X0:X1] |= (np.abs(reg - bg) > 14).astype(np.uint8)
+    mask = cv2.dilate(mask * 255, np.ones((13, 13), np.uint8))   # cả quầng mờ quanh nét chữ
+    near = cv2.dilate(mask, np.ones((61, 61), np.uint8)) > 0
+    base = float(np.median(lum[near & (mask == 0)])) if (near & (mask == 0)).any() else 0.0
+    keep = ((mask == 0) & (lum < base + 18)).astype(np.float32)   # lấp: màu nền làm mượt lấy từ chỗ KHÔNG có chữ,
+    # bỏ cả điểm sáng (đường kẻ, hoạ tiết) để không bị loang màu vào chỗ xoá (nền khung
+    num = cv2.GaussianBlur(rgb.astype(np.float32) * keep[:, :, None], (0, 0), 18)   # thường phẳng / chuyển màu nhẹ)
+    den = cv2.GaussianBlur(keep, (0, 0), 18)[:, :, None]
+    fill = np.where(den > 1e-3, num / np.maximum(den, 1e-3), cv2.inpaint(rgb, mask, 5, cv2.INPAINT_TELEA))
+    soft = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 2)[:, :, None]
+    rgb = np.clip(fill * soft + rgb.astype(np.float32) * (1 - soft), 0, 255).astype(np.uint8)
+    rgba[:, :, :3] = rgb
+    alpha_keep = rgba[:, :, 3].copy()
+    rgba[:, :, 3] = np.where(mask > 0, 255, alpha_keep)
+
+    title = clean_title(title)
+    img = Image.fromarray(rgba, "RGBA")
+    if title:
+        X0 = min(l["box"][0] for l in lines)
+        X1 = max(l["box"][2] for l in lines)
+        Y0 = min(l["box"][1] for l in lines)
+        Y1 = max(l["box"][3] for l in lines)
+        cx, cy = (X0 + X1) / 2, (Y0 + Y1) / 2
+        avail_w = max(X1 - X0, W * 0.86)
+        avail_w = min(avail_w, 2 * min(cx, W - cx) - W * 0.04)
+        lh0 = float(np.median([l["box"][3] - l["box"][1] for l in lines]))
+        avail_h = (Y1 - Y0) + lh0 * 0.6          # tiêu đề dài: được lấn lên khoảng trống phía trên một chút
+        fs0 = max(12, int(lh0 * 0.74))              # cỡ chữ gốc (ô chữ OCR ≈ 1.35 × cỡ chữ)
+        words = title.split()
+        best = None
+        for k in (1, 2, 3):
+            if k > 1 and len(words) < 2 * k:      # mỗi dòng ít nhất 2 chữ ("Bí / mật" trông kỳ)
+                continue
+            fs = fs0
+            while fs >= 12:
+                font = ImageFont.truetype(str(_FONT), fs)
+                ls = _wrap(words, k, lambda t: font.getlength(t))
+                lh = fs * 1.32
+                if max(font.getlength(t) for t in ls) <= avail_w and (lh * len(ls) <= avail_h or len(ls) <= len(lines)):
+                    break
+                fs -= 2
+            score = fs + (3 if len(ls) == len(lines) else 0)
+            if best is None or score > best[0]:
+                best = (score, fs, ls)
+        _, fs, ls = best
+        font = ImageFont.truetype(str(_FONT), fs)
+        lh = fs * 1.32
+        dr = ImageDraw.Draw(img)
+        top = min(cy - lh * len(ls) / 2, Y1 + lh0 * 0.1 - lh * len(ls))   # cao hơn chữ mẫu → đẩy lên, không đè đường kẻ dưới
+        top = max(top, Y1 + lh0 * 0.1 - avail_h) if len(ls) > len(lines) else cy - lh * len(ls) / 2
+        cols = [l["color"] for l in lines]
+        for i, t in enumerate(ls):
+            col = cols[min(i * len(cols) // len(ls), len(cols) - 1)]
+            dr.text((cx, top + lh * (i + 0.5)), t, font=font, fill=(*col, 255), anchor="mm",
+                    stroke_width=max(1, fs // 36), stroke_fill=(*col, 255))
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png)
+    return True
+
+
+def title_frame_for(d: Path, png: Path, title: str, env: dict) -> Path:
+    """Khung dùng cho dự án d: có tiêu đề riêng (FRAME_TITLE bật) hoặc khung gốc nếu tắt / lỗi."""
+    if (env.get("FRAME_TITLE") or "1").strip().lower() in ("0", "off", "false", "no", "tat", "tắt"):
+        return png
+    try:
+        out = d / "frame_title.png"
+        if frame_with_title(png, title, out):
+            return out
+    except Exception as e:  # noqa: BLE001
+        print(f"! Không thay được tiêu đề trên khung ({e}) → dùng khung gốc", flush=True)
+    return png
+
+
 def _probe_size(mp4: Path) -> tuple[int, int]:
     out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                           "-of", "csv=p=0", str(mp4)], capture_output=True, text=True).stdout.strip()
@@ -125,9 +291,11 @@ def apply_frame(src: Path, png: Path, dst: Path) -> None:
     raise RuntimeError(f"ffmpeg ghép khung lỗi: {err}")
 
 
-def _framed_copy(src: Path, png: Path, out: Path):
+def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: str = "", env: dict | None = None):
     """Chạy nền: ghép khung vào video trong thư mục đăng; lỗi thì để video không khung + ghi chú lỗi."""
     try:
+        if d is not None:
+            png = title_frame_for(d, png, title, env or {})
         apply_frame(src, png, out / "video.mp4")
         (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
         (out / "loi_ghep_khung.txt").unlink(missing_ok=True)
@@ -190,7 +358,7 @@ def publish(d: Path, env: dict) -> str:
         out.mkdir(parents=True, exist_ok=True)
         put(out)
     if frame:                                  # ghép khung mất 1-3 phút → chạy nền, không bắt nút Duyệt chờ
-        threading.Thread(target=_framed_copy, args=(d / "output.mp4", frame, out), daemon=True).start()
+        threading.Thread(target=_framed_copy, args=(d / "output.mp4", frame, out, d, title, env), daemon=True).start()
     if (d / "vi.srt").exists():
         shutil.copy2(d / "vi.srt", out / "phu_de.srt")
     (out / "noi_dung.txt").write_text(f"{title}\n\n{desc}\n\n{tags}\n", encoding="utf-8")
