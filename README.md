@@ -134,6 +134,17 @@ Trên web: trang dự án → tab **Xưng hô** — sửa mô tả nhân vật, 
 người nghe từng câu nếu AI đoán sai, rồi **Lưu và dịch lại**. Dự án làm từ bản cũ có nút **AI đoán ai nói câu nào**.
 
 ## Phụ đề Trung in cứng
+### Phụ đề in sẵn: đọc nhanh, dịch đúng
+- **Đọc chữ nhanh**: chỉ đọc lại khi nét chữ trong dải phụ đề đổi (nền video chạy cũng không sao), không phóng to ảnh
+  dải chữ. Tắt bỏ khung bằng `OCR_SKIP_SAME=0`. Mỗi hàng chữ được đọc lại nguyên hàng nên không rơi chữ cuối (了).
+- **Câu bị cắt nhiều dòng**: các dòng liền nhau của cùng 1 giọng được dịch chung thành 1 câu (tối đa `SCREEN_GROUP=3`
+  dòng), rồi chia lại đúng từng dòng, mỗi dòng vẫn hiện đúng lúc chữ gốc. Không biết giọng thì không ghép.
+- **Tên riêng đúng Hán Việt**: tên AI phiên âm sai (土总 → "sếp Tô") được sửa theo âm Hán Việt thật của chữ (→ "sếp Thổ"),
+  áp cho cả bảng nhân vật và bản dịch. Dữ liệu ở `app/data/hanviet.json` (nguồn: `app/data/HANVIET_SOURCES.md`).
+- 您 không dịch thành "bạn"; truyện "hệ thống" giữ cách gọi "ký chủ" suốt video.
+- Chọn **meme** nhưng video thật ra là phim có phụ đề (đa số chữ nằm ở 1 dải cố định) → app vẫn chốt nhân vật và
+  xưng hô từng câu. Phim có phụ đề nên chọn **Chỉ phụ đề** kiểu thường để có thêm nhận giọng.
+
 **Chỉ phụ đề + video có phụ đề Trung in sẵn**: lời và mốc thời gian lấy theo đúng từng dòng chữ Trung (đọc 4 khung/giây),
 nên chữ Việt hiện / tắt cùng lúc chữ gốc, không sót câu nào máy nghe nhầm hay bỏ qua. Độ dài câu tính theo tốc độ đọc chữ
 (`SUB_READ_CPS`, mặc định 20 ký tự/giây), chỉ rút gọn câu quá dài. Muốn theo giọng nói như cũ: `SUBS_FOLLOW_SCREEN=0`.

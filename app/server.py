@@ -765,7 +765,10 @@ def save_segments(job_id: str, edits: dict):
 
 
 def meme_job(d: Path) -> bool:
-    return bool((read_json(d / "text_source.json", {}) or {}).get("meme")
+    src = read_json(d / "text_source.json", {}) or {}
+    if src.get("dialogue"):                    # chọn meme nhưng là phim có phụ đề → vẫn có xưng hô theo nhân vật
+        return False
+    return bool(src.get("meme")
                 or (read_json(d / "state.json", {}).get("options") or {}).get("video_kind") == "meme")
 
 
