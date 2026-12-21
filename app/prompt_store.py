@@ -23,6 +23,9 @@ FORMAT = {
               '"speakers": [{"spk": 0, "who": "..."}], '
               '"address": [{"from": 0, "to": 1, "self": "...", "other": "..."}], '
               '"terms": [{"zh": "...", "vi": "...", "note": "giải thích ngắn"}]}'),
+    "roles": ('Chỉ trả về JSON object: {"characters": [{"name": "...", "who": "..."}], '
+              '"lines": [{"id": 0, "who": "<tên nhân vật>", "to": "<tên nhân vật hoặc khán giả>"}], '
+              '"address": [{"from": "<tên>", "to": "<tên>", "self": "...", "other": "..."}]}'),
     "translate": 'Chỉ trả về JSON array: [{"id": <id>, "parts": ["vế 1", "vế 2", ...]}]',
     "review": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "repair_counts": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
@@ -100,13 +103,29 @@ def sheet_text(sh: dict) -> str:
         lines.append(f"  Nội dung: {sh['summary']}")
     if sh.get("tone"):
         lines.append(f"  Giọng điệu: {sh['tone']}")
-    for sp in sh.get("speakers") or []:
-        lines.append(f"  spk{sp.get('spk')}: {sp.get('who', '')}")
+    if sh.get("characters"):                  # nhân vật đặt tên theo vai (khi máy không phân biệt được giọng)
+        for c in sh["characters"]:
+            lines.append(f"  {c.get('name', '')}: {c.get('who', '')}")
+    else:
+        for sp in sh.get("speakers") or []:
+            lines.append(f"  spk{sp.get('spk')}: {sp.get('who', '')}")
     for a in sh.get("address") or []:
-        to = a.get("to")
-        to = "khán giả" if to in ("khán giả", "audience", None, "") else f"spk{to}"
-        lines.append(f"  spk{a.get('from')} nói với {to}: xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
+        if not (a.get("self") or a.get("other")):          # cặp chưa chốt xưng hô → để AI tự chọn
+            continue
+        lines.append(f"  {who_label(a.get('from'))} nói với {who_label(a.get('to'), True)}: "
+                     f"xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
+    if sh.get("lines"):
+        lines.append("  Mỗi câu có \"who\" (ai đang nói) và \"to\" (nói với ai): xưng hô ĐÚNG theo cặp who → to ở trên, "
+                     "không lấy xưng hô của cặp khác.")
     return "\n".join(lines)
+
+
+def who_label(x, to: bool = False) -> str:
+    """Người nói trong bộ quy ước: số (spk của máy) → "spkN"; tên nhân vật giữ nguyên; trống → khán giả."""
+    if x in ("khán giả", "audience", None, ""):
+        return "khán giả" if to else "?"
+    s = str(x).strip()
+    return f"spk{s}" if s.isdigit() else s
 
 
 def render(name: str, wd: Path | None = None, /, **vars) -> str:

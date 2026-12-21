@@ -1689,9 +1689,50 @@ def _ask_terms(wd: Path) -> tuple[dict, dict]:
 
 def _print_sheet(sheet: dict):
     for a in sheet.get("address", []):
-        to = a.get("to")
-        to = to if to == "khán giả" else f"spk{to}"
-        print(f"    spk{a.get('from')} → {to}: xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
+        print(f"    {prompt_store.who_label(a.get('from'))} → {prompt_store.who_label(a.get('to'), True)}: "
+              f"xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
+
+
+def speakers_unknown(segs: list) -> bool:
+    """Máy không biết ai nói câu nào: cả bài 1 spk (chọn "1 người nói", lời lấy từ chữ trên video, hoặc nhận
+    giọng chỉ ra 1 người) mà có từ 4 câu trở lên — lúc đó xưng hô theo cặp spk vô nghĩa."""
+    return len(segs) >= 4 and len({s.get("spk", 0) for s in segs}) <= 1
+
+
+def ask_roles(wd: Path, segs: list, sheet: dict) -> dict:
+    """AI đọc cả bài → đặt tên nhân vật, đoán ai nói / nói với ai từng câu, xưng hô từng cặp nhân vật.
+    Ghi vào sheet: characters, address (theo tên), lines {id: {who, to}}. Hỏng thì giữ sheet cũ."""
+    transcript = "\n".join(f"[{s['id']}] {s.get('ocr') or s['zh']}" for s in segs)[:30000]
+    try:
+        obj = parse_json_object(llm(prompt_store.render("roles", WD, transcript=transcript,
+                                                        summary=sheet.get("summary") or "(chưa có)")))
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! không đoán được ai nói câu nào ({str(e)[:160]}) — dịch theo xưng hô chung")
+        return sheet
+    ids = {s["id"] for s in segs}
+    lines = {}
+    for ln in obj.get("lines") or []:
+        try:
+            i = int(ln["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if i in ids and ln.get("who"):
+            lines[str(i)] = {"who": str(ln["who"]).strip(), "to": str(ln.get("to") or "khán giả").strip()}
+    chars = [{"name": str(c["name"]).strip(), "who": str(c.get("who", "")).strip()}
+             for c in obj.get("characters") or [] if isinstance(c, dict) and c.get("name")]
+    addr = [{k: str(a.get(k, "")).strip() for k in ("from", "to", "self", "other")}
+            for a in obj.get("address") or [] if isinstance(a, dict) and a.get("from")]
+    if not lines or not chars:
+        print("  ! AI không trả được ai nói câu nào — dịch theo xưng hô chung")
+        return sheet
+    out = {k: v for k, v in sheet.items() if k not in ("speakers", "address")}
+    out.update(characters=chars, address=addr, lines=lines)
+    print(f"  Không phân biệt được giọng → AI đoán ai nói câu nào: {len(chars)} nhân vật, {len(addr)} cặp xưng hô, "
+          f"{len(lines)}/{len(segs)} câu")
+    for c in chars:
+        print(f"    {c['name']}: {c['who']}")
+    _print_sheet(out)
+    return out
 
 
 def step_terms(wd: Path, user_glossary: dict, force=False):
@@ -1702,9 +1743,14 @@ def step_terms(wd: Path, user_glossary: dict, force=False):
         return
     terms, sheet = _ask_terms(wd)
     terms.update(user_glossary)                       # glossary bạn tự nhập luôn ưu tiên hơn
+    segs = read_json(wd / "segments.zh.json")
+    if speakers_unknown(segs):
+        attach_ocr(wd, segs)
+        sheet = ask_roles(wd, segs, sheet)
+        sheet.setdefault("roles_tried", True)
     write_json(wd / "sheet.json", sheet)
     write_json(wd / "terms.json", terms)
-    print(f"  → {len(terms)} thuật ngữ; {len(sheet.get('speakers', []))} người nói, "
+    print(f"  → {len(terms)} thuật ngữ; {len(sheet.get('characters') or sheet.get('speakers') or [])} người nói, "
           f"{len(sheet.get('address', []))} cặp xưng hô (sửa tay sheet.json / terms.json rồi dịch lại)")
     _print_sheet(sheet)
 
@@ -1775,6 +1821,8 @@ def _items(segs, cps, prosody=None, parts=None):
               "len": sent_len(cl, cps)}
         if s.get("ocr"):
             it["zh_ocr"] = s["ocr"]
+        if s.get("who"):
+            it["who"], it["to"] = s["who"], s.get("to") or "khán giả"
         emo = (prosody or {}).get(s["id"], {}).get("emotion")
         if emo:
             it["emotion"] = emo
@@ -1820,7 +1868,7 @@ def _context(segs, i0: int, vi: dict) -> str:
     rows = []
     for s in segs[max(0, i0 - CONTEXT_LINES):i0]:
         v = " ".join(vi.get(s["id"], [])) or "(chưa dịch)"
-        rows.append(f"[spk{s['spk']}] {s['zh']} → {v}")
+        rows.append(f"[{s['who'] if s.get('who') else 'spk%s' % s['spk']}] {s['zh']} → {v}")
     return ("\n" + "\n".join(rows)) if rows else "(không có — đây là đầu video)"
 
 
@@ -1886,7 +1934,8 @@ def _fix_lengths(segs, final, cps, sheet) -> int:
             continue
         hi = sent_len(cl, cps)[1]
         if sum(len(p) for p in parts) > hi * 1.2:
-            bad.append({"id": s["id"], "spk": s["spk"], "parts_zh": [c["zh"] for c in cl], "parts": parts, "max": hi})
+            bad.append({"id": s["id"], "spk": s["spk"], **({"who": s["who"], "to": s.get("to")} if s.get("who") else {}),
+                        "parts_zh": [c["zh"] for c in cl], "parts": parts, "max": hi})
     if not bad:
         return 0
     prompt = prompt_store.render("shorten", WD, sheet=sheet, items=bad)
@@ -1936,6 +1985,15 @@ def step_translate(wd: Path, review: bool = True, force=False):
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
     cps = calibrate_cps(wd)
     ensure_sheet(wd)
+    sh = read_json(wd / "sheet.json") if (wd / "sheet.json").exists() else {}
+    if speakers_unknown(segs) and not sh.get("characters") and not sh.get("roles_tried"):
+        sh = ask_roles(wd, segs, sh)               # dự án cũ / bộ quy ước chưa có ai nói câu nào → hỏi thêm 1 lần
+        sh["roles_tried"] = True
+        write_json(wd / "sheet.json", sh)
+    for s in segs:                                 # ai nói / nói với ai từng câu → gửi kèm câu cho AI dịch
+        r = (sh.get("lines") or {}).get(str(s["id"]))
+        if r:
+            s["who"], s["to"] = r["who"], r.get("to") or "khán giả"
     sheet = load_sheet(wd)
     chunks = _chunks(len(segs))
     print(f"  dịch {'cả bài trong 1 lượt' if len(chunks) == 1 else f'{len(chunks)} đoạn nối tiếp'} ({len(segs)} câu)")
@@ -2916,7 +2974,8 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict, sheet: str = "") -> 
         # số ký tự cần: theo tốc độ đọc thật của chính vế này (raw), nhắm lấp ~90% thời gian gốc
         cps = len(text) / max(m.get("raw_speech") or m["raw_dur"], 0.2)   # chỉ tính phần có tiếng
         want = 0.9 * m["target"] if m["status"] == "ngắn" else min(0.9 * m["target"], m["avail"] * MAX_SPEEDUP * 0.95)
-        items.append({"key": k, "spk": s["spk"], "zh": c["zh"], "vi": text, "len_now": len(text),
+        items.append({"key": k, "spk": s["spk"], **({"who": s["who"], "to": s.get("to")} if s.get("who") else {}),
+                      "zh": c["zh"], "vi": text, "len_now": len(text),
                       "len_target": max(3, int(want * cps)),
                       "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
                       "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})

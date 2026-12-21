@@ -442,3 +442,14 @@ pre.log.small { max-height: 140px; font-size: 12px; }
 .errlog { margin: 10px 0 0; max-height: 62vh; overflow: auto; background: #1F2430; color: #E8ECF2; border-radius: 10px; padding: 14px 16px;
   font: 13.5px/1.55 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
 .errlinks { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* tab Xưng hô */
+.ad-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.ad-row > b, .ad-row > span:first-child { min-width: 150px; }
+.ad-row input[type=text] { flex: 1; min-width: 120px; }
+.ad-row label input[type=text] { flex: none; width: 90px; min-width: 0; }
+.ad-lines { max-height: 460px; overflow: auto; }
+.ad-line { display: grid; grid-template-columns: 40px auto 12px auto 1fr; gap: 6px; align-items: center; padding: 5px 0;
+  border-bottom: 1px solid var(--line); }
+.ad-line .txt { display: flex; flex-direction: column; min-width: 0; font-size: .92em; }
+.ad-line select { max-width: 130px; }

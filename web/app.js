@@ -536,10 +536,12 @@ async function viewProject(main, id) {
         <div class="tabs" role="tablist">
           <button class="tab" role="tab" data-tab="lines" aria-selected="true">Lời thoại<span class="count" id="nLines"></span></button>
           <button class="tab" role="tab" data-tab="speakers" aria-selected="false">Người nói<span class="count" id="nSpk"></span></button>
+          <button class="tab" role="tab" data-tab="address" aria-selected="false">Xưng hô</button>
           <button class="tab" role="tab" data-tab="tech" aria-selected="false">Chi tiết kỹ thuật</button>
         </div>
         <div id="tab-lines" role="tabpanel"></div>
         <div id="tab-speakers" role="tabpanel" hidden></div>
+        <div id="tab-address" role="tabpanel" hidden></div>
         <div id="tab-tech" role="tabpanel" hidden></div>
       </div>
     </div>
@@ -547,8 +549,9 @@ async function viewProject(main, id) {
   main.append(page);
   $$(".tab", page).forEach((t) => (t.onclick = () => {
     $$(".tab", page).forEach((x) => x.setAttribute("aria-selected", x === t));
-    ["lines", "speakers", "tech"].forEach((k) => ($(`#tab-${k}`, page).hidden = k !== t.dataset.tab));
+    ["lines", "speakers", "address", "tech"].forEach((k) => ($(`#tab-${k}`, page).hidden = k !== t.dataset.tab));
     if (t.dataset.tab === "speakers") renderSpeakers();
+    if (t.dataset.tab === "address") renderAddress();
     if (t.dataset.tab === "tech") renderTech();
   }));
 
@@ -903,6 +906,94 @@ async function viewProject(main, id) {
       store.set(`dd-chain-${id}`, "rebuild");          // làm giọng mẫu xong → tự làm lại video
       runMode("voices");
     };
+  }
+
+  // ---------------- xưng hô: nhân vật, xưng hô từng cặp, ai nói câu nào
+  async function renderAddress() {
+    const box = $("#tab-address", page);
+    let sh;
+    try { sh = await api(`/jobs/${id}/sheet`); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    if (!sh.exists) { box.innerHTML = `<div class="empty">Bộ quy ước xưng hô sẽ hiện sau bước Dịch.</div>`; return; }
+    const AUD = "khán giả";
+    const label = (x) => (x === null || x === undefined || x === "" || x === AUD) ? AUD : /^\d+$/.test(String(x)) ? `Người ${Number(x) + 1}` : String(x);
+    const roles = sh.roles;
+    let chars = sh.characters.map((c) => ({ ...c }));
+    const names = () => chars.map((c) => c.name);
+    const opts = (cur, withAud) => [...names(), ...(withAud ? [AUD] : [])].concat(names().includes(cur) || cur === AUD || !cur ? [] : [cur])
+      .map((n) => `<option ${n === cur ? "selected" : ""}>${esc(n)}</option>`).join("");
+    const draw = () => {
+      box.innerHTML = `
+      ${sh.summary ? `<p class="muted" style="margin-bottom:10px"><b>Nội dung:</b> ${esc(sh.summary)}</p>` : ""}
+      ${sh.unknown && !roles ? `<div class="panel section" style="margin-bottom:12px"><p>Video này máy không phân biệt được ai nói câu nào
+        (chọn “1 người nói” hoặc lời lấy từ chữ trên video), nên xưng hô có thể lệch. Bấm <b>AI đoán ai nói câu nào</b> rồi dịch lại.</p>
+        <div class="form-foot"><button class="btn dark" id="adRoles">AI đoán ai nói câu nào và dịch lại</button></div></div>` : ""}
+      ${roles ? `<h3>Nhân vật</h3>
+        <div class="ad-chars">${chars.map((c, i) => `<div class="ad-row"><b>${esc(c.name)}</b>
+          <input type="text" data-cwho="${i}" value="${esc(c.who)}" placeholder="giới tính, vai trò, tuổi" aria-label="Mô tả ${esc(c.name)}"></div>`).join("")}
+          <div class="ad-row"><input type="text" id="adNew" placeholder="Thêm nhân vật (tên)" aria-label="Tên nhân vật mới">
+            <button class="btn" id="adAdd" type="button">Thêm</button></div></div>` : ""}
+      <h3 style="margin-top:14px">Xưng hô từng cặp</h3>
+      <p class="muted">Ô trống = để AI tự chọn.</p>
+      <div class="ad-pairs">${sh.address.map((a, i) => `<div class="ad-row"><span>${esc(label(a.from))} → ${esc(label(a.to))}</span>
+        <label>xưng <input type="text" data-self="${i}" value="${esc(a.self)}" size="8"></label>
+        <label>gọi <input type="text" data-other="${i}" value="${esc(a.other)}" size="8"></label></div>`).join("") || `<p class="muted">Chưa có cặp nào.</p>`}</div>
+      ${roles ? `<h3 style="margin-top:14px">Ai nói câu nào</h3>
+        <p class="muted">AI đoán từ nội dung, có thể sai. Đổi người nói hoặc người nghe nếu sai, cặp mới sẽ tự thêm vào bảng xưng hô.</p>
+        <div class="ad-lines">${sh.lines.map((l) => `<div class="ad-line">
+          <span class="muted t">${fmtTime(l.start)}</span>
+          <select data-lwho="${l.id}" aria-label="Người nói câu ${l.id}">${opts(l.who || "", false)}</select> →
+          <select data-lto="${l.id}" aria-label="Nói với ai, câu ${l.id}">${opts(l.to || AUD, true)}</select>
+          <span class="txt"><span>${esc(l.zh)}</span><span class="muted">${esc(l.vi)}</span></span></div>`).join("")}</div>` : ""}
+      <div class="form-foot" style="margin-top:14px">
+        <button class="btn" id="adSave" type="button">Lưu</button>
+        <button class="btn dark" id="adRun" type="button">Lưu và dịch lại</button>
+        ${roles ? `<button class="btn" id="adRedo" type="button">AI đoán lại từ đầu</button>` : ""}
+        <span class="muted">Dịch lại sẽ thay các câu bạn đã sửa tay.</span></div>`;
+      bind();
+    };
+    const collect = () => {
+      $$("[data-cwho]", box).forEach((i) => (chars[+i.dataset.cwho].who = i.value.trim()));
+      const body = {
+        address: sh.address.map((a, i) => ({ ...a, self: $(`[data-self="${i}"]`, box).value.trim(), other: $(`[data-other="${i}"]`, box).value.trim() })),
+      };
+      if (roles) {
+        body.characters = chars;
+        body.lines = Object.fromEntries($$("[data-lwho]", box).map((s_) => [s_.dataset.lwho,
+          { who: s_.value, to: $(`[data-lto="${s_.dataset.lwho}"]`, box).value }]));
+      }
+      return body;
+    };
+    const STEPS = ["translate", "tts", "sync", "subtitle", "mix", "render"];
+    const retranslate = async (body, ask) => {
+      if (!confirm(ask)) return;
+      try {
+        await api(`/jobs/${id}/sheet`, { method: "PUT", body });
+        await api(`/jobs/${id}/run`, { body: { mode: "steps", steps: STEPS } });
+        window.scrollTo({ top: 0 });
+        await reloadJob();
+      } catch (e) { toast(e.message, true); }
+    };
+    function bind() {
+      const add = $("#adAdd", box);
+      if (add) add.onclick = () => {
+        const n = $("#adNew", box).value.trim();
+        if (!n || names().includes(n)) return;
+        collectInto(); chars.push({ name: n, who: "" }); draw();
+      };
+      $("#adSave", box).onclick = async () => {
+        try { await api(`/jobs/${id}/sheet`, { method: "PUT", body: collect() }); toast("Đã lưu xưng hô"); renderAddress(); }
+        catch (e) { toast(e.message, true); }
+      };
+      $("#adRun", box).onclick = () => retranslate(collect(), "Lưu xưng hô rồi dịch lại và xuất video mới? Các câu bạn đã sửa tay sẽ bị thay.");
+      const redo = $("#adRedo", box) || $("#adRoles", box);
+      if (redo) redo.onclick = () => retranslate({ redo_roles: true }, "Để AI đoán lại ai nói câu nào, chốt lại xưng hô, rồi dịch lại và xuất video mới?");
+    }
+    const collectInto = () => {                      // giữ chữ đang gõ khi vẽ lại (thêm nhân vật)
+      const b = collect();
+      sh.address = b.address;
+      if (b.lines) sh.lines = sh.lines.map((l) => ({ ...l, ...(b.lines[l.id] || {}) }));
+    };
+    draw();
   }
 
   // ---------------- chi tiết kỹ thuật: nhật ký chia theo từng bước
