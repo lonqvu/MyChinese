@@ -1282,6 +1282,17 @@ def approve_job(job_id: str):
     return {"ok": True, "where": publish.publish(d, env_values())}
 
 
+@app.post("/api/jobs/{job_id}/publish")
+def republish_job(job_id: str):
+    """Video đã duyệt: lưu lại vào thư mục đăng (vd sau khi đổi khung / thư mục) — không đổi trạng thái duyệt."""
+    d = job_dir(job_id)
+    if not (d / "output.mp4").exists():
+        raise HTTPException(400, "Chưa có video thành phẩm")
+    if read_json(d / "state.json", {}).get("review") != "approved":
+        raise HTTPException(400, "Video chưa được duyệt")
+    return {"ok": True, "where": publish.publish(d, env_values())}
+
+
 @app.get("/api/frame_info")
 def frame_info(path: str = ""):
     """Cài đặt → khung video: kiểm tra ảnh PNG khung, trả chỗ đặt video (vùng trong suốt)."""
