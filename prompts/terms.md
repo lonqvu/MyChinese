@@ -6,6 +6,7 @@
    Chọn theo quan hệ, tuổi, giới tính và văn phong (vd vợ chồng: anh/em; bạn bè trẻ: tao/mày hoặc tớ/cậu; nói với khán giả: mình/các bạn).
    Người nói với khán giả/người xem thì "to" = "khán giả".
 5. terms: tên người, biệt danh, địa danh, tổ chức/sản phẩm, thuật ngữ, từ lóng, danh xưng (师父, 哥, 老板...) — mỗi mục 1 bản dịch tiếng Việt cố định (tên riêng thường để Hán Việt).
+   Tên riêng phiên âm Hán Việt ĐÚNG TỪNG CHỮ, không đoán theo âm Bắc Kinh (vd 土总 = "sếp Thổ", không phải "sếp Tô"; 王总 = "sếp Vương"; 阿宽 = "A Khoan").
 Văn phong của bản dịch: {{style}}
 {{notes}}
 

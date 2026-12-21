@@ -84,8 +84,10 @@ def ai_style(wd: Path | None) -> dict:
     s = styles().get(key) or styles()[DEFAULT_STYLE]
     notes = (st.get("notes") or "").strip()
     src = _read(Path(wd) / "text_source.json") if wd is not None else None
-    if src and json.loads(src).get("meme"):
-        notes = (MEME_NOTE + (" " + notes if notes else "")).strip()
+    info = json.loads(src) if src else {}
+    if info.get("meme") or info.get("source") == "screen":
+        note = MEME_NOTE if info.get("meme") and not info.get("dialogue") else DIALOGUE_NOTE
+        notes = (note + (" " + notes if notes else "")).strip()
     return {"style": st.get("style_text") or s["text"], "notes": notes}
 
 
@@ -93,6 +95,13 @@ MEME_NOTE = ("Đây là video MEME: mỗi dòng là chữ chú thích in trên h
              "Dịch ngắn gọn, đúng chất meme / cách nói trên mạng của người Việt, giữ đúng chỗ gây cười, "
              "câu dịch dài gần bằng câu gốc để vừa chỗ chữ Trung. Chữ rất ngắn (nhãn trên đồ vật, vd 保险) "
              "dịch thành nhãn ngắn (vd \"Bảo hiểm\").")
+
+
+DIALOGUE_NOTE = ("Lời lấy từ phụ đề in trên video: mỗi dòng là 1 dòng phụ đề LỜI THOẠI. 1 câu nói hay bị cắt thành "
+                 "2-3 dòng liền nhau (vd \"全世界\" / \"接待甲方能力下降一万倍\") → luôn đọc dòng trước và dòng sau để "
+                 "hiểu trọn câu rồi mới dịch phần của từng dòng; câu có nhiều vế (parts_zh) là các dòng phụ đề liền nhau "
+                 "của cùng 1 người: dịch trọn ý cả câu rồi chia lại đúng số vế, mỗi vế khớp dòng của nó. Dịch tự nhiên "
+                 "như lời thoại phim, đúng xưng hô theo nhân vật; câu dịch gọn để vừa chỗ chữ Trung.")
 
 
 def sheet_text(sh: dict) -> str:

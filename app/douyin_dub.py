@@ -238,15 +238,20 @@ def step_hardsub(wd: Path, force=False):
     write_json(wd / "hardsub.json", region)
 
 
-def fast_ocr(ocr):
-    """Mặc định RapidOCR phóng ảnh cho cạnh NGẮN ≥ 736px → dải phụ đề rộng bị phóng thành ảnh rất lớn, dò chữ chậm.
-    Đổi thành cạnh DÀI ≤ 960px: nhanh hơn ~9 lần, phụ đề vẫn đọc đúng. Không chỉnh được (bản khác) thì để nguyên."""
+def fast_ocr(ocr, side: int = 960):
+    """Mặc định RapidOCR phóng ảnh cho cạnh NGẮN ≥ 736px → dải phụ đề rộng (1080x200) bị phóng thành ~4000x736,
+    dò chữ rất chậm. Đổi thành cạnh DÀI ≤ `side`: nhanh hơn nhiều lần, phụ đề vẫn đọc đúng.
+    RapidOCR 1.4 tạo lại bước phóng ảnh MỖI lần đọc từ limit_type / limit_side_len của bộ dò → phải đặt ở đó
+    (đặt ở preprocess_op như trước sẽ bị ghi đè)."""
     try:
-        ops = ocr.text_detector.preprocess_op
+        det = getattr(ocr, "text_det", None) or ocr.text_detector     # 1.4: text_det; bản cũ: text_detector
+        if hasattr(det, "limit_type"):
+            det.limit_type, det.limit_side_len = "max", side
+        ops = getattr(det, "preprocess_op", None)
         for o in (ops if isinstance(ops, (list, tuple)) else [ops]):
             if hasattr(o, "limit_type") and hasattr(o, "limit_side_len"):
-                o.limit_type, o.limit_side_len = "max", 960
-        ocr.use_angle_cls = False                  # phụ đề luôn nằm ngang, bỏ bước xoay chữ
+                o.limit_type, o.limit_side_len = "max", side
+        ocr.use_cls = ocr.use_angle_cls = False    # phụ đề luôn nằm ngang, bỏ bước xoay chữ
     except Exception:  # noqa: BLE001
         pass
     return ocr
@@ -564,12 +569,73 @@ def _frame_text(result, y0: int) -> str:
     return "".join("".join(t for _, t in sorted(r)) for _, r in rows)
 
 
+def _line_text(ocr, img, result) -> str:
+    """Như _frame_text, nhưng mỗi hàng chữ được cắt cả hàng (nới ngang ~1 chữ) và đọc lại 1 lần: bộ dò hay cắt
+    chữ cuối (了) thành ô riêng rồi đọc thành "1", hoặc bỏ sót luôn. Đọc lại kém tin cậy / ít chữ hơn thì giữ cũ."""
+    rows = []
+    for box, text, score in (result or []):
+        ys, xs = [p[1] for p in box], [p[0] for p in box]
+        y1, y2 = min(ys), max(ys)
+        hit = next((r for r in rows if abs((y1 + y2) / 2 - (r[0] + r[1]) / 2) < (y2 - y1) * 0.6), None)
+        item = (min(xs), max(xs), y1, y2, text.strip(), float(score))
+        (hit[2].append(item) if hit else rows.append([y1, y2, [item]]))
+    out = []
+    for _, _, items in sorted(rows, key=lambda r: r[0]):
+        items.sort()
+        parts = "".join(t for *_, t, s in items if HAN.search(t) and s > 0.6)
+        if not parts:
+            continue
+        if getattr(ocr, "text_rec", None) is not None:
+            hh = max(i[3] - i[2] for i in items)
+            pad, side = int(hh * 0.15), int(hh * 0.9)        # nới ngang ~1 chữ: chữ cuối bộ dò bỏ sót vẫn được đọc
+            x1, x2 = int(max(min(i[0] for i in items) - side, 0)), int(min(max(i[1] for i in items) + side, img.shape[1]))
+            y1, y2 = int(max(min(i[2] for i in items) - pad, 0)), int(min(max(i[3] for i in items) + pad, img.shape[0]))
+            try:
+                (whole, sc), = ocr.text_rec([img[y1:y2, x1:x2]])[0]
+                if sc > 0.8 and _han_count(whole) >= _han_count(parts) and HAN.search(whole):
+                    whole = "".join(ch for ch in whole if not ch.isspace())
+                    keep = "？！?!…"                     # bỏ ký tự rác ở 2 đầu do nới khung (：, 1, |…)
+                    while whole and not HAN.match(whole[-1]) and whole[-1] not in keep:
+                        whole = whole[:-1]
+                    while whole and not HAN.match(whole[0]):
+                        whole = whole[1:]
+                    parts = whole or parts
+            except Exception:  # noqa: BLE001
+                pass
+        out.append(parts)
+    return "".join(out)
+
+
 def _same_line(a: str, b: str) -> bool:
     """2 lần đọc của cùng 1 dòng chữ (OCR mỗi khung đọc sai lệch vài chữ vẫn tính là một)."""
     import difflib
     if a == b:
         return True
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.7
+
+
+OCR_SKIP_SAME = os.getenv("OCR_SKIP_SAME", "1") != "0"   # khung có nét chữ y hệt khung vừa đọc → không đọc lại
+OCR_RECHECK = 8                                            # dù giống, cứ 8 khung liền (2 giây) đọc lại 1 lần cho chắc
+
+
+def _text_mask(img, fill_bgr=None):
+    """Nét chữ phụ đề trong ảnh dải chữ (thu nhỏ 1/4): điểm gần màu chữ gốc, không biết màu thì điểm rất sáng.
+    So nét chữ chứ không so cả ảnh: nền video phía sau chạy liên tục nhưng chữ đứng yên."""
+    import cv2
+    small = cv2.resize(img, (max(img.shape[1] // 4, 1), max(img.shape[0] // 4, 1)), interpolation=cv2.INTER_AREA)
+    if fill_bgr is not None:
+        return np.abs(small.astype(np.int16) - fill_bgr).max(axis=2) < 40
+    return small.min(axis=2) > 200
+
+
+def _same_mask(a, b) -> bool:
+    """2 khung cùng dòng chữ: phần nét chữ khác nhau < 12% (hoặc cả 2 gần như không có nét chữ)."""
+    if a.shape != b.shape:
+        return False
+    union = np.logical_or(a, b).sum()
+    if union < a.size * 0.002:
+        return True
+    return np.logical_xor(a, b).sum() / union < 0.12
 
 
 def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
@@ -589,36 +655,51 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
     frames = sorted(fdir.glob("*.jpg"))
     ocr = fast_ocr(RapidOCR())
     reads = []                                        # (giây, chữ, (x trái, x phải) của chữ)
+    fill = region.get("fill")
+    fill_bgr = np.array([int(fill[i:i + 2], 16) for i in (4, 2, 0)], np.int16) if fill else None
+    last_mask, last, same_run, skipped = None, ("", None), 0, 0
     for k, f in enumerate(frames):
         progress(0.9 * k / max(len(frames), 1))
         img = cv2.imdecode(np.fromfile(str(f), dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             continue
+        mask = _text_mask(img, fill_bgr)
+        if (OCR_SKIP_SAME and last_mask is not None and same_run < OCR_RECHECK
+                and _same_mask(mask, last_mask)):
+            same_run += 1                            # nét chữ y hệt khung vừa đọc (nền có chạy cũng kệ) → dùng lại
+            skipped += 1
+            reads.append(((k + 0.5) / fps, *last, False))
+            continue
         result, _ = ocr(img)
         xs = [(min(q[0] for q in b), max(q[0] for q in b)) for b, tx, sc in (result or [])
               if HAN.search(tx) and float(sc) > 0.6]
         ext = (min(a for a, _ in xs), max(b for _, b in xs)) if xs else None
-        reads.append(((k + 0.5) / fps, _frame_text(result, 0), ext))   # khung thứ k ứng với giữa khoảng [k, k+1]/fps
+        last, last_mask, same_run = (_line_text(ocr, img, result), ext), mask, 0
+        reads.append(((k + 0.5) / fps, *last, True))   # khung thứ k ứng với giữa khoảng [k, k+1]/fps
     shutil.rmtree(fdir, ignore_errors=True)
+    if skipped:
+        print(f"  Đọc chữ {len(frames) - skipped}/{len(frames)} khung (bỏ {skipped} khung chữ không đổi)", flush=True)
     lines, cur, miss = [], None, 0
-    for t, text, ext in reads:
+    for t, text, ext, fresh in reads:
         if text and cur and _same_line(text, cur["votes"][-1]):
             cur["votes"].append(text)
             cur["xs"] += [ext] if ext else []
             cur["last"], miss = t, 0
+            cur["fresh"] += fresh
             continue
         if not text and cur and miss < 1:            # 1 khung đọc trượt giữa chừng → chưa coi là chữ đã tắt
             miss += 1
             continue
         if cur:
             lines.append(cur)
-        cur, miss = ({"first": t, "last": t, "votes": [text], "xs": [ext] if ext else []} if text else None), 0
+        cur, miss = ({"first": t, "last": t, "votes": [text], "xs": [ext] if ext else [], "fresh": int(fresh)}
+                     if text else None), 0
     if cur:
         lines.append(cur)
     out, half = [], 0.5 / fps
     for c in lines:
         zh = Counter(c["votes"]).most_common(1)[0][0]
-        if len(c["votes"]) < 2 and _han_count(zh) < 2:     # lóe 1 khung, 1 chữ → nhiễu
+        if (len(c["votes"]) < 2 or c["fresh"] < 2) and _han_count(zh) < 2:   # lóe 1 lần đọc, 1 chữ → nhiễu
             continue
         st, en = max(c["first"] - half, 0.0), c["last"] + half
         if out and out[-1]["zh"] == zh and st - out[-1]["end"] < 0.6:   # cùng câu bị ngắt quãng ngắn
@@ -629,6 +710,34 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
             xs = np.array(c["xs"], dtype=float)
             line["x1"], line["x2"] = int(np.percentile(xs[:, 0], 20)), int(np.percentile(xs[:, 1], 80))
         out.append(line)
+    return out
+
+
+SCREEN_GROUP = int(os.getenv("SCREEN_GROUP") or "3")   # ghép tối đa ngần này dòng phụ đề liền nhau thành 1 câu (1 = tắt)
+
+
+def group_screen_lines(segs: list, max_lines: int | None = None, gap: float = 0.45, max_sec: float = 9.0) -> list:
+    """1 câu thoại hay bị cắt thành 2-3 dòng phụ đề (接待甲方能力 / 下降一万倍): dịch rời từng dòng thì sai nghĩa.
+    Gộp các dòng liền nhau (cách ≤ `gap` giây, CÙNG GIỌNG — không biết giọng thì không gộp, kẻo gộp lời 2 người) thành 1 câu nhiều vế: AI dịch trọn câu rồi
+    chia lại đúng số vế, mỗi vế vẫn hiện đúng thời gian dòng chữ gốc. Dòng in đúng chỗ (meme) / nhãn chữ thì để riêng."""
+    max_lines = SCREEN_GROUP if max_lines is None else max_lines
+    if max_lines <= 1:
+        return segs
+    out = []
+    for s in segs:
+        prev = out[-1] if out else None
+        ok = (prev is not None and not (s.get("box") or s.get("overlay_text") or prev.get("box") or prev.get("overlay_text"))
+              and s["start"] - prev["end"] <= gap and len(prev["clauses"]) < max_lines
+              and s["end"] - prev["start"] <= max_sec
+              and s.get("vspk") is not None and s.get("vspk") == prev.get("vspk"))   # không biết giọng: không ghép
+        if ok:
+            prev["clauses"] = prev["clauses"] + s["clauses"]
+            prev["end"] = s["end"]
+            prev["zh"] = prev["zh"] + "，" + s["zh"]
+        else:
+            out.append(dict(s))
+    for i, s in enumerate(out):
+        s["id"] = i
     return out
 
 
@@ -784,12 +893,24 @@ def step_screen(wd: Path, force=False):
                 s.update({k: line[k] for k in ("box", "track", "fill", "outline") if k in line})
                 if _han_count(line["zh"]) <= 4:   # chữ nhỏ trên đồ vật ("保险" trên tờ giấy): chỉ in, không đọc
                     s["overlay_text"] = True
+    n0 = len(segs)
+    segs = group_screen_lines(segs)
+    if len(segs) < n0:
+        print(f"  Ghép {n0} dòng phụ đề thành {len(segs)} câu (dòng liền nhau cùng giọng dịch chung cho trọn ý, "
+              "mỗi dòng vẫn hiện đúng lúc chữ gốc)")
     write_json(wd / "segments.zh.json", segs)
     if not (wd / "audio/no_vocals.wav").exists():
         (wd / "audio").mkdir(exist_ok=True)
         sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vn", "-ac", "2", "-ar", SR,
             wd / "audio/no_vocals.wav"])
-    write_json(wd / "text_source.json", {"source": "screen", "lines": len(segs), "hybrid_ocr": True, "meme": MEME})
+    # chọn meme nhưng đa số dòng là phụ đề ở 1 dải cố định → thực ra là phim / tiểu phẩm có thoại:
+    # vẫn chốt nhân vật + xưng hô cho từng câu (need_roles), chỉ giữ cách in chữ của meme
+    dialogue = bool(MEME and len(primary) >= 6 and len(primary) >= 0.6 * n0)
+    if dialogue:
+        print(f"  {len(primary)}/{n0} dòng là phụ đề hội thoại → vẫn chốt nhân vật và xưng hô từng câu"
+              " (video phim có phụ đề nên chọn Chỉ phụ đề, kiểu thường)")
+    write_json(wd / "text_source.json", {"source": "screen", "lines": len(segs), "hybrid_ocr": True, "meme": MEME,
+                                         "dialogue": dialogue})
     _SCREEN[str(wd)] = True
     print(f"  Nguồn lời: chữ trên video ({len(segs)} dòng)")
 
@@ -887,6 +1008,12 @@ def write_ass(path: Path, events: list, W: int, H: int):
 def meme_mode(wd: Path) -> bool:
     p = wd / "text_source.json"
     return MEME or bool(p.exists() and read_json(p).get("meme"))
+
+
+def dialogue_video(wd: Path) -> bool:
+    """Chọn meme nhưng chữ chủ yếu là phụ đề hội thoại (phim ngắn có phụ đề) — xem step_screen."""
+    p = wd / "text_source.json"
+    return bool(p.exists() and read_json(p).get("dialogue"))
 
 
 def _piecewise(pts: list) -> str:
@@ -1729,7 +1856,7 @@ def need_roles(wd: Path, segs: list) -> bool:
     """Có cần AI chốt ai nói câu nào / nói với ai không: video có từ 2 giọng trở lên, hoặc máy không biết giọng
     (dự án cũ chọn "1 người nói"). Video meme (chữ chú thích) và video 1 người nói thì không."""
     segs = [s for s in segs if not s.get("overlay_text")]
-    if len(segs) < 3 or meme_mode(wd):
+    if len(segs) < 3 or (meme_mode(wd) and not dialogue_video(wd)):
         return False
     known = any("vspk" in s for s in segs)
     voices = {voice_of(s) for s in segs if voice_of(s) is not None}
@@ -1741,13 +1868,102 @@ def speakers_unknown(segs: list) -> bool:
     return len(segs) >= 4 and len({s.get("spk", 0) for s in segs}) <= 1 and not any("vspk" in s for s in segs)
 
 
-def ask_roles(wd: Path, segs: list, sheet: dict) -> dict:
+_HV: dict = {}
+
+
+def hv_readings(ch: str) -> list[str]:
+    """Các âm Hán Việt của 1 chữ Hán (app/data/hanviet.json, có cả giản thể)."""
+    if not _HV:
+        p = Path(__file__).parent / "data" / "hanviet.json"
+        _HV.update(read_json(p) if p.exists() else {"_": []})
+    return _HV.get(ch, [])
+
+
+def _plain(w: str) -> str:
+    import unicodedata
+    w = w.lower().replace("đ", "d")
+    return "".join(c for c in unicodedata.normalize("NFD", w) if not unicodedata.combining(c))
+
+
+# cách viết tên quen dùng khác âm trong từ điển (周星驰 → Châu Tinh Trì) — coi là đúng, không sửa
+HV_VARIANTS = {"周": {"châu"}, "邹": {"trâu"}, "刘": {"lưu"}, "吴": {"ngô"}, "姚": {"diêu", "dao"}}
+
+
+def _hv_same(w: str, r: str) -> bool:
+    """Cùng 1 âm, chỉ khác chỗ đặt dấu / i-y (Vỹ = Vĩ, Hoà = Hòa)."""
+    import unicodedata
+    def key(x):
+        x = unicodedata.normalize("NFD", x.lower())
+        marks = "".join(sorted(c for c in x if unicodedata.combining(c)))
+        base = "".join(c for c in x if not unicodedata.combining(c)).replace("y", "i")
+        return base, marks
+    return key(w) == key(r)
+
+
+def fix_hanviet(zh: str, vi: str) -> tuple[str, list]:
+    """Tên riêng AI phiên âm sai Hán Việt (土总 → "sếp Tô") → sửa theo âm thật của chữ (→ "sếp Thổ").
+    Chỉ đụng chữ viết HOA không phải âm của chữ Hán nào trong `zh`, mà rất gần (cùng chữ đầu, giống ≥ 70%) 1 âm
+    của 1 chữ trong `zh` chưa được dùng. Trả (câu đã sửa, [(sai, đúng, chữ Hán)])."""
+    import difflib
+    chars = [c for c in zh if HAN.match(c)]
+    reads = {c: hv_readings(c) for c in chars}
+    allr = [r for c, rs in reads.items() for r in list(rs) + sorted(HV_VARIANTS.get(c, ()))]
+    words = re.findall(r"\w+", vi)
+    used = {w.lower() for w in words}
+    name_like = bool(words) and all(w[:1].isupper() for w in words)   # cả cụm viết hoa = tên ("Vương Nhị Cẩu")
+    fixes = []
+    for i, w in enumerate(words):
+        if not w[:1].isupper() or len(w) > 7 or (i == 0 and not name_like):
+            continue                                 # chữ đầu câu viết hoa ("Thôi được") không phải tên
+        if any(_hv_same(w, r) for r in allr):
+            continue
+        best = None
+        for c, rs in reads.items():
+            for r in rs:
+                if r in used or _plain(r)[:1] != _plain(w)[:1]:
+                    continue
+                sc = difflib.SequenceMatcher(None, _plain(w), _plain(r)).ratio()
+                if sc >= 0.7 and (best is None or sc > best[0]):
+                    best = (sc, r, c)
+        if best:
+            right = best[1][:1].upper() + best[1][1:]
+            vi = re.sub(rf"(?<!\w){re.escape(w)}(?!\w)", right, vi)
+            used.add(best[1])
+            fixes.append((w, right, best[2]))
+    return vi, fixes
+
+
+def fix_name_terms(terms: dict) -> list:
+    """Soát tên riêng trong bảng thuật ngữ theo âm Hán Việt; trả các chỗ đã sửa [(sai, đúng, chữ Hán)]."""
+    out = []
+    for zh, vi in list(terms.items()):
+        if isinstance(vi, str) and HAN.search(zh):
+            new, fx = fix_hanviet(zh, vi)
+            if fx:
+                terms[zh] = new
+                out += fx
+    return out
+
+
+def apply_name_fixes(text: str, fixes: list, zh: str | None = None) -> str:
+    """Thay tên sai bằng tên đúng (cả từ); có `zh` thì chỉ thay khi câu gốc có đúng chữ Hán đó."""
+    for wrong, right, ch in fixes or []:
+        if zh is None or ch in zh:
+            text = re.sub(rf"(?<!\w){re.escape(wrong)}(?!\w)", right, text)
+    return text
+
+
+def ask_roles(wd: Path, segs: list, sheet: dict, terms: dict | None = None) -> dict:
     """AI đọc cả bài → đặt tên nhân vật, đoán ai nói / nói với ai từng câu, xưng hô từng cặp nhân vật.
     Ghi vào sheet: characters, address (theo tên), lines {id: {who, to}}. Hỏng thì giữ sheet cũ."""
     lab = lambda s: "?" if voice_of(s) is None or ("vspk" not in s and speakers_unknown(segs)) \
         else chr(65 + int(voice_of(s)) % 26)   # noqa: E731
     transcript = "\n".join(f"[{s['id']}] (giọng {lab(s)}) {s.get('ocr') or s['zh']}"
                            for s in segs if not s.get("overlay_text"))[:30000]
+    names = [f"{k} = {v}" for k, v in (terms or {}).items() if isinstance(v, str) and HAN.search(k)][:60]
+    if names:                                       # tên nhân vật đặt theo đúng bảng tên riêng (Hán Việt) đã chốt
+        transcript = ("Tên riêng / danh xưng đã chốt, đặt tên nhân vật đúng cách viết này: " + "; ".join(names)
+                      + "\n\n" + transcript)
     try:
         obj = parse_json_object(llm(prompt_store.render("roles", WD, transcript=transcript,
                                                         summary=sheet.get("summary") or "(chưa có)")))
@@ -1770,6 +1986,14 @@ def ask_roles(wd: Path, segs: list, sheet: dict) -> dict:
     if not lines or not chars:
         print("  ! AI không trả được ai nói câu nào — dịch theo xưng hô chung")
         return sheet
+    fx = sheet.get("name_fixes") or []
+    if fx:                                          # AI vẫn viết tên sai kiểu cũ → sửa theo bảng tên đã soát
+        for c in chars:
+            c["name"], c["who"] = apply_name_fixes(c["name"], fx), apply_name_fixes(c["who"], fx)
+        for a in addr:
+            a["from"], a["to"] = apply_name_fixes(a["from"], fx), apply_name_fixes(a["to"], fx)
+        for v in lines.values():
+            v["who"], v["to"] = apply_name_fixes(v["who"], fx), apply_name_fixes(v["to"], fx)
     out = {k: v for k, v in sheet.items() if k not in ("speakers", "address")}
     out.update(characters=chars, address=addr, lines=lines)
     print(f"  AI chốt ai nói câu nào, nói với ai: {len(chars)} nhân vật, {len(addr)} cặp xưng hô, "
@@ -1787,11 +2011,23 @@ def step_terms(wd: Path, user_glossary: dict, force=False):
     if done(wd, "terms.json", force=force):
         return
     terms, sheet = _ask_terms(wd)
+    fixes = fix_name_terms(terms)                     # tên riêng phiên âm sai Hán Việt → sửa theo âm thật của chữ
+    if fixes:
+        print("  sửa tên riêng theo âm Hán Việt: " + ", ".join(f"{a} → {b} ({c})" for a, b, c in fixes))
+        sheet["name_fixes"] = [list(f) for f in fixes]
+        for k in ("summary", "tone"):
+            if isinstance(sheet.get(k), str):
+                sheet[k] = apply_name_fixes(sheet[k], fixes)
+        for sp in sheet.get("speakers") or []:
+            if isinstance(sp, dict):
+                for k, v in sp.items():
+                    if isinstance(v, str):
+                        sp[k] = apply_name_fixes(v, fixes)
     terms.update(user_glossary)                       # glossary bạn tự nhập luôn ưu tiên hơn
     segs = read_json(wd / "segments.zh.json")
     if need_roles(wd, segs):
         attach_ocr(wd, segs)
-        sheet = ask_roles(wd, segs, sheet)
+        sheet = ask_roles(wd, segs, sheet, terms)
         sheet.setdefault("roles_tried", True)
     write_json(wd / "sheet.json", sheet)
     write_json(wd / "terms.json", terms)
@@ -2040,11 +2276,17 @@ def _check_address(segs, final, sheet_obj: dict, sheet: str) -> int:
     """Lớp soát cuối: câu có người nói / người nghe mà xưng hô lệch bộ quy ước → hỏi AI sửa đúng những câu đó."""
     pairs = {(str(a.get("from")), str(a.get("to"))): (a.get("self", ""), a.get("other", ""))
              for a in sheet_obj.get("address") or [] if a.get("self") or a.get("other")}
-    if not pairs:
-        return 0
     items = []
+    for s in segs:                                 # 您 (kính trọng) mà dịch thành "bạn" → sửa, có quy ước hay không
+        parts = final.get(s["id"], [])
+        if "您" in s.get("zh", "") and parts and re.search(r"(?<!\w)[Bb]ạn(?!\w)", " ".join(parts)) \
+                and not re.search(r"(?<!\w)(các|những|mấy|người|cô|cậu) bạn(?!\w)", " ".join(parts), re.I):
+            items.append({"id": s["id"], "who": s.get("who", ""), "to": s.get("to", ""), "xung": "",
+                          "goi": "ngài / anh / chị / ông / bà / quý khách (您 là lời kính trọng, không phải \"bạn\")",
+                          "parts_zh": [c["zh"] for c in seg_clauses(s)], "parts": parts, "nghi": ["bạn"]})
+    seen = {it["id"] for it in items}
     for s in segs:
-        if not s.get("who"):
+        if not s.get("who") or s["id"] in seen or not pairs:
             continue
         sf, ot = pairs.get((s["who"], s.get("to") or "khán giả"), ("", ""))
         parts = final.get(s["id"], [])
@@ -2100,7 +2342,7 @@ def step_translate(wd: Path, review: bool = True, force=False):
     ensure_sheet(wd)
     sh = read_json(wd / "sheet.json") if (wd / "sheet.json").exists() else {}
     if need_roles(wd, segs) and not sh.get("characters") and not sh.get("roles_tried"):
-        sh = ask_roles(wd, segs, sh)               # dự án cũ / bộ quy ước chưa có ai nói câu nào → hỏi thêm 1 lần
+        sh = ask_roles(wd, segs, sh, terms)        # dự án cũ / bộ quy ước chưa có ai nói câu nào → hỏi thêm 1 lần
         sh["roles_tried"] = True
         write_json(wd / "sheet.json", sh)
     for s in segs:                                 # ai nói / nói với ai từng câu → gửi kèm câu cho AI dịch
@@ -2121,6 +2363,11 @@ def step_translate(wd: Path, review: bool = True, force=False):
     n = _fix_lengths(segs, final, cps, sheet)
     if n:
         print(f"  rút gọn thêm {n} câu quá dài")
+    fx = sh.get("name_fixes") or []
+    if fx:                                         # bản dịch vẫn viết tên sai kiểu cũ (vd "Tô") → tên Hán Việt đúng
+        for s in segs:
+            if s["id"] in final:
+                final[s["id"]] = [apply_name_fixes(p, fx, s["zh"]) for p in final[s["id"]]]
     for s in segs:
         d_ = _assemble(dict(s), draft.get(s["id"], []))
         f_ = _assemble(s, final.get(s["id"], []))
