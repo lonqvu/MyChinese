@@ -587,6 +587,7 @@ async function viewProject(main, id) {
       if (j.has_output) a.append(el(`<a class="btn ${j.review === "pending" ? "" : "primary"}" href="/api/jobs/${id}/download">${ICON.down}Tải video</a>`));
       const more = el(`<details class="menu"><summary class="btn">Khác</summary>
         <div class="panel menu-pop">
+          <button class="btn ghost" data-act="rerender">Xuất lại video</button>
           <button class="btn ghost" data-act="restart">Chạy lại từ đầu</button>
           <button class="btn ghost danger" data-act="delete">Xoá dự án</button>
         </div></details>`);
@@ -594,6 +595,14 @@ async function viewProject(main, id) {
       document.addEventListener("click", outside);
       onCleanup(() => document.removeEventListener("click", outside));
       $("[data-act=restart]", more).onclick = () => runMode("restart", "Chạy lại từ đầu? Bản dịch và các chỉnh sửa hiện tại sẽ bị thay.");
+      $("[data-act=rerender]", more).onclick = async () => {
+        if (!confirm("Xuất lại video với cài đặt phụ đề hiện tại (cỡ chữ…)? Bản dịch và giọng đọc giữ nguyên.")) return;
+        try {
+          await api(`/jobs/${id}/run`, { body: { mode: "steps", steps: ["subtitle", "render"] } });
+          window.scrollTo({ top: 0 });
+          await reloadJob();
+        } catch (e) { toast(e.message, true); }
+      };
       $("[data-act=delete]", more).onclick = async () => {
         if (!confirm(`Xoá dự án “${j.name}”? Không khôi phục được.`)) return;
         await api(`/jobs/${id}`, { method: "DELETE" });
@@ -1419,6 +1428,13 @@ async function viewSettings(main) {
             <option value="1" ${s.WATCH_ENABLED !== "0" ? "selected" : ""}>Bật</option>
             <option value="0" ${s.WATCH_ENABLED === "0" ? "selected" : ""}>Tạm tắt</option></select></label></div>
       </section>
+      <section class="panel section"><h2>Phụ đề</h2>
+        <label class="field">Cỡ chữ phụ đề Việt<span class="help">So với chữ Trung gốc trên video. Câu Việt dài gần gấp đôi nên mặc định nhỏ hơn.
+          Đổi xong: mở dự án → <b>Khác</b> → <b>Xuất lại video</b> (không phải dịch lại).</span>
+          <select name="SUB_SCALE">
+          ${[["0.65", "Nhỏ"], ["0.8", "Vừa (mặc định)"], ["0.9", "Hơi to"], ["1.0", "Bằng chữ Trung gốc"]].map(([v, n]) =>
+            `<option value="${v}" ${(s.SUB_SCALE || "0.8") === v || (!["0.65", "0.8", "0.9", "1.0"].includes(s.SUB_SCALE || "0.8") && v === "0.8") ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      </section>
       <section class="panel section" id="pubdir"><h2>Video đã duyệt</h2>
         <p>Bấm <b>Duyệt</b> (trên web hoặc Telegram) là app chép video + tiêu đề, mô tả, hashtag vào thư mục này.
           Muốn lấy trên điện thoại: cài <b>Google Drive cho máy tính</b> (Drive for desktop), đăng nhập, rồi chọn 1 thư mục trong
@@ -1427,6 +1443,13 @@ async function viewSettings(main) {
           <input type="text" name="PUBLISH_DIR" value="${esc(s.PUBLISH_DIR || "")}" placeholder="G:\\My Drive\\Video da duyet"></label>
         <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="pdFind">Tìm Google Drive trên máy</button>
           <button type="button" class="btn" id="pdTest">Kiểm tra thư mục</button><span class="muted" id="pdOut"></span></div>
+        <label class="field">Khung video (ảnh PNG)<span class="help">Khi bấm <b>Duyệt</b>, video được đặt vào chỗ <b>trong suốt</b> của ảnh khung
+          rồi mới chép vào thư mục trên (mất thêm 1-3 phút, chạy nền). Để trống = không khung. Video khác tỷ lệ chỗ trống (vd video ngang
+          trong khung dọc) thì phần dư được lấp bằng chính video làm mờ.</span>
+          <input type="text" name="FRAME_IMAGE" value="${esc(s.FRAME_IMAGE || "")}" placeholder="D:\\MyChinese\\khung.png"></label>
+        <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="frTest">Kiểm tra khung</button>
+          <span class="muted" id="frOut"></span></div>
+        <img id="frImg" alt="" hidden style="max-width:240px;border-radius:8px;margin-top:8px">
       </section>
       <section class="panel section"><h2>Thiết bị</h2>
         <label class="field">Chạy model trên<select name="DEVICE">
@@ -1449,6 +1472,20 @@ async function viewSettings(main) {
     b.textContent = i.type === "password" ? "Hiện" : "Ẩn";
   }));
   const pdIn = $("input[name=PUBLISH_DIR]", f), pdOut = $("#pdOut", f);
+  const frIn = $("input[name=FRAME_IMAGE]", f), frOut = $("#frOut", f), frImg = $("#frImg", f);
+  $("#frTest", f).onclick = async () => {
+    const p = frIn.value.trim().replace(/^"|"$/g, "");
+    frIn.value = p;
+    frImg.hidden = true;
+    if (!p) { frOut.textContent = "Chưa nhập đường dẫn ảnh khung."; return; }
+    try {
+      const r = await api(`/frame_info?path=${encodeURIComponent(p)}`);
+      if (!r.ok) { frOut.textContent = "✖ " + r.error; return; }
+      frOut.textContent = `✓ Khung ${r.W}×${r.H}, chỗ đặt video ${r.w}×${r.h} (ô xám trong ảnh). Nhớ bấm Lưu cài đặt.`;
+      frImg.src = `/api/frame_preview?path=${encodeURIComponent(p)}&t=${Date.now()}`;
+      frImg.hidden = false;
+    } catch (e) { frOut.textContent = "✖ " + e.message; }
+  };
   const pdSay = (t, ok) => { pdOut.textContent = t; pdOut.style.color = ok == null ? "" : ok ? "var(--ok)" : "var(--err)"; };
   $("#pdFind", f).onclick = async () => {
     try {

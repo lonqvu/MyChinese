@@ -133,6 +133,12 @@ App tự làm 3 lớp để xưng hô đúng mà không phải sửa tay:
 Trên web: trang dự án → tab **Xưng hô** — sửa mô tả nhân vật, xưng hô từng cặp (ô trống = AI tự chọn), đổi người nói /
 người nghe từng câu nếu AI đoán sai, rồi **Lưu và dịch lại**. Dự án làm từ bản cũ có nút **AI đoán ai nói câu nào**.
 
+### Khung bao quanh video khi Duyệt
+Cài đặt → **Video đã duyệt** → **Khung video (ảnh PNG)**: dán đường dẫn ảnh PNG có **vùng trong suốt** ở chỗ đặt video
+(vd khung 1080×1920 tự thiết kế), bấm **Kiểm tra khung** để xem app đặt video vào đâu, rồi **Lưu cài đặt**. Từ đó mỗi lần
+bấm **Duyệt**, app ghép video vào khung (chạy nền 1-3 phút) rồi mới để `video.mp4` vào thư mục đăng. Video khác tỷ lệ
+chỗ trống thì phần dư lấp bằng chính video làm mờ. Để trống = không khung (`FRAME_IMAGE` trong `.env`).
+
 ## Phụ đề Trung in cứng
 ### Phụ đề in sẵn: đọc nhanh, dịch đúng
 - **Đọc chữ nhanh**: chỉ đọc lại khi nét chữ trong dải phụ đề đổi (nền video chạy cũng không sao), không phóng to ảnh
