@@ -119,7 +119,25 @@ dub video.mp4 --out job1 --burn-subs --rebuild
 ```
 Sửa `terms.json` sau khi đã dịch thì chạy `--only translate --force` rồi `--rebuild`.
 
+### Xưng hô theo nhân vật
+Trước khi dịch, AI đọc cả bài và chốt **bộ quy ước** (`sheet.json`): ai là ai, xưng hô cố định cho từng cặp người nói.
+App tự làm 3 lớp để xưng hô đúng mà không phải sửa tay:
+1. **Nghe giọng**: luôn tách giọng người nói (`vspk`), kể cả khi chọn *1 người nói* (giọng đọc vẫn 1 người) hoặc
+   lời lấy từ *chữ trên video* (app vẫn nghe tiếng để biết dòng chữ nào của giọng nào, `asr_voices.json`;
+   tắt bằng `SCREEN_VOICES=0` cho nhanh hơn).
+2. **Chốt vai**: video có từ 2 giọng, AI thêm 1 lượt (prompt `roles`) đọc kịch bản kèm nhãn giọng A/B…, đặt tên nhân vật
+   ("Sếp", "Nhân viên"...), chốt **người nói và người nghe của từng câu**, rồi dịch từng câu theo đúng cặp xưng hô đó.
+3. **Soát sau khi dịch**: câu nào dùng đại từ lệch quy ước của cặp who → to (vd nhân viên nói với sếp mà xưng "tao")
+   được gửi AI sửa lại (prompt `fix_address`), chỉ sửa xưng hô, giữ nguyên số đoạn.
+
+Trên web: trang dự án → tab **Xưng hô** — sửa mô tả nhân vật, xưng hô từng cặp (ô trống = AI tự chọn), đổi người nói /
+người nghe từng câu nếu AI đoán sai, rồi **Lưu và dịch lại**. Dự án làm từ bản cũ có nút **AI đoán ai nói câu nào**.
+
 ## Phụ đề Trung in cứng
+**Chỉ phụ đề + video có phụ đề Trung in sẵn**: lời và mốc thời gian lấy theo đúng từng dòng chữ Trung (đọc 4 khung/giây),
+nên chữ Việt hiện / tắt cùng lúc chữ gốc, không sót câu nào máy nghe nhầm hay bỏ qua. Độ dài câu tính theo tốc độ đọc chữ
+(`SUB_READ_CPS`, mặc định 20 ký tự/giây), chỉ rút gọn câu quá dài. Muốn theo giọng nói như cũ: `SUBS_FOLLOW_SCREEN=0`.
+
 Bước `hardsub` tự dò bằng OCR (1 frame/giây). Nếu video có phụ đề Trung in sẵn thì khi `--burn-subs`
 sẽ làm mờ dải đó và đặt phụ đề Việt vào đúng chỗ. Không có thì tự bỏ qua. Kết quả ở `hardsub.json`
 (sửa tay được nếu muốn chỉnh vùng che, hoặc ghi `{}` để tắt).

@@ -764,6 +764,59 @@ def save_segments(job_id: str, edits: dict):
     return {"saved": n}
 
 
+def meme_job(d: Path) -> bool:
+    return bool((read_json(d / "text_source.json", {}) or {}).get("meme")
+                or (read_json(d / "state.json", {}).get("options") or {}).get("video_kind") == "meme")
+
+
+@app.get("/api/jobs/{job_id}/sheet")
+def get_sheet(job_id: str):
+    """Bộ quy ước dịch: nhân vật, xưng hô từng cặp, ai nói câu nào (khi máy không phân biệt được giọng)."""
+    d = job_dir(job_id)
+    sh = read_json(d / "sheet.json", {}) or {}
+    segs = read_json(d / "segments.vi.json") or read_json(d / "segments.zh.json") or []
+    roles = sh.get("lines") or {}
+    lines = [{"id": s["id"], "start": s["start"], "zh": s["zh"], "vi": s.get("vi", ""), "spk": s.get("spk", 0),
+              **({"vspk": s["vspk"]} if "vspk" in s else {}),
+              **(roles.get(str(s["id"])) or {})} for s in segs if not s.get("overlay_text")]
+    voices = {x.get("vspk", x["spk"]) for x in lines}
+    unknown = len(lines) >= 3 and (len(voices) >= 2 or not any("vspk" in x for x in segs)) and not meme_job(d)
+    return {"exists": (d / "sheet.json").exists(), "summary": sh.get("summary", ""), "tone": sh.get("tone", ""),
+            "characters": sh.get("characters") or [], "speakers": sh.get("speakers") or [],
+            "address": sh.get("address") or [], "lines": lines, "roles": bool(roles), "unknown": unknown}
+
+
+@app.put("/api/jobs/{job_id}/sheet")
+def save_sheet(job_id: str, body: dict):
+    """Lưu bộ quy ước đã sửa. redo_roles = để AI đoán lại ai nói câu nào ở lần dịch tới."""
+    d = job_dir(job_id)
+    if active_task(job_id):
+        raise HTTPException(409, "Dự án này đang chạy")
+    f = d / "sheet.json"
+    sh = read_json(f, {}) or {}
+    if body.get("redo_roles"):
+        for k in ("characters", "lines", "roles_tried"):
+            sh.pop(k, None)
+        sh["address"] = []
+    else:
+        if "characters" in body:
+            sh["characters"] = [{"name": str(c.get("name", "")).strip(), "who": str(c.get("who", "")).strip()}
+                                for c in body["characters"] if str(c.get("name", "")).strip()]
+        if "lines" in body:
+            sh["lines"] = {str(k): {"who": str(v.get("who", "")).strip(), "to": str(v.get("to") or "khán giả").strip()}
+                           for k, v in body["lines"].items() if v and str(v.get("who", "")).strip()}
+        if "address" in body:
+            sh["address"] = [{"from": a.get("from"), "to": a.get("to"), "self": str(a.get("self", "")).strip(),
+                              "other": str(a.get("other", "")).strip()} for a in body["address"]]
+        have = {(str(a.get("from")), str(a.get("to"))) for a in sh.get("address", [])}
+        for v in (sh.get("lines") or {}).values():          # cặp mới (đổi người nói) chưa có xưng hô → thêm dòng trống
+            if (v["who"], v["to"]) not in have:
+                sh.setdefault("address", []).append({"from": v["who"], "to": v["to"], "self": "", "other": ""})
+                have.add((v["who"], v["to"]))
+    write_json(f, sh)
+    return {"ok": True}
+
+
 @app.get("/api/jobs/{job_id}/speakers")
 def get_speakers(job_id: str):
     d = job_dir(job_id)

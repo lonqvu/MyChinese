@@ -2,6 +2,8 @@
   "translate":    {"title": "Dịch (lượt 1)", "desc": "Dịch cả bài (video dài thì từng đoạn nối tiếp), theo bộ quy ước xưng hô, chia vế để khớp thời gian.", "vars": ["style", "notes", "sheet", "rules", "van_noi", "terms", "context", "items"], "ai": "chính"},
   "review":       {"title": "Soát bản dịch (lượt 2)", "desc": "Đọc lại toàn bộ kịch bản như hội thoại liền, chỉ sửa câu sai nghĩa, lệch xưng hô, giọng máy, độ dài.", "vars": ["style", "notes", "sheet", "rules", "van_noi", "terms", "context", "items"], "ai": "chính"},
   "terms":        {"title": "Bộ quy ước & tên riêng", "desc": "Đọc toàn bộ lời thoại: tóm tắt, ai là ai, xưng hô từng cặp người nói, tên riêng — để cả bài dịch nhất quán.", "vars": ["style", "notes", "transcript"], "ai": "chính"},
+  "roles":        {"title": "Ai nói câu nào, nói với ai", "desc": "Video có từ 2 giọng trở lên (hoặc máy không biết giọng): AI gán mỗi giọng cho 1 nhân vật, chốt người nghe từng câu và xưng hô từng cặp.", "vars": ["style", "notes", "summary", "transcript"], "ai": "chính"},
+  "fix_address":  {"title": "Soát xưng hô (tự động)", "desc": "Sau khi dịch: câu nào máy thấy xưng hô lệch bộ quy ước (vd nhân viên nói với sếp mà xưng tao) thì hỏi AI sửa đúng câu đó.", "vars": ["sheet", "items"], "ai": "chính"},
   "sync_rewrite": {"title": "Sửa đồng bộ thời gian", "desc": "Viết lại vế đọc quá dài / quá ngắn so với lúc người gốc nói.", "vars": ["style", "sheet", "terms", "items"], "ai": "chính"},
   "repair_counts":{"title": "Sửa số vế", "desc": "Hỏi lại khi AI trả sai số vế của câu.", "vars": ["style", "sheet", "rules", "terms", "items"], "ai": "chính"},
   "shorten":      {"title": "Rút gọn vế quá dài", "desc": "Rút gọn câu dài quá thời gian đọc.", "vars": ["style", "sheet", "items"], "ai": "chính"},
