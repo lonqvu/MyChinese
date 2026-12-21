@@ -134,6 +134,10 @@ Trên web: trang dự án → tab **Xưng hô** — sửa mô tả nhân vật, 
 người nghe từng câu nếu AI đoán sai, rồi **Lưu và dịch lại**. Dự án làm từ bản cũ có nút **AI đoán ai nói câu nào**.
 
 ## Phụ đề Trung in cứng
+**Chỉ phụ đề + video có phụ đề Trung in sẵn**: lời và mốc thời gian lấy theo đúng từng dòng chữ Trung (đọc 4 khung/giây),
+nên chữ Việt hiện / tắt cùng lúc chữ gốc, không sót câu nào máy nghe nhầm hay bỏ qua. Độ dài câu tính theo tốc độ đọc chữ
+(`SUB_READ_CPS`, mặc định 20 ký tự/giây), chỉ rút gọn câu quá dài. Muốn theo giọng nói như cũ: `SUBS_FOLLOW_SCREEN=0`.
+
 Bước `hardsub` tự dò bằng OCR (1 frame/giây). Nếu video có phụ đề Trung in sẵn thì khi `--burn-subs`
 sẽ làm mờ dải đó và đặt phụ đề Việt vào đúng chỗ. Không có thì tự bỏ qua. Kết quả ở `hardsub.json`
 (sửa tay được nếu muốn chỉnh vùng che, hoặc ghi `{}` để tắt).

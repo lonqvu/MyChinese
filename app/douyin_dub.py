@@ -524,6 +524,11 @@ MEME_FPS = float(os.getenv("MEME_FPS") or "4")      # meme: số khung/giây đ�
 SUB_MATCH_STYLE = os.getenv("SUB_MATCH_STYLE", "1") != "0"   # chữ Việt dùng màu chữ / màu viền như chữ Trung gốc
 TEXT_FROM = "auto"         # --text-from: auto | speech (giọng nói) | screen (chữ Trung in trên video)
 SCREEN_FPS = float(os.getenv("SCREEN_FPS", "4"))     # số khung/giây khi đọc chữ để lấy lời (dày → mốc hiện/tắt chuẩn hơn)
+SUBS_ONLY = False          # --subs-only (đặt trong main)
+# Chỉ phụ đề + video có phụ đề Trung in sẵn → lời và mốc hiện/tắt lấy theo đúng từng dòng chữ Trung (không mất ý,
+# chữ Việt hiện lâu đúng bằng chữ gốc). 0 = theo giọng nói như cũ.
+SUBS_FOLLOW_SCREEN = os.getenv("SUBS_FOLLOW_SCREEN", "1") != "0"
+SUB_READ_CPS = float(os.getenv("SUB_READ_CPS") or "20")   # chỉ phụ đề: tốc độ đọc chữ (ký tự/giây) để tính độ dài câu
 _SCREEN: dict = {}
 
 
@@ -722,7 +727,12 @@ def step_screen(wd: Path, force=False):
         write_json(wd / "text_source.json", {"source": "speech", "hybrid_ocr": True})
         print("  Nguồn lời: giọng nói (đã chọn)")
         return
-    if TEXT_FROM == "auto":
+    follow = (TEXT_FROM == "auto" and SUBS_ONLY and SUBS_FOLLOW_SCREEN and not MEME and region
+              and (wd / "hardsub_text.json").exists() and read_json(wd / "hardsub_text.json"))
+    if follow:
+        print("  Chỉ phụ đề + video có phụ đề Trung in sẵn → dịch theo từng dòng chữ Trung, "
+              "chữ Việt hiện / tắt đúng lúc chữ gốc")
+    elif TEXT_FROM == "auto":
         asr_chars = sum(_han_count(s["zh"]) for s in segs)
         ocr = read_json(wd / "hardsub_text.json") if (wd / "hardsub_text.json").exists() else []
         ocr_chars = sum(_han_count(t["zh"]) for t in {t["zh"]: t for t in ocr}.values())
@@ -1968,7 +1978,7 @@ def _fix_lengths(segs, final, cps, sheet) -> int:
         if len(parts) != len(cl):
             continue
         hi = sent_len(cl, cps)[1]
-        if sum(len(p) for p in parts) > hi * 1.2:
+        if sum(len(p) for p in parts) > hi * (1.6 if SUBS_ONLY else 1.2):   # phụ đề: chỉ rút câu quá dài, giữ đủ ý
             bad.append({"id": s["id"], "spk": s["spk"], **({"who": s["who"], "to": s.get("to")} if s.get("who") else {}),
                         "parts_zh": [c["zh"] for c in cl], "parts": parts, "max": hi})
     if not bad:
@@ -2086,7 +2096,7 @@ def step_translate(wd: Path, review: bool = True, force=False):
     if attach_ocr(wd, segs):
         print(f"  dùng phụ đề gốc trên video để đối chiếu ({sum('ocr' in s for s in segs)}/{len(segs)} câu)")
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
-    cps = calibrate_cps(wd)
+    cps = SUB_READ_CPS if SUBS_ONLY else calibrate_cps(wd)   # chỉ phụ đề: độ dài theo tốc độ đọc chữ, không đo giọng
     ensure_sheet(wd)
     sh = read_json(wd / "sheet.json") if (wd / "sheet.json").exists() else {}
     if need_roles(wd, segs) and not sh.get("characters") and not sh.get("roles_tried"):
@@ -3567,8 +3577,9 @@ def main():
     a = p.parse_args()
     if a.ai == "chatgpt":
         os.environ["LLM_PROVIDER"] = "codex"
-    global TTS_ENGINE, DEFAULT_VOICE, SINGLE_SPEAKER, TEXT_FROM, MEME
+    global TTS_ENGINE, DEFAULT_VOICE, SINGLE_SPEAKER, TEXT_FROM, MEME, SUBS_ONLY
     TTS_ENGINE = a.tts
+    SUBS_ONLY = a.subs_only
     MEME = a.meme
     TEXT_FROM = "screen" if MEME else a.text_from
     SINGLE_SPEAKER = a.single_speaker
@@ -3684,7 +3695,9 @@ def main():
         print("ℹ Lấy lời từ chữ Trung trên video: " + ("vẫn nghe giọng để biết ai nói câu nào; bỏ đo ngữ điệu, giọng mẫu"
               if SCREEN_VOICES and not MEME else "bỏ tách giọng, nhận dạng lời nói, đo ngữ điệu, giọng mẫu"), flush=True)
     if a.subs_only:
-        print("ℹ Chế độ chỉ phụ đề: bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm — giữ nguyên tiếng gốc", flush=True)
+        print("ℹ Chế độ chỉ phụ đề: bỏ giọng mẫu, lồng tiếng, khớp thời gian, trộn âm — giữ nguyên tiếng gốc"
+              + ("; có phụ đề Trung in sẵn thì chữ Việt theo đúng từng dòng chữ gốc" if SUBS_FOLLOW_SCREEN and not MEME else ""),
+              flush=True)
     if a.rebuild:
         names = plan(REBUILD)
         timings = run_steps(names, True)

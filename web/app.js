@@ -408,7 +408,7 @@ function openNewSheet({ file, url, preset }) {
     const mode = $("input[name=mode]:checked", sheet).value;
     $("#modeHelp", sheet).textContent = {
       dub: "Bỏ hẳn giọng gốc, chỉ còn giọng Việt và nhạc nền.",
-      subs: "Không lồng tiếng: giữ nguyên tiếng gốc, chỉ in phụ đề tiếng Việt vào video. Nhanh hơn nhiều, không cần GPU cho giọng.",
+      subs: "Không lồng tiếng: giữ nguyên tiếng gốc, chỉ in phụ đề tiếng Việt vào video. Video có sẵn phụ đề Trung thì chữ Việt dịch theo đúng từng dòng đó, hiện / tắt cùng lúc chữ gốc. Nhanh hơn nhiều, không cần GPU cho giọng.",
     }[mode] || "Giữ giọng gốc rất nhỏ phía sau giọng Việt, như phim thuyết minh.";
     $("#volField", sheet).hidden = mode !== "narrate";
     $(".voice-group", sheet).hidden = mode === "subs";
