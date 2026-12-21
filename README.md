@@ -139,6 +139,10 @@ Cài đặt → **Video đã duyệt** → **Khung video (ảnh PNG)**: dán đ�
 bấm **Duyệt**, app ghép video vào khung (chạy nền 1-3 phút) rồi mới để `video.mp4` vào thư mục đăng. Video khác tỷ lệ
 chỗ trống thì phần dư lấp bằng chính video làm mờ. Để trống = không khung (`FRAME_IMAGE` trong `.env`).
 
+Khung có in sẵn **chữ tiêu đề mẫu** phía trên chỗ đặt video: app tự dò chữ đó, xoá đi rồi viết **tiêu đề của từng video**
+vào đúng chỗ (giữ màu từng dòng — vd dòng 1 trắng, dòng 2 vàng — căn giữa, tự co chữ / xuống dòng cho vừa). Chữ phía dưới
+video (vd "TẬP 01") và chữ nhỏ giữ nguyên. Tắt: **Tiêu đề in trên khung** → Giữ nguyên (`FRAME_TITLE=0`).
+
 ## Phụ đề Trung in cứng
 ### Phụ đề in sẵn: đọc nhanh, dịch đúng
 - **Đọc chữ nhanh**: chỉ đọc lại khi nét chữ trong dải phụ đề đổi (nền video chạy cũng không sao), không phóng to ảnh

@@ -1204,7 +1204,7 @@ SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODE
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
                 "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE", "SUB_MATCH_STYLE", "MEME_FPS", "MEME_COLOR",
-                "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS", "PUBLISH_DIR", "FRAME_IMAGE"]
+                "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS", "PUBLISH_DIR", "FRAME_IMAGE", "FRAME_TITLE"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 
 
@@ -1303,12 +1303,17 @@ def frame_info(path: str = ""):
         hole = publish.frame_hole(p)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)}
-    return {"ok": True, **hole}
+    try:
+        n = len(publish.frame_text_lines(p, hole))
+    except Exception:  # noqa: BLE001
+        n = 0
+    return {"ok": True, **hole, "title_lines": n}
 
 
 @app.get("/api/frame_preview")
-def frame_preview(path: str = ""):
-    """Ảnh xem trước: khung + chỗ đặt video (ô xám) — để biết app hiểu đúng khung."""
+def frame_preview(path: str = "", title: str = "1"):
+    """Ảnh xem trước: khung + chỗ đặt video (ô xám) — để biết app hiểu đúng khung. title=1: thay tiêu đề mẫu
+    trên khung bằng 1 tiêu đề ví dụ (như khi Duyệt)."""
     from io import BytesIO
     from PIL import Image, ImageDraw
     from fastapi.responses import Response
@@ -1318,6 +1323,16 @@ def frame_preview(path: str = ""):
         fr = Image.open(p).convert("RGBA").resize((hole["W"], hole["H"]))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, str(e))
+    if title != "0":
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td) / "khung.png"
+                if publish.frame_with_title(p, "Tiêu đề ví dụ của video sẽ nằm ở đây, tự xuống dòng cho vừa", tmp):
+                    fr = Image.open(tmp).convert("RGBA")
+                    fr.load()
+        except Exception:  # noqa: BLE001
+            pass
     bg = Image.new("RGBA", fr.size, (30, 30, 30, 255))
     d = ImageDraw.Draw(bg)
     x, y, w, h = hole["x"], hole["y"], hole["w"], hole["h"]

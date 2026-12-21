@@ -452,11 +452,21 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
                 overlay_found.append(row)
             if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
                 found.append(row)
-    def save_overlays(band: tuple[float, float] | None = None):
+    def save_overlays(band: tuple[float, float] | None = None, line_h: float = 0):
         # Chữ nằm trong dải phụ đề Trung là phụ đề của lời nói, không phải chữ riêng trên hình
         # → bỏ ra, nếu không cùng 1 câu sẽ bị dịch và hiện 2 lần.
         rows = [r for r in overlay_found
                 if not band or not band[0] <= (r[3] + r[5]) / 2 <= band[1]]
+        if line_h:
+            # Chữ nhỏ hơn hẳn phụ đề = chữ có sẵn trong cảnh (bảng biểu treo tường, biển hiệu, màn hình máy tính),
+            # không phải chữ người làm video chèn vào → không dịch (cảnh quay lại là thêm 1 dòng thừa).
+            # Meme: giữ nhãn ngắn trên đồ vật ("保险" trên tờ giấy) vì meme cố ý cho xem.
+            small = [r for r in rows if r[5] - r[3] < line_h * OVERLAY_MIN_H
+                     and not (MEME and _han_count(r[1]) <= 4)]
+            if small:
+                print(f"  Bỏ {len({r[1] for r in small})} chữ nhỏ có sẵn trong cảnh (bảng, biển hiệu…): "
+                      + ", ".join(list(dict.fromkeys(r[1] for r in small))[:4]))
+                rows = [r for r in rows if r not in small]
         write_json(wd / "screen_overlay_text.json", _overlay_events(rows, H, W, fps) if H else [])
 
     if not found:
@@ -490,7 +500,7 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
     pad = int(H * 0.015)
     y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
     y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
-    save_overlays((y1, y2))
+    save_overlays((y1, y2), float(np.median([f[5] - f[3] for f in keep])))
     # chỉ che đúng bề ngang chữ Trung (dòng dài nhất + lề), không kéo dải mờ hết khung hình
     xpad = int(W * 0.04)
     x1 = int(max(np.percentile(b[:, 0], 2) - xpad, 0)) // 2 * 2
@@ -615,6 +625,7 @@ def _same_line(a: str, b: str) -> bool:
 
 
 OCR_SKIP_SAME = os.getenv("OCR_SKIP_SAME", "1") != "0"   # khung có nét chữ y hệt khung vừa đọc → không đọc lại
+OVERLAY_MIN_H = float(os.getenv("OVERLAY_MIN_H") or "0.7")   # chữ trên hình thấp hơn 0.7 × phụ đề = chữ có sẵn trong cảnh → bỏ
 OCR_RECHECK = 8                                            # dù giống, cứ 8 khung liền (2 giây) đọc lại 1 lần cho chắc
 
 
