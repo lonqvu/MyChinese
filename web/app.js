@@ -1443,6 +1443,13 @@ async function viewSettings(main) {
           <input type="text" name="PUBLISH_DIR" value="${esc(s.PUBLISH_DIR || "")}" placeholder="G:\\My Drive\\Video da duyet"></label>
         <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="pdFind">Tìm Google Drive trên máy</button>
           <button type="button" class="btn" id="pdTest">Kiểm tra thư mục</button><span class="muted" id="pdOut"></span></div>
+        <label class="field">Khung video (ảnh PNG)<span class="help">Khi bấm <b>Duyệt</b>, video được đặt vào chỗ <b>trong suốt</b> của ảnh khung
+          rồi mới chép vào thư mục trên (mất thêm 1-3 phút, chạy nền). Để trống = không khung. Video khác tỷ lệ chỗ trống (vd video ngang
+          trong khung dọc) thì phần dư được lấp bằng chính video làm mờ.</span>
+          <input type="text" name="FRAME_IMAGE" value="${esc(s.FRAME_IMAGE || "")}" placeholder="D:\\MyChinese\\khung.png"></label>
+        <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="frTest">Kiểm tra khung</button>
+          <span class="muted" id="frOut"></span></div>
+        <img id="frImg" alt="" hidden style="max-width:240px;border-radius:8px;margin-top:8px">
       </section>
       <section class="panel section"><h2>Thiết bị</h2>
         <label class="field">Chạy model trên<select name="DEVICE">
@@ -1465,6 +1472,20 @@ async function viewSettings(main) {
     b.textContent = i.type === "password" ? "Hiện" : "Ẩn";
   }));
   const pdIn = $("input[name=PUBLISH_DIR]", f), pdOut = $("#pdOut", f);
+  const frIn = $("input[name=FRAME_IMAGE]", f), frOut = $("#frOut", f), frImg = $("#frImg", f);
+  $("#frTest", f).onclick = async () => {
+    const p = frIn.value.trim().replace(/^"|"$/g, "");
+    frIn.value = p;
+    frImg.hidden = true;
+    if (!p) { frOut.textContent = "Chưa nhập đường dẫn ảnh khung."; return; }
+    try {
+      const r = await api(`/frame_info?path=${encodeURIComponent(p)}`);
+      if (!r.ok) { frOut.textContent = "✖ " + r.error; return; }
+      frOut.textContent = `✓ Khung ${r.W}×${r.H}, chỗ đặt video ${r.w}×${r.h} (ô xám trong ảnh). Nhớ bấm Lưu cài đặt.`;
+      frImg.src = `/api/frame_preview?path=${encodeURIComponent(p)}&t=${Date.now()}`;
+      frImg.hidden = false;
+    } catch (e) { frOut.textContent = "✖ " + e.message; }
+  };
   const pdSay = (t, ok) => { pdOut.textContent = t; pdOut.style.color = ok == null ? "" : ok ? "var(--ok)" : "var(--err)"; };
   $("#pdFind", f).onclick = async () => {
     try {
