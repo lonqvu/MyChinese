@@ -360,6 +360,25 @@ def _track(pts: list, W: int, H: int) -> list | None:
              round(a[i, 4] / H, 4)] for i in keep]
 
 
+def _insert_signs(g: dict) -> dict:
+    """Dấu hiệu chữ CHÈN bằng phần mềm (khác chữ có sẵn trong cảnh: biển hiệu, tạp dề, nhãn chai):
+    - still: đứng yên tuyệt đối (hoặc chạy đều theo đường thẳng) — chữ trong cảnh rung theo tay cầm máy / người;
+    - outline: có viền màu khác hẳn màu chữ;
+    - straight: nằm thẳng (chữ trên đồ vật hay nghiêng, méo theo góc máy)."""
+    a = np.array(g["pts"], dtype=float)
+    hgt = float(np.median(a[:, 4] - a[:, 2])) or 1.0
+    cx, cy = (a[:, 1] + a[:, 3]) / 2, (a[:, 2] + a[:, 4]) / 2
+    still = None
+    if len(a) >= 4:      # rung = giật lắc khung này sang khung kế (sai phân bậc 2); chạy mượt có chủ ý ≈ 0
+        # chữ chạy: lấy mẫu 4 khung/giây trên video 25-30 khung → bước nhích lệch nhau chút → cho phép theo tốc độ
+        still = all(float(np.median(np.abs(v[1:-1] - (v[:-2] + v[2:]) / 2)))
+                    < hgt * 0.08 + 0.2 * float(np.median(np.abs(np.diff(v)))) for v in (cx, cy))
+    elif len(a) >= 2:
+        still = bool(max(np.ptp(cx), np.ptp(cy)) < hgt * 0.08)
+    ang = float(np.median(np.abs(g.get("ang") or [0.0])))
+    return {"still": still, "outline_seen": bool(_vote_colors(g["cols"]).get("outline")), "straight": ang < 2.0}
+
+
 def _overlay_events(found: list[tuple], H: int, W: int = 0, fps: float = 1.0) -> list[dict]:
     """Stable centered/top on-screen text events.
     Mỗi dòng kèm vị trí (tỉ lệ khung hình: x1, y1, x2, y2) để chế độ meme in chữ Việt đúng chỗ chữ Trung;
@@ -383,11 +402,13 @@ def _overlay_events(found: list[tuple], H: int, W: int = 0, fps: float = 1.0) ->
             group["box"].append((x1, y1, x2, y2))
             group["pts"].append((t, x1, y1, x2, y2))
             group["cols"].append(row[6] if len(row) > 6 else None)
+            group["ang"].append(row[7] if len(row) > 7 else 0.0)
             if MEME:
                 group["cx"], group["cy"] = cx, cy
         else:
             groups.append({"first": t, "last": t, "cx": cx, "cy": cy, "votes": [text], "box": [(x1, y1, x2, y2)],
-                           "pts": [(t, x1, y1, x2, y2)], "cols": [row[6] if len(row) > 6 else None]})
+                           "pts": [(t, x1, y1, x2, y2)], "cols": [row[6] if len(row) > 6 else None],
+                           "ang": [row[7] if len(row) > 7 else 0.0]})
     from collections import Counter
     lines = []
     half = max(0.5 * step, 0.15)
@@ -401,6 +422,7 @@ def _overlay_events(found: list[tuple], H: int, W: int = 0, fps: float = 1.0) ->
         if end - start < 0.8:
             end = start + 0.8
         line = {"start": round(start, 2), "end": round(end, 2), "zh": text}
+        line.update(_insert_signs(g))
         if W and H:
             b = np.median(np.array(g["box"], dtype=float), axis=0)
             line["box"] = [round(b[0] / W, 4), round(b[1] / H, 4), round(b[2] / W, 4), round(b[3] / H, 4)]
@@ -446,6 +468,8 @@ def _drop_scene_repeats(events: list[dict], strict: bool) -> list[dict]:
     if drop:
         print(f"  Bỏ {len(drop)} chữ có sẵn trong cảnh (hiện đi hiện lại nhiều lần: biển hiệu, nhãn…): "
               + ", ".join(list(drop)[:5]))
+    for e in events:
+        e["once"] = len(groups["".join(HAN.findall(e["zh"]))]) == 1
     return [e for e in events if "".join(HAN.findall(e["zh"])) not in drop]
 
 
@@ -469,8 +493,9 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
             ys, xs = [pt[1] for pt in box], [pt[0] for pt in box]
             x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
             cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            ang = float(np.degrees(np.arctan2(box[1][1] - box[0][1], box[1][0] - box[0][0])))   # độ nghiêng cạnh trên
             row = ((k + 0.5) / fps, text.strip(), x1, y1, x2, y2,
-                   text_colors(img, x1, y1, x2, y2) if SUB_MATCH_STYLE else None)   # màu chữ / viền gốc
+                   text_colors(img, x1, y1, x2, y2) if SUB_MATCH_STYLE else None, ang)   # màu chữ / viền gốc
             if MEME or (abs(cx - W / 2) < W * 0.35 and cy < H * 0.70):   # meme: chữ ở đâu trên hình cũng lấy
                 overlay_found.append(row)
             if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
@@ -537,7 +562,8 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
         x1, x2 = 0, W
     print(f"  Có phụ đề Trung trong {frames_with_text}/{len(frames)} khung, x={x1}..{x2}/{W} y={y1}..{y2}/{H}px")
     line_h = int(np.median([f[5] - f[3] for f in keep]))       # cao 1 dòng chữ Trung → chữ Việt in cùng cỡ
-    out = {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H, "line_h": line_h}
+    out = {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "W": W, "H": H, "line_h": line_h,
+           "dialogue": len(texts) >= 6}               # dải phụ đề lời thoại (≥ 6 câu) → chỉ tin chữ trong dải
     out.update(_vote_colors([f[6] for f in keep]))       # màu chữ / màu viền của phụ đề gốc
     if out.get("fill"):
         print(f"  Kiểu chữ gốc: chữ #{out['fill']}" + (f", viền #{out['outline']}" if out.get("outline") else ""))
@@ -654,6 +680,7 @@ def _same_line(a: str, b: str) -> bool:
 
 
 OCR_SKIP_SAME = os.getenv("OCR_SKIP_SAME", "1") != "0"   # khung có nét chữ y hệt khung vừa đọc → không đọc lại
+SCREEN_EXTRA_TEXT = os.getenv("SCREEN_EXTRA_TEXT", "0") == "1"   # video có phụ đề lời thoại: lấy cả chữ ngoài dải phụ đề
 OVERLAY_MIN_H = float(os.getenv("OVERLAY_MIN_H") or "0.7")   # chữ trên hình thấp hơn 0.7 × phụ đề = chữ có sẵn trong cảnh → bỏ
 OCR_RECHECK = 8                                            # dù giống, cứ 8 khung liền (2 giây) đọc lại 1 lần cho chắc
 
@@ -860,6 +887,65 @@ def _add_missed_lines(segs: list[dict], ocr: list[dict]) -> tuple[int, int]:
     return added, 0
 
 
+def _speech_near(asr: list[dict], start: float, end: float, pad: float = 1.0) -> str:
+    return "".join(s.get("zh", "") for s in asr if s["start"] < end + pad and start - pad < s["end"])
+
+
+def _filter_overlays(wd: Path, overlays: list[dict], region: dict, asr: list[dict]) -> list[dict]:
+    """Chữ NGOÀI dải phụ đề chính: chỉ giữ chữ chắc là chữ chèn / lời thoại.
+    Lớp 1 — video có dải phụ đề lời thoại: mặc định chỉ tin chữ trong dải (SCREEN_EXTRA_TEXT=1 để lấy thêm).
+    Lớp 2 — chữ khớp với tiếng nói lúc đó (±1 giây) là lời thoại in chỗ khác (bong bóng thoại) → giữ.
+    Lớp 3 — còn lại: phải có ≥ 2 dấu hiệu chữ chèn (đứng yên / có viền / nằm thẳng) và không lặp theo cảnh quay."""
+    if not overlays:
+        return overlays
+    ht = wd / "hardsub_text.json"
+    skit = region.get("dialogue", bool(region) and ht.exists() and len(read_json(ht)) >= 6) if region else False
+    kept, cut, spoken = [], [], 0
+    for o in overlays:
+        said = bool(asr) and _han_count(o["zh"]) >= 2 and _fuzzy_in(o["zh"], _speech_near(asr, o["start"], o["end"]), 0.6)
+        if said:
+            spoken += 1
+            kept.append(o)
+            continue
+        if skit and not SCREEN_EXTRA_TEXT:
+            cut.append(o["zh"])
+            continue
+        if "straight" in o:                       # dự án cũ không có dấu hiệu → giữ như trước
+            signs = sum(bool(o.get(k)) for k in ("still", "outline_seen", "straight"))
+            if signs < 2:
+                cut.append(o["zh"])
+                continue
+        kept.append(o)
+    if cut:
+        why = ("video có phụ đề lời thoại → chỉ lấy chữ trong dải phụ đề" if skit and not SCREEN_EXTRA_TEXT
+               else "không giống chữ chèn: rung theo cảnh / không viền / nghiêng")
+        print(f"  Bỏ {len(cut)} chữ ngoài phụ đề ({why}): " + ", ".join(list(dict.fromkeys(cut))[:5]))
+    if spoken:
+        print(f"  Giữ {spoken} chữ ngoài dải vì khớp tiếng nói (lời thoại in chỗ khác)")
+    return kept
+
+
+def _mark_unspoken(segs: list[dict], asr: list[dict], voices: list) -> int:
+    """Dòng phụ đề trong dải mà KHÔNG khớp tiếng nói và lúc đó không ai nói → đánh dấu "Cần xem" (không tự xoá:
+    có thể máy nghe sót). Chỉ làm khi nhận dạng giọng nói ra đủ lời để so."""
+    if sum(_han_count(s.get("zh", "")) for s in asr) < 20:
+        return 0
+    n = 0
+    for sg in segs:
+        if not sg.get("band") or _han_count(sg["zh"]) < 2:
+            continue
+        if _fuzzy_in(sg["zh"], _speech_near(asr, sg["start"], sg["end"], 1.5), 0.5):
+            continue
+        dur = max(sg["end"] - sg["start"], 0.3)
+        said = sum(max(0.0, min(s["end"], sg["end"]) - max(s["start"], sg["start"])) for s in asr)
+        heard = sum(max(0.0, min(b, sg["end"]) - max(a, sg["start"])) for a, b, _ in voices)
+        talking = max(said, heard) >= 0.4 * dur      # có người nói trong phần lớn lúc dòng chữ hiện
+        if not talking:
+            sg["check"] = "Không nghe thấy ai nói câu này — có thể là chữ trên hình, không phải lời thoại"
+            n += 1
+    return n
+
+
 def step_screen(wd: Path, force=False):
     """Use speech when present, supplementing it with independent OCR title cards."""
     print("[3e] Chọn nguồn lời: giọng nói hoặc chữ trên video")
@@ -874,6 +960,8 @@ def step_screen(wd: Path, force=False):
     region = read_json(wd / "hardsub.json") if (wd / "hardsub.json").exists() else {}
     overlays = read_json(wd / "screen_overlay_text.json") if (wd / "screen_overlay_text.json").exists() else []
     segs = read_json(wd / "segments.zh.json") if (wd / "segments.zh.json").exists() else []
+    asr = [s for s in segs if not s.get("from_screen")]          # lời máy nghe được (so với chữ trên hình)
+    overlays = _filter_overlays(wd, overlays, region, asr)
     if TEXT_FROM == "speech":
         write_json(wd / "text_source.json", {"source": "speech", "hybrid_ocr": True})
         print("  Nguồn lời: giọng nói (đã chọn)")
@@ -908,15 +996,20 @@ def step_screen(wd: Path, force=False):
             return
         print(f"  Nhận dạng được ít lời ({asr_chars} ký tự); chuyển sang chữ trên video")
     primary = screen_lines(wd, region) if region else []
+    for line in primary:
+        line["band"] = True
     lines = _merge_screen_lines(primary, overlays)
     if not lines:
         raise RuntimeError("Không có lời Trung hoặc chữ trên video đọc được.")
     write_json(wd / "hardsub_text.json", primary)
     segs = [{"id": i, "start": line["start"], "end": line["end"], "spk": 0,
-             "zh": line["zh"], "from_screen": True,
+             "zh": line["zh"], "from_screen": True, **({"band": True} if line.get("band") else {}),
              "clauses": [whole_clause(line["zh"], line["start"], line["end"])]}
             for i, line in enumerate(lines)]
     voices = read_json(wd / "asr_voices.json") if (wd / "asr_voices.json").exists() else []
+    nck = _mark_unspoken(segs, asr, voices)
+    if nck:
+        print(f"  {nck} dòng phụ đề không khớp tiếng nói và lúc đó không ai nói → đánh dấu Cần xem")
     if voices and not MEME:
         n = 0
         for sg in segs:
