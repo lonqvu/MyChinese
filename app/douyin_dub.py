@@ -369,7 +369,7 @@ def _overlay_events(found: list[tuple], H: int, W: int = 0, fps: float = 1.0) ->
     for row in sorted(found, key=lambda r: r[:6]):
         t, text, x1, y1, x2, y2 = row[:6]
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-        if (cy >= H * 0.70 and not MEME) or _han_count(text) < 2:
+        if (cy >= H * 0.70 and not MEME) or _han_count(text) < (1 if MEME else 2):   # meme: cả chữ 1 ký tự ("我")
             continue
         # meme: chữ có thể chạy → nhận là cùng dòng nếu cùng chữ và chỉ dịch đi một quãng hợp lý mỗi khung
         near = (lambda g: abs(cy - g["cy"]) < H * 0.18 and abs(cx - g["cx"]) < W * 0.25) if MEME else \
@@ -394,6 +394,8 @@ def _overlay_events(found: list[tuple], H: int, W: int = 0, fps: float = 1.0) ->
     for g in groups:
         if len(g["votes"]) < 2 and _han_count(Counter(g["votes"]).most_common(1)[0][0]) < 3:
             continue
+        if _han_count(Counter(g["votes"]).most_common(1)[0][0]) == 1 and len(g["votes"]) < 3:
+            continue                              # chữ 1 ký tự: phải thấy ở ≥ 3 khung liền nhau (không phải đọc nhầm)
         text = Counter(g["votes"]).most_common(1)[0][0]
         start, end = max(g["first"] - half, 0), g["last"] + half
         if end - start < 0.8:
@@ -535,6 +537,7 @@ MISSED_FROM_OCR = os.getenv("MISSED_FROM_OCR", "1") != "0"   # bổ sung câu b�
 MEME = False               # --meme: video meme/chữ — lời lấy từ chữ trên hình, chữ Việt in đè đúng chỗ chữ Trung,
                            # kiểu chữ meme (đậm, màu, viền dày), chữ nhỏ trên đồ vật chỉ in không đọc
 MEME_COLOR = os.getenv("MEME_COLOR", "FFE100").lstrip("#")     # màu chữ meme khi không đo được màu gốc (RRGGBB)
+MEME_COVER = (os.getenv("MEME_COVER") or "box").lower()   # meme: box = ô nền trắng bó sát chữ Trung + chữ Việt đen | blur = làm mờ
 MEME_FPS = float(os.getenv("MEME_FPS") or "4")      # meme: số khung/giây đọc chữ (dày → theo kịp chữ chạy)
 SUB_MATCH_STYLE = os.getenv("SUB_MATCH_STYLE", "1") != "0"   # chữ Việt dùng màu chữ / màu viền như chữ Trung gốc
 TEXT_FROM = "auto"         # --text-from: auto | speech (giọng nói) | screen (chữ Trung in trên video)
@@ -957,9 +960,42 @@ def outline_for(fill: str, outline: str | None) -> str:
 
 
 def color_tags(seg: dict | None) -> str:
+    if MEME_COVER == "box" and seg and seg.get("box"):   # chữ đen, viền trắng (đọc được cả khi tràn ra ngoài ô)
+        return "\\1c&H101010&\\3c&HFFFFFF&"
     if not (SUB_MATCH_STYLE and seg and seg.get("fill")):
         return ""
     return "\\1c%s\\3c%s" % (ass_color(seg["fill"]), ass_color(outline_for(seg["fill"], seg.get("outline"))))
+
+
+_PX_FONT: dict = {}
+
+
+def text_px(text: str, size_px: float) -> float:
+    """Bề ngang (px) libass vẽ `text` với FontSize = size_px (libass co font theo cao chữ ascent+descent, PIL theo em)."""
+    from PIL import ImageFont
+    k = max(int(size_px), 8)
+    if k not in _PX_FONT:
+        try:
+            _PX_FONT[k] = ImageFont.truetype(str(_FONT_FILE), k)
+        except OSError:
+            _PX_FONT[k] = None
+    f = _PX_FONT[k]
+    if f is None:
+        return 0.55 * size_px * len(text)
+    asc, desc = f.getmetrics()
+    return f.getlength(text) * k / max(asc + desc, 1) * 0.84    # 0.84: đo thật trên video libass xuất ra
+
+
+def meme_fs(box: list, W: int, H: int, text: str = "") -> float:
+    """Cỡ chữ (FontSize, hệ toạ độ cao 288) của 1 dòng chữ Việt in vào chỗ chữ Trung `box`."""
+    x1, y1, x2, y2 = box
+    k = H / 288
+    em = float(np.clip((y2 - y1) * H * 0.92, H * 0.022, min(H * 0.075, W * 0.05)))
+    if text:              # chữ Việt dài hơn chữ Trung nhiều → thu nhỏ cho vừa chỗ
+        wide = 1.25 if MEME_COVER == "box" else 1.8      # ô trắng: chữ Việt gọn quanh ô (ô chỉ nới ra chút ít)
+        fit = max((x2 - x1) * W * wide, W * 0.1) / (0.55 * max(len(text), 1))
+        em = max(min(em, fit), H * 0.03)
+    return em * SUB_SCALE / 0.65 / k
 
 
 def box_tags(box: list, W: int, H: int, text: str = "", seg: dict | None = None, pos: str = "") -> str:
@@ -967,13 +1003,10 @@ def box_tags(box: list, W: int, H: int, text: str = "", seg: dict | None = None,
     `pos` (vd "\\move(…)") thay cho vị trí đứng yên. Chỉ dùng trong vi.ass (ffmpeg bỏ thẻ {\\…} trong SRT trừ {\\anN})."""
     x1, y1, x2, y2 = box
     cx, cy = (x1 + x2) / 2 * ass_play_x(W, H), (y1 + y2) / 2 * 288
-    k = H / 288
-    em = float(np.clip((y2 - y1) * H * 0.92, H * 0.022, min(H * 0.075, W * 0.05)))
-    if text:              # chữ Việt dài hơn chữ Trung nhiều → thu nhỏ cho vừa chỗ (rộng tối đa ~1.8 lần chữ Trung)
-        fit = max((x2 - x1) * W * 1.8, W * 0.1) / (0.55 * max(len(text), 1))
-        em = max(min(em, fit), H * 0.03)
-    fs = em * SUB_SCALE / 0.65 / k
+    fs = meme_fs(box, W, H, text)
     where = pos or "\\pos(%.1f,%.1f)" % (cx, cy)
+    if MEME_COVER == "box":       # ô trắng: viền trắng mỏng (chỉ lộ khi chữ tràn ra ngoài ô), không đổ bóng
+        return "{\\an5%s\\fs%.1f\\bord%.1f\\shad0%s}" % (where, fs, max(fs * 0.08, 1), color_tags(seg))
     return "{\\an5%s\\fs%.1f\\bord%.1f\\shad%.1f%s}" % (where, fs, max(fs * (0.14 if MEME else 0.09), 1),
                                                      max(fs * 0.06, 0.6), color_tags(seg))
 
@@ -1124,27 +1157,31 @@ def _meme_boxes(wd: Path, W: int, H: int) -> list[dict]:
     p = wd / "segments.vi.json"
     places: dict = {}
     moving = []
+    vw: dict = {}                                # ô trắng: bề ngang chữ Việt (px) → ô nới ra vừa đủ chứa chữ Việt
     for s in (read_json(p) if p.exists() else []):
         b = s.get("box")
         if not b:
             continue
         span = (max(s["start"] - 0.3, 0), s["end"] + 0.3)
+        tw = text_px(s.get("vi") or "", meme_fs(b, W, H, s.get("vi") or "") * H / 288) if MEME_COVER == "box" else 0
         if s.get("track"):
-            moving.append((s["track"], span))
+            moving.append((s["track"], span, tw))
             continue
         key = (round(b[0], 2), round(b[1], 2), round(b[2], 2), round(b[3], 2))
         places.setdefault(key, []).append(span)
+        vw[key] = max(vw.get(key, 0), tw)
     out = []
     for (x1, y1, x2, y2), spans in places.items():
         pad = (y2 - y1) * H * 0.2
-        x, y = int(x1 * W - pad), int(y1 * H - pad)
-        w, h = int((x2 - x1) * W + 2 * pad), int((y2 - y1) * H + 2 * pad)
+        cw = max((x2 - x1) * W, vw.get((x1, y1, x2, y2), 0) + (y2 - y1) * H * 0.2)
+        x, y = int((x1 + x2) / 2 * W - cw / 2 - pad), int(y1 * H - pad)
+        w, h = int(cw + 2 * pad), int((y2 - y1) * H + 2 * pad)
         x, y = max(x, 0), max(y, 0)
         out.append({"x": x, "y": y, "w": min(w, W - x), "h": min(h, H - y), "line_h": (y2 - y1) * H,
                     "spans": sorted(spans)})
-    for track, span in moving:
-        bw = max((x2 - x1) for _, x1, _, x2, _ in track) * W
+    for track, span, tw in moving:
         bh = max((y2 - y1) for _, _, y1, _, y2 in track) * H
+        bw = max(max((x2 - x1) for _, x1, _, x2, _ in track) * W, tw + bh * 0.2)
         pad = bh * 0.2
         w, h = int(min(bw + 2 * pad, W)), int(min(bh + 2 * pad, H))
         pts = [(t, (x1 + x2) / 2 * W - w / 2, (y1 + y2) / 2 * H - h / 2) for t, x1, y1, x2, y2 in track]
@@ -1173,7 +1210,8 @@ def _simplify(pts: list, tol: float) -> list:
 def _meme_rects(bx: dict, W: int, H: int) -> list[tuple]:
     """1 vùng chữ meme → các ô (x, y, w, h, [(bắt đầu, kết thúc)]) cho mặt nạ làm mờ. Chữ chạy: mỗi quãng giữa 2 mốc
     (đã bớt mốc) là 1 ô phủ hết đường chữ đi trong quãng đó, quãng đi xa thì chia nhỏ để ô không quá to."""
-    m = int(bx["line_h"] * 0.3)                       # lề mờ dần ra ngoài chữ
+    # lề: làm mờ thì mờ dần ra ngoài chữ; ô trắng thì bó sát (vùng chữ đã nới 0.2 × cỡ chữ mỗi bên → còn 0.08)
+    m = int(bx["line_h"] * 0.3) if MEME_COVER != "box" else -int(bx["line_h"] * 0.12)
     w, h = bx["w"] + 2 * m, bx["h"] + 2 * m
 
     def rect(x0, y0, x1, y1, spans):
@@ -1188,8 +1226,9 @@ def _meme_rects(bx: dict, W: int, H: int) -> list[tuple]:
     out = [rect(pts[0][1], pts[0][2], pts[0][1] + w, pts[0][2] + h, [(a0, pts[0][0])]) if a0 < pts[0][0] else None,
            rect(pts[-1][1], pts[-1][2], pts[-1][1] + w, pts[-1][2] + h, [(pts[-1][0], a1)]) if a1 > pts[-1][0] else None]
     for (ta, xa, ya), (tb, xb, yb) in zip(pts, pts[1:]):
-        n = max(1, int(max(abs(xb - xa) / max(w, 1), abs(yb - ya) / max(h, 1)) * 2) + 1)   # mỗi mẩu đi ≤ ½ ô
-        n = min(n, 40)
+        step = 6 if MEME_COVER == "box" else 2    # ô trắng: mẩu ngắn hơn để ô không phình khi chữ chạy
+        n = max(1, int(max(abs(xb - xa) / max(w, 1), abs(yb - ya) / max(h, 1)) * step) + 1)
+        n = min(n, 80)
         for i in range(n):
             f0, f1 = i / n, (i + 1) / n
             px0, py0 = xa + (xb - xa) * f0, ya + (yb - ya) * f0
@@ -1206,6 +1245,11 @@ def _meme_blur(src: str, dst: str, boxes: list[dict], W: int, H: int) -> str:
     rects = [r for bx in boxes for r in _meme_rects(bx, W, H)]
     if not rects:
         return f"[{src}]null[{dst}]"
+    if MEME_COVER == "box":                       # ô nền trắng vừa khít chữ Trung (chữ Việt đen in lên trên)
+        return f"[{src}]" + ",".join(
+            "drawbox=x=%d:y=%d:w=%d:h=%d:color=white:t=fill:enable='%s'"
+            % (x, y, w, h, "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in spans))
+            for x, y, w, h, spans in rects) + f"[{dst}]"
     lh = float(np.median([bx["line_h"] for bx in boxes]))
     rad = max(2, min(int(lh * 0.35), 24))
     sig = max(lh * 0.12, 1.5)
@@ -1221,6 +1265,36 @@ def _meme_blur(src: str, dst: str, boxes: list[dict], W: int, H: int) -> str:
 
 
 SUB_SCALE = float(os.getenv("SUB_SCALE") or "0.8")     # cỡ chữ Việt so với chữ Trung gốc (câu Việt dài gấp ~2 → nhỏ hơn)
+
+
+def _band_white_rects(wd: Path, cy: float, line_h: float, em: float, sx: float, W: int, H: int,
+                      top: bool) -> list[tuple]:
+    """Meme kiểu ô trắng: mỗi dòng chữ Trung của dải chính → 1 ô (x, y, w, h, bắt đầu, kết thúc) bó sát chữ Trung,
+    nới ra vừa đủ nếu câu Việt cùng lúc dài hơn (câu quá dài xuống dòng → ô cao thêm theo hướng chữ tràn)."""
+    p = wd / "hardsub_text.json"
+    lines = [t for t in (read_json(p) if p.exists() else []) if "x1" in t]
+    pv = wd / "segments.vi.json"
+    vis = [v for v in (read_json(pv) if pv.exists() else []) if not v.get("box") and v.get("vi")]
+    out = []
+    pad = line_h * 0.12
+    for t in lines:
+        cn_w = (t["x2"] - t["x1"]) * sx
+        cx = (t["x1"] + t["x2"]) / 2 * sx
+        vi = [v["vi"] for v in vis if v["start"] < t["end"] and t["start"] < v["end"]]
+        tw = max((text_px(v, em / 0.65) for v in vi), default=0)
+        n = max(1, int(np.ceil(tw / (W - 24 * H / 288)))) if tw else 1   # libass xuống dòng khi quá bề ngang trừ lề 12+12
+        bw = min(max(cn_w, tw / n) + 2 * pad, W)
+        bh = max(line_h, em * 1.15) + 2 * pad
+        x0 = min(max(cx - bw / 2, 0), W - bw)
+        y0 = cy - bh / 2
+        bh += em * 0.3                             # chữ Việt (đáy ở cy + 0.62 em) lệch xuống → ô dài xuống chút
+        if n > 1:                                  # xuống dòng: an8 (nửa trên) tràn xuống, còn lại tràn lên
+            extra = (n - 1) * em * 1.25
+            y0 = y0 if top else y0 - extra
+            bh += extra
+        y0 = max(y0, 0)
+        out.append((int(x0), int(y0), int(bw), int(min(bh, H - y0)), max(t["start"] - 0.1, 0), t["end"] + 0.1))
+    return out
 
 
 def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
@@ -1266,8 +1340,16 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
         fill, out = r["fill"], outline_for(r["fill"], r.get("outline"))
         style = re.sub(r"(PrimaryColour|OutlineColour)=[^,]*,?", "", style).rstrip(",")
         style += f",PrimaryColour=&H00{fill[4:6]}{fill[2:4]}{fill[0:2]},OutlineColour=&H00{out[4:6]}{out[2:4]}{out[0:2]}"
-    chain = [_blur_box("in" if i == 0 else f"v{i}", f"v{i + 1}", b["x"], y, b["w"], h, line_h, W, H, b["spans"])
-             for i, b in enumerate(_band_boxes(wd, x, y, w, h, sx, W))]
+    if meme and MEME_COVER == "box":              # meme: ô trắng vừa khít từng dòng chữ Trung, chữ Việt đen viền trắng mảnh
+        style = re.sub(r"(PrimaryColour|OutlineColour|Outline|Shadow)=[^,]*,?", "", style).rstrip(",")
+        style += f",PrimaryColour=&H00101010,OutlineColour=&H00FFFFFF,Outline={max(size * 0.08, 1):.1f},Shadow=0"
+        rects = _band_white_rects(wd, cy, line_h, em, sx, W, H, cy < H * 0.45)
+        chain = ["[in]" + ",".join(
+            "drawbox=x=%d:y=%d:w=%d:h=%d:color=white:t=fill:enable='between(t,%.2f,%.2f)'" % r for r in rects)
+            + "[v1]"] if rects else []
+    else:
+        chain = [_blur_box("in" if i == 0 else f"v{i}", f"v{i + 1}", b["x"], y, b["w"], h, line_h, W, H, b["spans"])
+                 for i, b in enumerate(_band_boxes(wd, x, y, w, h, sx, W))]
     if boxes:                                     # chữ meme ở chỗ khác trên hình: làm mờ tất cả trong 1 lượt
         chain.append(_meme_blur(f"v{len(chain)}", f"v{len(chain) + 1}", boxes, W, H))
     return ";".join(chain) + f";[v{len(chain)}]format=yuv420p,subtitles=vi.srt:force_style='{style}'[out]"

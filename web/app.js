@@ -1443,6 +1443,11 @@ async function viewSettings(main) {
           <select name="SUB_SCALE">
           ${[["0.65", "Nhỏ"], ["0.8", "Vừa (mặc định)"], ["0.9", "Hơi to"], ["1.0", "Bằng chữ Trung gốc"]].map(([v, n]) =>
             `<option value="${v}" ${(s.SUB_SCALE || "0.8") === v || (!["0.65", "0.8", "0.9", "1.0"].includes(s.SUB_SCALE || "0.8") && v === "0.8") ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+        <label class="field">Che chữ Trung trong video meme<span class="help">Ô trắng: nền trắng bó sát chữ Trung, chữ Việt đen (dễ đọc,
+          gọn). Làm mờ: kiểu cũ. Đổi xong: <b>Khác</b> → <b>Xuất lại video</b>.</span>
+          <select name="MEME_COVER">
+            <option value="box" ${(s.MEME_COVER || "box") !== "blur" ? "selected" : ""}>Ô trắng, chữ đen (mặc định)</option>
+            <option value="blur" ${s.MEME_COVER === "blur" ? "selected" : ""}>Làm mờ, chữ màu như gốc</option></select></label>
       </section>
       <section class="panel section" id="pubdir"><h2>Video đã duyệt</h2>
         <p>Bấm <b>Duyệt</b> (trên web hoặc Telegram) là app chép video + tiêu đề, mô tả, hashtag vào thư mục này.
