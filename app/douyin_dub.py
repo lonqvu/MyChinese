@@ -1150,7 +1150,74 @@ def _meme_boxes(wd: Path, W: int, H: int) -> list[dict]:
         pts = [(t, (x1 + x2) / 2 * W - w / 2, (y1 + y2) / 2 * H - h / 2) for t, x1, y1, x2, y2 in track]
         out.append({"x": int(pts[0][1]), "y": int(pts[0][2]), "w": w, "h": h, "line_h": bh, "spans": [span],
                     "track": pts})
-    return out[:40]                               # quá nhiều vùng → ffmpeg chậm
+    return out                                    # làm mờ chung 1 lượt (_meme_blur) → nhiều vùng vẫn nhanh
+
+
+def _simplify(pts: list, tol: float) -> list:
+    """Bớt mốc của quỹ đạo chữ chạy (Douglas-Peucker trên x, y): giữ mốc ở chỗ đổi hướng, bỏ mốc nằm trên đường thẳng."""
+    if len(pts) <= 2:
+        return list(pts)
+    (t0, x0, y0), (t1, x1, y1) = pts[0], pts[-1]
+    best, k = -1.0, 0
+    for i in range(1, len(pts) - 1):
+        t, x, y = pts[i]
+        f = (t - t0) / max(t1 - t0, 1e-6)
+        dev = max(abs(x - (x0 + (x1 - x0) * f)), abs(y - (y0 + (y1 - y0) * f)))
+        if dev > best:
+            best, k = dev, i
+    if best <= tol:
+        return [pts[0], pts[-1]]
+    return _simplify(pts[:k + 1], tol)[:-1] + _simplify(pts[k:], tol)
+
+
+def _meme_rects(bx: dict, W: int, H: int) -> list[tuple]:
+    """1 vùng chữ meme → các ô (x, y, w, h, [(bắt đầu, kết thúc)]) cho mặt nạ làm mờ. Chữ chạy: mỗi quãng giữa 2 mốc
+    (đã bớt mốc) là 1 ô phủ hết đường chữ đi trong quãng đó, quãng đi xa thì chia nhỏ để ô không quá to."""
+    m = int(bx["line_h"] * 0.3)                       # lề mờ dần ra ngoài chữ
+    w, h = bx["w"] + 2 * m, bx["h"] + 2 * m
+
+    def rect(x0, y0, x1, y1, spans):
+        x0, y0 = max(int(x0), 0), max(int(y0), 0)
+        x1, y1 = min(int(x1), W), min(int(y1), H)
+        return (x0, y0, x1 - x0, y1 - y0, spans) if x1 - x0 > 4 and y1 - y0 > 4 else None
+
+    if not bx.get("track"):
+        return [r for r in [rect(bx["x"] - m, bx["y"] - m, bx["x"] - m + w, bx["y"] - m + h, bx["spans"])] if r]
+    a0, a1 = bx["spans"][0]
+    pts = _simplify([(t, x - m, y - m) for t, x, y in bx["track"]], max(bx["line_h"] * 0.15, 3))
+    out = [rect(pts[0][1], pts[0][2], pts[0][1] + w, pts[0][2] + h, [(a0, pts[0][0])]) if a0 < pts[0][0] else None,
+           rect(pts[-1][1], pts[-1][2], pts[-1][1] + w, pts[-1][2] + h, [(pts[-1][0], a1)]) if a1 > pts[-1][0] else None]
+    for (ta, xa, ya), (tb, xb, yb) in zip(pts, pts[1:]):
+        n = max(1, int(max(abs(xb - xa) / max(w, 1), abs(yb - ya) / max(h, 1)) * 2) + 1)   # mỗi mẩu đi ≤ ½ ô
+        n = min(n, 40)
+        for i in range(n):
+            f0, f1 = i / n, (i + 1) / n
+            px0, py0 = xa + (xb - xa) * f0, ya + (yb - ya) * f0
+            px1, py1 = xa + (xb - xa) * f1, ya + (yb - ya) * f1
+            out.append(rect(min(px0, px1), min(py0, py1), max(px0, px1) + w, max(py0, py1) + h,
+                            [(ta + (tb - ta) * f0 - 0.04, ta + (tb - ta) * f1 + 0.04)]))
+    return [r for r in out if r]
+
+
+def _meme_blur(src: str, dst: str, boxes: list[dict], W: int, H: int) -> str:
+    """Làm mờ TẤT CẢ chỗ chữ meme trong 1 lượt: 1 bản mờ cả khung + 1 mặt nạ (ô trắng ở chỗ chữ, chỉ bật lúc chữ hiện,
+    nhoè mép) → phủ 1 lần. Trước đây mỗi chỗ chữ là 1 chuỗi lọc riêng chạy suốt video: 40 chỗ = chậm gấp ~40 lần,
+    chữ chạy lâu còn làm biểu thức vị trí quá sâu, ffmpeg không đọc nổi."""
+    rects = [r for bx in boxes for r in _meme_rects(bx, W, H)]
+    if not rects:
+        return f"[{src}]null[{dst}]"
+    lh = float(np.median([bx["line_h"] for bx in boxes]))
+    rad = max(2, min(int(lh * 0.35), 24))
+    sig = max(lh * 0.12, 1.5)
+    draws = []
+    for x, y, w, h, spans in rects:
+        en = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in spans)
+        draws.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=white:t=fill:enable='{en}'")
+    return (f"[{src}]split[{dst}a][{dst}b];[{dst}b]split[{dst}c][{dst}k0];"
+            f"[{dst}c]boxblur={rad}:2,eq=brightness=-0.06,format=yuva420p[{dst}bl];"
+            f"[{dst}k0]format=yuv420p,lutyuv=y=0:u=128:v=128," + ",".join(draws)
+            + f",format=gray,gblur=sigma={sig:.1f}[{dst}k];"
+            f"[{dst}bl][{dst}k]alphamerge[{dst}m];[{dst}a][{dst}m]overlay=0:0:format=auto[{dst}]")
 
 
 SUB_SCALE = float(os.getenv("SUB_SCALE") or "0.8")     # cỡ chữ Việt so với chữ Trung gốc (câu Việt dài gấp ~2 → nhỏ hơn)
@@ -1173,9 +1240,7 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
             style = re.sub(r"Outline=[^,]*", "Outline=2.2", style)
         if not boxes:
             return f"subtitles=vi.srt:force_style='{style}'"
-        parts = [_blur_box("in" if i == 0 else f"v{i}", f"v{i + 1}", bx["x"], bx["y"], bx["w"], bx["h"],
-                           bx["line_h"], W, H, bx["spans"], bx.get("track")) for i, bx in enumerate(boxes)]
-        return ";".join(parts) + f";[v{len(boxes)}]subtitles=vi.srt:force_style='{style}'[out]"
+        return _meme_blur("in", "v1", boxes, W, H) + f";[v1]subtitles=vi.srt:force_style='{style}'[out]"
     x, y, w, h = r["x"], r["y"], r["w"], r["h"]
     H = H or r["H"]
     W = W or r.get("W") or int(H * 9 / 16)
@@ -1203,9 +1268,8 @@ def cover_filter(wd: Path, style: str, W: int = 0, H: int = 0) -> str:
         style += f",PrimaryColour=&H00{fill[4:6]}{fill[2:4]}{fill[0:2]},OutlineColour=&H00{out[4:6]}{out[2:4]}{out[0:2]}"
     chain = [_blur_box("in" if i == 0 else f"v{i}", f"v{i + 1}", b["x"], y, b["w"], h, line_h, W, H, b["spans"])
              for i, b in enumerate(_band_boxes(wd, x, y, w, h, sx, W))]
-    for i, bx in enumerate(boxes, len(chain)):
-        chain.append(_blur_box(f"v{i}", f"v{i + 1}", bx["x"], bx["y"], bx["w"], bx["h"], bx["line_h"], W, H,
-                               bx["spans"], bx.get("track")))
+    if boxes:                                     # chữ meme ở chỗ khác trên hình: làm mờ tất cả trong 1 lượt
+        chain.append(_meme_blur(f"v{len(chain)}", f"v{len(chain) + 1}", boxes, W, H))
     return ";".join(chain) + f";[v{len(chain)}]format=yuv420p,subtitles=vi.srt:force_style='{style}'[out]"
 
 
