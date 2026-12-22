@@ -735,7 +735,9 @@ def get_segments(job_id: str):
             sts = [p.get("status") or ("ok" if p.get("fill", 1) >= 0.7 and p.get("overflow", 0) <= 0.2 else "review")
                    for p in parts]
             status = "ok" if all(x == "ok" for x in sts) else "review"
-        out.append({"id": s["id"], "start": s["start"], "end": s["end"], "spk": s.get("spk", 0),
+        if s.get("check"):                         # phụ đề không khớp tiếng nói → cần bạn xem
+            status = "review"
+        out.append({"check": s.get("check", ""), "id": s["id"], "start": s["start"], "end": s["end"], "spk": s.get("spk", 0),
                     "speaker": names.get(str(s.get("spk", 0)), ""), "zh": s["zh"], "vi": s.get("vi", ""),
                     "draft": s.get("vi_draft", ""), "sync": status,
                     "parts": [{"start": p["start"], "target": p.get("target"), "speech": p.get("speech"),
@@ -1203,7 +1205,7 @@ def install_addon(name: str, body: dict | None = None):
 SETTING_KEYS = ["LLM_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_MODEL", "OLLAMA_MODEL",
                 "ELEVENLABS_API_KEY", "DEVICE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                 "TELEGRAM_SEND_VIDEO", "TELEGRAM_PROXY", "TELEGRAM_ENABLED", "TELEGRAM_COMMANDS",
-                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE", "SUB_MATCH_STYLE", "MEME_FPS", "MEME_COLOR", "MEME_COVER",
+                "LLM_LIGHT_PROVIDER", "CODEX_MODEL", "PUBLISH_TARGETS", "TTS_AUTO_VC", "SEEDVC_STEPS", "SEEDVC_FP16", "SEEDVC_REF_SEC", "SEEDVC_BATCH", "LLM_PARALLEL", "LLM_FAST_MODEL", "EDGE_RETRY_WAITS", "EDGE_MAX_PARALLEL", "EDGE_MIN_GAP", "TTS_WORKERS", "TRANSLATE_WHOLE", "TRANSLATE_CHUNK", "SCREEN_FPS", "TELEGRAM_PREVIEW_SEC", "LLM_FALLBACK", "MISSED_FROM_OCR", "SUB_DASH", "SUB_SCALE", "SUB_MATCH_STYLE", "MEME_FPS", "MEME_COLOR", "MEME_COVER", "SCREEN_EXTRA_TEXT",
                 "WATCH_ENABLED", "WATCH_HOURS", "WATCH_MAX_NEW", "WATCH_HEADLESS", "PUBLISH_DIR", "FRAME_IMAGE", "FRAME_TITLE"]
 SECRET = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN"}
 

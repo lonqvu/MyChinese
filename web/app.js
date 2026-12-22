@@ -723,6 +723,7 @@ async function viewProject(main, id) {
   }
 
   function syncInfo(s) {
+    if (s.check) return { label: "Không nghe thấy ai nói", cls: "review", title: s.check };
     if (!s.parts.length) return { label: "", cls: "" };
     if (s.sync === "ok") return { label: "Khớp", cls: "" };
     const over = s.parts.some((p) => (p.overflow || 0) > 0.2);
@@ -764,7 +765,7 @@ async function viewProject(main, id) {
           <div class="t"><button data-seek="${s.start}" aria-label="Phát từ ${fmtTime(s.start)}">${fmtTime(s.start)}</button><span class="who">${esc(who)}</span></div>
           <div class="zh-line" lang="zh">${esc(s.zh)}</div>
           <textarea class="vi-line" rows="1" lang="vi" aria-label="Câu tiếng Việt lúc ${fmtTime(s.start)}">${esc(S.edits[s.id] ?? s.vi)}</textarea>
-          <div class="sync">${lane(s)}<span class="sync-label ${si.cls}">${si.label}</span>
+          <div class="sync">${lane(s)}<span class="sync-label ${si.cls}"${si.title ? ` title="${esc(si.title)}"` : ""}>${si.label}</span>
             ${s.parts.some((p) => p.wav) ? `<button class="play" data-play="${s.id}" aria-label="Nghe giọng Việt câu này">${ICON.play}</button>` : ""}</div>
         </div>`;
       }).join("")}</div>
@@ -1443,6 +1444,11 @@ async function viewSettings(main) {
           <select name="SUB_SCALE">
           ${[["0.65", "Nhỏ"], ["0.8", "Vừa (mặc định)"], ["0.9", "Hơi to"], ["1.0", "Bằng chữ Trung gốc"]].map(([v, n]) =>
             `<option value="${v}" ${(s.SUB_SCALE || "0.8") === v || (!["0.65", "0.8", "0.9", "1.0"].includes(s.SUB_SCALE || "0.8") && v === "0.8") ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+        <label class="field">Chữ ngoài dải phụ đề<span class="help">Video có phụ đề lời thoại: mặc định chỉ dịch chữ trong dải phụ đề
+          (bỏ biển hiệu, nhãn hàng, chữ trên áo…); chữ ngoài dải khớp với tiếng nói vẫn được giữ. Bật nếu video có thêm tiêu đề / chú thích chèn ở chỗ khác.</span>
+          <select name="SCREEN_EXTRA_TEXT">
+            <option value="0" ${s.SCREEN_EXTRA_TEXT !== "1" ? "selected" : ""}>Chỉ lấy phụ đề lời thoại (mặc định)</option>
+            <option value="1" ${s.SCREEN_EXTRA_TEXT === "1" ? "selected" : ""}>Lấy cả chữ chèn ở chỗ khác</option></select></label>
         <label class="field">Che chữ Trung trong video meme<span class="help">Ô trắng: nền trắng bó sát chữ Trung, chữ Việt đen (dễ đọc,
           gọn). Làm mờ: kiểu cũ. Đổi xong: <b>Khác</b> → <b>Xuất lại video</b>.</span>
           <select name="MEME_COVER">
