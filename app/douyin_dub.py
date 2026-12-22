@@ -428,6 +428,27 @@ def _detect_hardsub(wd: Path, cv2, RapidOCR) -> dict:
         shutil.rmtree(fdir, ignore_errors=True)   # 1 ảnh/giây: video dài tốn hàng trăm MB, đọc xong là bỏ
 
 
+def _drop_scene_repeats(events: list[dict], strict: bool) -> list[dict]:
+    """Chữ trên hình biến mất rồi hiện lại nhiều lần (cảnh quay qua lại thấy lại biển hiệu, tủ "可口可乐", nhãn chai)
+    là chữ của cảnh, không phải chữ chèn vào video → bỏ cả. Meme thật: ≥ 3 lần mới bỏ (meme có thể cố ý lặp 1 câu
+    2 lần); phim / video thường: ≥ 2 lần."""
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for e in events:
+        groups["".join(HAN.findall(e["zh"]))].append(e)
+    need = 2 if strict else 3
+    drop = set()
+    for key, es in groups.items():
+        es.sort(key=lambda e: e["start"])
+        apart = 1 + sum(1 for a, b in zip(es, es[1:]) if b["start"] - a["end"] >= 1.0)
+        if key and apart >= need:
+            drop.add(key)
+    if drop:
+        print(f"  Bỏ {len(drop)} chữ có sẵn trong cảnh (hiện đi hiện lại nhiều lần: biển hiệu, nhãn…): "
+              + ", ".join(list(drop)[:5]))
+    return [e for e in events if "".join(HAN.findall(e["zh"])) not in drop]
+
+
 def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 1.0) -> dict:
     if not frames:
         print("  Không trích được khung hình để đọc chữ")
@@ -454,22 +475,27 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
                 overlay_found.append(row)
             if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
                 found.append(row)
-    def save_overlays(band: tuple[float, float] | None = None, line_h: float = 0):
+    def save_overlays(band: tuple[float, float] | None = None, line_h: float = 0, skit: bool = False):
         # Chữ nằm trong dải phụ đề Trung là phụ đề của lời nói, không phải chữ riêng trên hình
         # → bỏ ra, nếu không cùng 1 câu sẽ bị dịch và hiện 2 lần.
         rows = [r for r in overlay_found
                 if not band or not band[0] <= (r[3] + r[5]) / 2 <= band[1]]
+        if skit and MEME:
+            # Chọn meme nhưng video là phim / tiểu phẩm có phụ đề lời thoại: chữ khắp nơi trên hình là biển hiệu,
+            # nhãn chai, tủ lạnh "可口可乐"… của cảnh quay → chỉ lấy chữ chèn kiểu tiêu đề (giữa, nửa trên) như video thường
+            rows = [r for r in rows if abs((r[2] + r[4]) / 2 - W / 2) < W * 0.35 and (r[3] + r[5]) / 2 < H * 0.70]
         if line_h:
             # Chữ nhỏ hơn hẳn phụ đề = chữ có sẵn trong cảnh (bảng biểu treo tường, biển hiệu, màn hình máy tính),
             # không phải chữ người làm video chèn vào → không dịch (cảnh quay lại là thêm 1 dòng thừa).
             # Meme: giữ nhãn ngắn trên đồ vật ("保险" trên tờ giấy) vì meme cố ý cho xem.
             small = [r for r in rows if r[5] - r[3] < line_h * OVERLAY_MIN_H
-                     and not (MEME and _han_count(r[1]) <= 4)]
+                     and not (MEME and not skit and _han_count(r[1]) <= 4)]
             if small:
                 print(f"  Bỏ {len({r[1] for r in small})} chữ nhỏ có sẵn trong cảnh (bảng, biển hiệu…): "
                       + ", ".join(list(dict.fromkeys(r[1] for r in small))[:4]))
                 rows = [r for r in rows if r not in small]
-        write_json(wd / "screen_overlay_text.json", _overlay_events(rows, H, W, fps) if H else [])
+        events = _overlay_events(rows, H, W, fps) if H else []
+        write_json(wd / "screen_overlay_text.json", _drop_scene_repeats(events, strict=skit or not MEME))
 
     if not found:
         save_overlays()
@@ -502,7 +528,7 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
     pad = int(H * 0.015)
     y1 = int(max(np.percentile(b[:, 1], 3) - pad, 0))
     y2 = int(min(np.percentile(b[:, 3], 97) + pad, H))
-    save_overlays((y1, y2), float(np.median([f[5] - f[3] for f in keep])))
+    save_overlays((y1, y2), float(np.median([f[5] - f[3] for f in keep])), skit=len(texts) >= 6)
     # chỉ che đúng bề ngang chữ Trung (dòng dài nhất + lề), không kéo dải mờ hết khung hình
     xpad = int(W * 0.04)
     x1 = int(max(np.percentile(b[:, 0], 2) - xpad, 0)) // 2 * 2
