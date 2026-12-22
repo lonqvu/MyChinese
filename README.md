@@ -170,7 +170,10 @@ Chọn **Video meme / toàn chữ** khi dịch (hoặc gõ `meme` kèm link trê
 (4 khung/giây, `MEME_FPS`), dịch theo kiểu meme, làm mờ chữ Trung và in chữ Việt đè **đúng chỗ**:
 - chữ chạy trên hình → vùng mờ và chữ Việt chạy theo cùng quỹ đạo;
 - chữ nhỏ trên đồ vật (vd 保险 trên tờ giấy) chỉ in, không đọc;
-- mặc định chỉ phụ đề (giữ nhạc gốc), muốn có giọng đọc thì chọn kiểu âm thanh khác.
+- mặc định chỉ phụ đề (giữ nhạc gốc), muốn có giọng đọc thì chọn kiểu âm thanh khác;
+- che chữ Trung bằng **ô nền trắng bó sát** (nới vừa đủ nếu câu Việt dài hơn), chữ Việt **đen**; muốn làm mờ như cũ:
+  Cài đặt → Phụ đề → **Che chữ Trung trong video meme** → Làm mờ (`MEME_COVER=blur`);
+- chữ 1 ký tự (vd 我) cũng được dịch nếu đứng yên trên hình ≥ 3 khung đọc liên tiếp.
 
 Mọi video (meme hay thường): chữ Việt lấy **màu chữ + màu viền của chữ Trung gốc** (vd chữ đen viền vàng → chữ Việt
 đen viền vàng). Tắt bằng `SUB_MATCH_STYLE=0`.
