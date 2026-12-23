@@ -498,7 +498,8 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
                    text_colors(img, x1, y1, x2, y2) if SUB_MATCH_STYLE else None, ang)   # màu chữ / viền gốc
             if MEME or (abs(cx - W / 2) < W * 0.35 and cy < H * 0.70):   # meme: chữ ở đâu trên hình cũng lấy
                 overlay_found.append(row)
-            if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2):
+            vertical = _han_count(text) >= 2 and (x2 - x1) < (y2 - y1) * 0.9     # chữ dọc: biển hiệu, bao bì
+            if abs(cx - W / 2) < W * (0.35 if wide else 0.2) and (wide or y1 >= H // 2) and not vertical:
                 found.append(row)
     def save_overlays(band: tuple[float, float] | None = None, line_h: float = 0, skit: bool = False):
         # Chữ nằm trong dải phụ đề Trung là phụ đề của lời nói, không phải chữ riêng trên hình
@@ -634,7 +635,56 @@ def _frame_text(result, y0: int) -> str:
     return "".join("".join(t for _, t in sorted(r)) for _, r in rows)
 
 
-def _line_text(ocr, img, result) -> str:
+def _keep_subtitle(result, img, line_h: float = 0, fill: str | None = None) -> tuple[list, list]:
+    """Trong dải phụ đề chỉ giữ chữ của PHỤ ĐỀ, bỏ chữ của cảnh lọt vào cùng hàng (biển dọc 育果 / 福酒 trên kệ,
+    nhãn 特价 ở góc): bỏ chữ dọc (ô hẹp hơn cao), chữ cao / thấp lệch hẳn cỡ phụ đề; mỗi hàng lấy ô gần giữa khung
+    nhất (phụ đề luôn căn giữa) rồi chỉ ghép thêm ô sát bên CÙNG MÀU với phụ đề. Trả (giữ, các ô đã bỏ)."""
+    W = img.shape[1]
+    items, drop = [], []
+    for box, text, score in (result or []):
+        if not HAN.search(text) or float(score) <= 0.6:
+            continue
+        xs, ys = [q[0] for q in box], [q[1] for q in box]
+        x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
+        if (_han_count(text) >= 2 and x2 - x1 < (y2 - y1) * 0.9) or \
+                (line_h and not 0.55 * line_h <= y2 - y1 <= 1.6 * line_h):   # chữ dọc / lệch cỡ → chữ của cảnh
+            drop.append((x1, x2, y1, y2))
+            continue
+        items.append((x1, x2, y1, y2, box, text, score))
+    ref = np.array([int(fill[i:i + 2], 16) for i in (0, 2, 4)]) if fill else None
+
+    def same_color(it) -> bool:
+        if ref is None:
+            return True
+        c = text_colors(img, it[0], it[2], it[1], it[3])
+        if not c or not c[0]:
+            return True
+        return int(np.abs(np.array([int(c[0][i:i + 2], 16) for i in (0, 2, 4)]) - ref).sum()) < 150
+
+    rows = []
+    for it in sorted(items, key=lambda i: (i[2] + i[3]) / 2):
+        cy, hh = (it[2] + it[3]) / 2, it[3] - it[2]
+        hit = next((r for r in rows if abs(cy - r[0]) < hh * 0.6), None)
+        (hit[1].append(it) if hit else rows.append([cy, [it]]))
+    out = []
+    for _, row in rows:
+        row.sort()
+        hh = float(np.median([i[3] - i[2] for i in row]))
+        k = min(range(len(row)), key=lambda i: abs((row[i][0] + row[i][1]) / 2 - W / 2))
+        if abs((row[k][0] + row[k][1]) / 2 - W / 2) > W * 0.3:      # không có chữ nào gần giữa → không phải phụ đề
+            drop += [i[:4] for i in row]
+            continue
+        lo = hi = k
+        while lo > 0 and row[lo][0] - row[lo - 1][1] <= hh * 1.5 and same_color(row[lo - 1]):
+            lo -= 1
+        while hi < len(row) - 1 and row[hi + 1][0] - row[hi][1] <= hh * 1.5 and same_color(row[hi + 1]):
+            hi += 1
+        out += [(i[4], i[5], i[6]) for i in row[lo:hi + 1]]
+        drop += [i[:4] for i in row[:lo] + row[hi + 1:]]
+    return out, drop
+
+
+def _line_text(ocr, img, result, avoid: list = ()) -> str:
     """Như _frame_text, nhưng mỗi hàng chữ được cắt cả hàng (nới ngang ~1 chữ) và đọc lại 1 lần: bộ dò hay cắt
     chữ cuối (了) thành ô riêng rồi đọc thành "1", hoặc bỏ sót luôn. Đọc lại kém tin cậy / ít chữ hơn thì giữ cũ."""
     rows = []
@@ -655,6 +705,13 @@ def _line_text(ocr, img, result) -> str:
             pad, side = int(hh * 0.15), int(hh * 0.9)        # nới ngang ~1 chữ: chữ cuối bộ dò bỏ sót vẫn được đọc
             x1, x2 = int(max(min(i[0] for i in items) - side, 0)), int(min(max(i[1] for i in items) + side, img.shape[1]))
             y1, y2 = int(max(min(i[2] for i in items) - pad, 0)), int(min(max(i[3] for i in items) + pad, img.shape[0]))
+            lx, rx = min(i[0] for i in items), max(i[1] for i in items)
+            for ax1, ax2, ay1, ay2 in avoid:              # không nới lấn sang chữ của cảnh đã bỏ (biển hiệu, nhãn)
+                if ay1 < y2 and y1 < ay2:
+                    if ax2 <= lx:
+                        x1 = max(x1, int(ax2) + 1)
+                    elif ax1 >= rx:
+                        x2 = min(x2, int(ax1) - 1)
             try:
                 (whole, sc), = ocr.text_rec([img[y1:y2, x1:x2]])[0]
                 if sc > 0.8 and _han_count(whole) >= _han_count(parts) and HAN.search(whole):
@@ -724,6 +781,7 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
     reads = []                                        # (giây, chữ, (x trái, x phải) của chữ)
     fill = region.get("fill")
     fill_bgr = np.array([int(fill[i:i + 2], 16) for i in (4, 2, 0)], np.int16) if fill else None
+    line_h = float(region.get("line_h") or 0)
     last_mask, last, same_run, skipped = None, ("", None), 0, 0
     for k, f in enumerate(frames):
         progress(0.9 * k / max(len(frames), 1))
@@ -738,10 +796,11 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
             reads.append(((k + 0.5) / fps, *last, False))
             continue
         result, _ = ocr(img)
+        result, avoid = _keep_subtitle(result, img, line_h, fill)   # bỏ biển hiệu / nhãn hàng lọt vào hàng phụ đề
         xs = [(min(q[0] for q in b), max(q[0] for q in b)) for b, tx, sc in (result or [])
               if HAN.search(tx) and float(sc) > 0.6]
         ext = (min(a for a, _ in xs), max(b for _, b in xs)) if xs else None
-        last, last_mask, same_run = (_line_text(ocr, img, result), ext), mask, 0
+        last, last_mask, same_run = (_line_text(ocr, img, result, avoid), ext), mask, 0
         reads.append(((k + 0.5) / fps, *last, True))   # khung thứ k ứng với giữa khoảng [k, k+1]/fps
     shutil.rmtree(fdir, ignore_errors=True)
     if skipped:
