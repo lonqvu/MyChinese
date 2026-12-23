@@ -216,7 +216,7 @@ def step_screen(wd: Path, force=False):
             sg["id"] = i
         n = fix_with_speech(wd, segs, asr)
         if n:
-            print(f"  Sửa {n} dòng chữ Trung đọc sai / bị cụt theo lời nghe được")
+            print(f"  Sửa {n} dòng chữ trên hình đọc sai (khác hẳn nghĩa lời nghe được)")
     voices = read_json(wd / "asr_voices.json") if (wd / "asr_voices.json").exists() else []
     nck = _mark_unspoken(segs, asr, voices)
     if nck:

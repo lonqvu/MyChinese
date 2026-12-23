@@ -20,7 +20,9 @@ def test_merge_one_char_tail():
     assert segs[1]["end"] == 146.5 and segs[1]["clauses"][0]["zh"] == "多少个"
 
 
-def test_fix_with_speech_only_uses_heard_chars(tmp_path, monkeypatch):
+def test_fix_with_speech_screen_first(tmp_path, monkeypatch):
+    """Chữ trên hình là chính: chỉ thay chữ đọc sai (我送入 → 我送人). Không bổ sung câu cụt (phần sau nằm ở dòng
+    phụ đề kế tiếp), không thêm chữ không có trong lời nghe được."""
     segs = [_seg(0, 109.0, 110.0, "生意哪有这么"), _seg(1, 15.25, 16.0, "我送入"), _seg(2, 21.25, 22.5, "我自己就不吃了")]
     asr = [{"start": 108.9, "end": 110.6, "zh": "生意哪有这么好做的"}, {"start": 15.2, "end": 16.1, "zh": "我送人"},
            {"start": 21.2, "end": 22.6, "zh": "我自己就不吃了"}, {"start": 30, "end": 31, "zh": "来来来来来来来来来来"}]
@@ -29,10 +31,10 @@ def test_fix_with_speech_only_uses_heard_chars(tmp_path, monkeypatch):
             {"id": 2, "zh": "我自己就不吃了吧老板", "why": "AI tự thêm chữ không có trong lời nghe được"}]
     seen = {}
     monkeypatch.setattr(clean, "ask_json_array", lambda p: seen.setdefault("prompt", p) and rows)
-    assert clean.fix_with_speech(tmp_path, segs, asr) == 2
-    assert [s["zh"] for s in segs] == ["生意哪有这么好做的", "我送人", "我自己就不吃了"]
-    assert segs[0]["zh_screen"] == "生意哪有这么" and segs[1]["zh_fix"] == "đọc sai 入"
-    assert segs[0]["clauses"][0]["zh"] == "生意哪有这么好做的"
+    assert clean.fix_with_speech(tmp_path, segs, asr) == 1
+    assert [s["zh"] for s in segs] == ["生意哪有这么", "我送人", "我自己就不吃了"]
+    assert segs[1]["zh_screen"] == "我送入" and segs[1]["zh_fix"] == "đọc sai 入"
+    assert segs[1]["clauses"][0]["zh"] == "我送人" and "zh_screen" not in segs[0]
     assert '"heard"' in seen["prompt"]
 
 

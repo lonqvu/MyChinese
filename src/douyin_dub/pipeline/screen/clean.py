@@ -2,8 +2,8 @@
 
 Lớp 1 — sửa chữ đọc thiếu / sai:
   merge_fragments   ghép mẩu 1 chữ tách khỏi câu ngay trước (多少 + 个 → 多少个).
-  fix_with_speech   so từng dòng với lời nghe được cùng lúc, AI sửa chữ đọc sai, bổ sung câu cụt. Chỉ nhận chỗ sửa dùng
-                    chữ CÓ trong lời nghe được → AI không bịa thêm chữ.
+  fix_with_speech   chữ trên hình là CHÍNH, lời nghe được chỉ để so: AI chỉ sửa dòng đọc sai khác hẳn nghĩa lời nghe
+                    được (我送入 → 我送人). Chỉ nhận chỗ thay chữ dùng chữ CÓ trong lời nghe được, không bổ sung câu.
 Lớp 3 — bỏ chữ thừa không phải lời thoại:
   drop_outro        thẻ / logo kênh ở cuối video, sau câu phụ đề cuối cùng.
   drop_repeated     cùng 1 dòng chữ hiện lại ≥ 3 lần mà không lần nào có người nói → logo, watermark.
@@ -61,17 +61,17 @@ def merge_fragments(segs: list[dict]) -> int:
 
 
 def _accept(old: str, new: str, heard: str) -> bool:
-    """Nhận 1 chỗ AI sửa chỉ khi: giữ phần lớn chữ cũ, không dài ra quá nhiều, và mọi chữ MỚI đều có trong lời
-    nghe được (không bịa)."""
+    """Nhận 1 chỗ AI sửa chỉ khi: giữ phần lớn chữ cũ, dài thêm nhiều nhất 1 chữ (chỉ thay chữ đọc sai, không bổ
+    sung / viết lại câu), và mọi chữ MỚI đều có trong lời nghe được (không bịa)."""
     if not new or new == old or not HAN.search(new):
         return False
-    if len(new) > len(old) + 8 or not _similar(old, new, 0.5):
-        return False
+    if len(HAN.findall(new)) > len(HAN.findall(old)) + 1 or not _similar(old, new, 0.5):
+        return False                                     # chữ trên hình là chính: chỉ thay chữ đọc sai, không viết lại
     return all(c in heard for c in HAN.findall(new) if c not in old)
 
 
 def fix_with_speech(wd: Path, segs: list[dict], asr: list[dict]) -> int:
-    """AI sửa chữ đọc sai / câu cụt dựa trên lời nghe được. Dòng đã sửa giữ chữ cũ ở "zh_screen", lý do ở "zh_fix"."""
+    """AI sửa dòng chữ đọc sai khác hẳn nghĩa lời nghe được. Dòng đã sửa giữ chữ cũ ở "zh_screen", lý do ở "zh_fix"."""
     if not ZH_FIX or not enough_speech(asr):
         return 0
     items, heard_by = [], {}

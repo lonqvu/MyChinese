@@ -261,7 +261,7 @@ async function viewProject(main, id) {
         const who = s.speaker || `Người ${s.spk + 1}`;
         return `<div class="line ${S.edits[s.id] !== undefined ? "edited" : ""}" data-id="${s.id}" style="--spk:${spkColor(s.spk)}">
           <div class="t"><button data-seek="${s.start}" aria-label="Phát từ ${fmtTime(s.start)}">${fmtTime(s.start)}</button><span class="who">${esc(who)}</span></div>
-          <div class="zh-line" lang="zh">${esc(s.zh)}${s.zh_screen ? ` <span class="zh-fixed" title="${esc("Máy đã sửa chữ đọc trên hình: " + (s.zh_fix || ""))}">(trên hình: <s>${esc(s.zh_screen)}</s>)</span>` : ""}</div>
+          <div class="zh-line" lang="zh">${s.ocr ? `${esc(s.ocr)} <span class="zh-fixed" title="Phụ đề trên hình là bản chính để dịch; lời máy nghe được chỉ để so">(nghe được: ${esc(s.zh)})</span>` : esc(s.zh)}${s.zh_screen ? ` <span class="zh-fixed" title="${esc("Máy đã sửa chữ đọc trên hình: " + (s.zh_fix || ""))}">(trên hình: <s>${esc(s.zh_screen)}</s>)</span>` : ""}</div>
           <textarea class="vi-line" rows="1" lang="vi" aria-label="Câu tiếng Việt lúc ${fmtTime(s.start)}">${esc(S.edits[s.id] ?? s.vi)}</textarea>
           <div class="sync">${lane(s)}<span class="sync-label ${si.cls}"${si.title ? ` title="${esc(si.title)}"` : ""}>${si.label}</span>
             ${s.parts.some((p) => p.wav) ? `<button class="play" data-play="${s.id}" aria-label="Nghe giọng Việt câu này">${ICON.play}</button>` : ""}</div>
