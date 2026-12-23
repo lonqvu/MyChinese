@@ -64,7 +64,7 @@ STATUS_VI = {"queued": "⏳ chờ chạy", "running": "▶️ đang chạy", "do
 URL_RE = re.compile(r"https?://\S+")
 MAX_DOWNLOAD = 20 * 1024 * 1024
 
-S = None                      # module server (gắn lúc start)
+S = None                      # douyin_dub.web.bot_api (gắn lúc start)
 _listed: list[str] = []       # job id theo thứ tự lần /ds gần nhất
 _keys: dict[str, str] = {}    # khoá ngắn cho nút bấm (callback_data tối đa 64 byte) → job id
 _pick: dict[str, set] = {}    # job id → các bước đang chọn trên bàn phím
@@ -877,7 +877,8 @@ def _loop():
                 say(f"Lỗi khi xử lý lệnh: {esc(type(err).__name__)}: {esc(str(err)[:300])}")
 
 
-def start(server_module):
+def start(server_api):
+    """Bật bot (luồng nền). server_api: douyin_dub.web.bot_api — các hàm máy chủ mà bot dùng."""
     global S
-    S = server_module
+    S = server_api
     threading.Thread(target=_loop, daemon=True, name="telegram-bot").start()

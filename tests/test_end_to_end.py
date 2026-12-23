@@ -62,7 +62,7 @@ def test_web_server_creates_and_runs_job(app_root, app_env, media):
             with urllib.request.urlopen(base + path, timeout=60) as r:
                 return r.read()
 
-        for path in ("/", "/app.js", "/api/jobs", "/api/settings", "/api/prompts", "/api/profiles", "/api/frame_info"):
+        for path in ("/", "/js/main.js", "/api/jobs", "/api/settings", "/api/prompts", "/api/profiles", "/api/frame_info"):
             get(path)
         bnd = uuid.uuid4().hex
         body = (f'--{bnd}\r\nContent-Disposition: form-data; name="options"\r\n\r\n'

@@ -24,7 +24,6 @@ from pathlib import Path as _P
 _sys.path.insert(0, str(_P(__file__).resolve().parent.parent / "src"))   # code app nằm ở src/douyin_dub
 import argparse
 import asyncio
-import json
 import os
 import subprocess
 import time
