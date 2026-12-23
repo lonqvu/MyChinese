@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from douyin_dub.pipeline.config import OCR_SKIP_SAME, SCREEN_FPS, SCREEN_GROUP
-from douyin_dub.pipeline.screen.detect import fast_ocr, text_colors
+from douyin_dub.pipeline.screen.detect import drop_odd_lines, fast_ocr, text_colors
 from douyin_dub.pipeline.util import HAN, han_count, progress, same_line, sh
 
 
@@ -218,7 +218,8 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
             xs = np.array(c["xs"], dtype=float)
             line["x1"], line["x2"] = int(np.percentile(xs[:, 0], 20)), int(np.percentile(xs[:, 1], 80))
         out.append(line)
-    return out
+    return drop_odd_lines(out)
+
 
 
 def group_screen_lines(segs: list, max_lines: int | None = None, gap: float = 0.45, max_sec: float = 9.0) -> list:
