@@ -1,0 +1,11 @@
+# Cấu hình cho công cụ phát triển. Thư viện của app cài theo file khoá trong setup/lock (setup/manager.py),
+# không cài theo file này.
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
+markers = ["slow: chạy cả pipeline / máy chủ (vài chục giây)"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 130
+src = ["src", "tests"]

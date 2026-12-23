@@ -43,10 +43,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-APP = ROOT / "app"
 LOCK = ROOT / "setup" / "lock"
-sys.path.insert(0, str(APP))
-import portable  # noqa: E402  (cache, file tạm, tools/ nằm trong thư mục app — chỉ dùng thư viện chuẩn)
+sys.path.insert(0, str(ROOT / "src"))             # code app: src/douyin_dub
+from douyin_dub import paths  # noqa: E402  (cache, file tạm, tools/ nằm trong thư mục app — chỉ dùng thư viện chuẩn)
 
 IS_WIN = platform.system() == "Windows"
 OS_TAG = "windows" if IS_WIN else "linux"
@@ -112,8 +111,8 @@ def run(cmd, cwd=None, timeout=None, quiet=False) -> tuple[int, str]:
 
 
 def uv_exe() -> str:
-    for c in [portable.TOOLS / "uv" / "uv.exe", portable.TOOLS / "uv" / "bin" / "uv.exe",
-              portable.TOOLS / "uv" / "uv", portable.TOOLS / "uv" / "bin" / "uv"]:
+    for c in [paths.TOOLS / "uv" / "uv.exe", paths.TOOLS / "uv" / "bin" / "uv.exe",
+              paths.TOOLS / "uv" / "uv", paths.TOOLS / "uv" / "bin" / "uv"]:
         if c.exists():
             return str(c)
     found = shutil.which("uv")
@@ -423,7 +422,8 @@ def ensure_vieneu_model(cfg: dict) -> None:
     if not cfg.get("vieneu") or (VIENEU_MODEL_DIR / "snapshots").is_dir():
         return
     say("… Tải giọng đọc VieNeu lần đầu (~600MB, chỉ 1 lần)…")
-    r = subprocess.call([str(PY), "-c", "import portable, voices_lib; voices_lib.vieneu_engine()"], cwd=APP)
+    r = subprocess.call([str(PY), "-c", "from douyin_dub.voice import library; library.vieneu_engine()"],
+                        cwd=ROOT, env=paths.python_env())
     say("✓ VieNeu sẵn sàng" if r == 0 else "! Chưa tải được VieNeu (mạng?) — tạm đọc bằng Edge, lần mở sau tự thử lại")
 
 
@@ -486,7 +486,7 @@ def cmd_check() -> int:
         line("➖", f"LLM {prov}", "kiểm tra trong giao diện: Cài đặt")
     line("✅" if seedvc_installed() else "➖", "Seed-VC", "đã cài + chạy thử OK" if seedvc_installed() else "chưa cài (chỉ cần cho giọng giống người gốc)")
     size = sum(f.stat().st_size for f in CACHE.rglob("*") if f.is_file()) / 2**30 if CACHE.exists() else 0
-    print(f"\nBộ nhớ đệm + model: {CACHE} ({size:.1f} GB) · ổ còn trống {portable.disk_free_gb():.1f} GB")
+    print(f"\nBộ nhớ đệm + model: {CACHE} ({size:.1f} GB) · ổ còn trống {paths.disk_free_gb():.1f} GB")
     print("Sẵn sàng!" if not problems else f"Còn {problems} lỗi (dòng ❌).")
     return 1 if problems else 0
 
@@ -545,10 +545,10 @@ def folder_gb(p: Path) -> float:
 
 
 def cmd_clean() -> None:
-    before = portable.disk_free_gb()
-    say(f"… Dọn file tạm ({portable.TMP})")
-    shutil.rmtree(portable.TMP, ignore_errors=True)
-    portable.TMP.mkdir(parents=True, exist_ok=True)
+    before = paths.disk_free_gb()
+    say(f"… Dọn file tạm ({paths.TMP})")
+    shutil.rmtree(paths.TMP, ignore_errors=True)
+    paths.TMP.mkdir(parents=True, exist_ok=True)
     for d in ["sync-app.txt", "sync-seedvc.txt", "seedvc_test", "seedvc_venv_keep", "pip"]:
         p = CACHE / d
         shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
@@ -561,7 +561,7 @@ def cmd_clean() -> None:
                     ("Model HuggingFace (Seed-VC)", CACHE / "huggingface"), ("Model Ollama", CACHE / "ollama"),
                     ("Môi trường app (.venv)", VENV), ("Seed-VC", SV), ("Dự án đã dịch (jobs)", ROOT / "jobs")]:
         say(f"   {name:<32} {folder_gb(p):6.1f} GB")
-    say(f"✓ Xong. Ổ còn trống {portable.disk_free_gb():.1f} GB (trước: {before:.1f} GB)")
+    say(f"✓ Xong. Ổ còn trống {paths.disk_free_gb():.1f} GB (trước: {before:.1f} GB)")
     say("  Muốn giải phóng thêm: xoá dự án cũ trong giao diện, hoặc xoá model Ollama không dùng.")
 
 
@@ -649,7 +649,7 @@ def main() -> int:
                 install_main(cfg)
             ensure_vieneu_model(cfg)
             say("Đang mở Douyin Dub… (đóng cửa sổ này để tắt)")
-            return subprocess.call([str(PY), str(APP / "server.py"), *a.rest], cwd=ROOT)
+            return subprocess.call([str(PY), "-m", "douyin_dub.web", *a.rest], cwd=ROOT, env=paths.python_env())
         elif a.cmd == "dub":
             if not a.rest:
                 raise Fail("Cách dùng: dub <video.mp4 hoặc link> [--burn-subs] [--tts vc|eleven|edge]")
@@ -657,7 +657,8 @@ def main() -> int:
                 install_main(cfg)
             src = a.rest[0]
             out = ["--out", str(ROOT / "jobs" / Path(src).stem)] if "--out" not in a.rest else []
-            return subprocess.call([str(PY), str(APP / "douyin_dub.py"), *a.rest, *out], cwd=ROOT)
+            return subprocess.call([str(PY), "-m", "douyin_dub.pipeline", *a.rest, *out], cwd=ROOT,
+                                   env=paths.python_env())
         return 0
     except Fail as e:
         say("\n✖ " + str(e))

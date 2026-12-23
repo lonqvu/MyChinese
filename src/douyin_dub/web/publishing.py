@@ -1,0 +1,95 @@
+"""API đăng video: duyệt, đóng gói lại, khung + tiêu đề."""
+import time
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException
+
+from douyin_dub import publish
+from douyin_dub.web.common import env_values, job_dir, read_json
+from douyin_dub.web.tasks import save_job_state
+
+
+router = APIRouter()
+
+
+@router.post("/api/jobs/{job_id}/approve")
+def approve_job(job_id: str):
+    """Duyệt trên web (tương đương nút Duyệt trên Telegram)."""
+    d = job_dir(job_id)
+    if not (d / "output.mp4").exists():
+        raise HTTPException(400, "Chưa có video thành phẩm")
+    save_job_state(d, review="approved", approved_at=time.time())
+    return {"ok": True, "where": publish.publish(d, env_values())}
+
+
+@router.post("/api/jobs/{job_id}/publish")
+def republish_job(job_id: str):
+    """Video đã duyệt: lưu lại vào thư mục đăng (vd sau khi đổi khung / thư mục) — không đổi trạng thái duyệt."""
+    d = job_dir(job_id)
+    if not (d / "output.mp4").exists():
+        raise HTTPException(400, "Chưa có video thành phẩm")
+    if read_json(d / "state.json", {}).get("review") != "approved":
+        raise HTTPException(400, "Video chưa được duyệt")
+    return {"ok": True, "where": publish.publish(d, env_values())}
+
+
+@router.get("/api/frame_info")
+def frame_info(path: str = ""):
+    """Cài đặt → khung video: kiểm tra ảnh PNG khung, trả chỗ đặt video (vùng trong suốt)."""
+    p = Path(path.strip().strip('"').strip("'")).expanduser() if path.strip() else None
+    if not p or not p.is_file():
+        return {"ok": False, "error": "Không thấy file ảnh ở đường dẫn này."}
+    try:
+        hole = publish.frame_hole(p)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
+    try:
+        n = len(publish.frame_text_lines(p, hole))
+    except Exception:  # noqa: BLE001
+        n = 0
+    return {"ok": True, **hole, "title_lines": n}
+
+
+@router.get("/api/frame_preview")
+def frame_preview(path: str = "", title: str = "1"):
+    """Ảnh xem trước: khung + chỗ đặt video (ô xám) — để biết app hiểu đúng khung. title=1: thay tiêu đề mẫu
+    trên khung bằng 1 tiêu đề ví dụ (như khi Duyệt)."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from fastapi.responses import Response
+    p = Path(path.strip().strip('"').strip("'")).expanduser()
+    try:
+        hole = publish.frame_hole(p)
+        fr = Image.open(p).convert("RGBA").resize((hole["W"], hole["H"]))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e))
+    if title != "0":
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td) / "khung.png"
+                if publish.frame_with_title(p, "Tiêu đề ví dụ của video sẽ nằm ở đây, tự xuống dòng cho vừa", tmp):
+                    fr = Image.open(tmp).convert("RGBA")
+                    fr.load()
+        except Exception:  # noqa: BLE001
+            pass
+    bg = Image.new("RGBA", fr.size, (30, 30, 30, 255))
+    d = ImageDraw.Draw(bg)
+    x, y, w, h = hole["x"], hole["y"], hole["w"], hole["h"]
+    d.rectangle((x, y, x + w, y + h), fill=(120, 140, 170, 255))
+    d.line((x, y, x + w, y + h), fill=(200, 210, 230, 255), width=6)
+    d.line((x + w, y, x, y + h), fill=(200, 210, 230, 255), width=6)
+    bg.alpha_composite(fr)
+    bg = bg.convert("RGB")
+    bg.thumbnail((360, 640))
+    buf = BytesIO()
+    bg.save(buf, "PNG")
+    return Response(buf.getvalue(), media_type="image/png")
+
+
+@router.get("/api/publish_dir")
+def publish_dir_info(path: str = ""):
+    """Cài đặt → thư mục video đã duyệt: gợi ý thư mục Google Drive + kiểm tra đường dẫn đang nhập."""
+    p = Path(path.strip().strip('"')).expanduser() if path.strip() else None
+    return {"drive": publish.drive_folders(), "default": str(publish.QUEUE),
+            "exists": bool(p and p.is_dir()), "path": str(p) if p else ""}

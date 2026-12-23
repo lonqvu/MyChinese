@@ -1,5 +1,5 @@
 """
-compare_voices.py — So sánh các cách đọc tiếng Việt trên CÙNG một job của douyin_dub.py
+compare_voices.py — So sánh các cách đọc tiếng Việt trên CÙNG một job của pipeline
 
 Các phương án (cái nào lỗi / thiếu thư viện thì tự bỏ qua):
   A_phang      edge-tts, giọng phẳng
@@ -8,24 +8,22 @@ Các phương án (cái nào lỗi / thiếu thư viện thì tự bỏ qua):
   D_vieneu     VieNeu-TTS: clone giọng, giọng mẫu từng câu như C
   E_eleven     ElevenLabs Dubbing (cần ELEVENLABS_API_KEY) — dub nguyên đoạn video đầu
 
-Yêu cầu: đã chạy douyin_dub.py tới bước translate (có segments.vi.json, audio/vocals.wav).
+Yêu cầu: đã chạy pipeline tới bước translate (có segments.vi.json, audio/vocals.wav).
 
 Colab:
   !pip -q install edge-tts praat-parselmouth soundfile
   !pip -q install git+https://github.com/tronghieuit/v-tts.git      # cho C
   !pip -q install vieneu                                             # cho D
-  !python douyin_dub.py video.mp4 --out job1 --only prosody          # nếu chưa có prosody.json
+  !python -m douyin_dub.pipeline video.mp4 --out job1 --only prosody          # nếu chưa có prosody.json
   !python compare_voices.py job1 --n 8
   # → job1/compare/nghe_thu.wav  (mỗi câu: gốc → A → B → C → D, cách nhau tiếng bíp)
   #   job1/compare/index.html    (bảng nghe từng ô)
 """
 import sys as _sys
 from pathlib import Path as _P
-_sys.path.insert(0, str(_P(__file__).resolve().parent.parent / "app"))   # code app nằm ở app/
-import portable  # noqa: F401,E402  (model + cache nằm trong thư mục app)
+_sys.path.insert(0, str(_P(__file__).resolve().parent.parent / "src"))   # code app nằm ở src/douyin_dub
 import argparse
 import asyncio
-import json
 import os
 import subprocess
 import time
@@ -35,7 +33,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-import douyin_dub as d
+from douyin_dub.pipeline.config import VOICES
+from douyin_dub.pipeline.prosody import load_prosody
+from douyin_dub.pipeline.tts import _tts_one
+from douyin_dub.pipeline.util import read_json
 
 SR = 24000
 
@@ -62,7 +63,7 @@ def make_edge(prosody_on: bool, pros: dict):
     def run(s, ref_path, out):
         p = pros.get(s["id"], {}) if prosody_on else {}
         mp3 = str(out) + ".mp3"
-        asyncio.run(d._tts_one(s["vi"], d.VOICES[s["spk"] % len(d.VOICES)], Path(mp3),
+        asyncio.run(_tts_one(s["vi"], VOICES[s["spk"] % len(VOICES)], Path(mp3),
                                p.get("rate_pct", 0), p.get("pitch_st", 0.0)))
         x = load_audio(mp3)
         os.remove(mp3)
@@ -143,8 +144,8 @@ def main():
     wd = Path(a.wd)
     out_dir = wd / "compare"
     out_dir.mkdir(exist_ok=True)
-    segs = [s for s in d.read_json(wd / "segments.vi.json") if s.get("vi")]
-    pros = d.load_prosody(wd)
+    segs = [s for s in read_json(wd / "segments.vi.json") if s.get("vi")]
+    pros = load_prosody(wd)
     vocals = load_audio(wd / "audio/vocals.wav")
     chosen = pick_segments(segs, pros, a.n)
 
