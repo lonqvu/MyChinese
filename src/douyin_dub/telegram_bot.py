@@ -29,10 +29,10 @@ from pathlib import Path
 
 import requests
 
-import notify
-import profiles
-import publish
-import prompt_store
+from douyin_dub import notify
+from douyin_dub import profiles
+from douyin_dub import publish
+from douyin_dub.ai import prompts
 
 # tên bước dễ gõ trên điện thoại → tên bước của pipeline
 STEP_ALIAS = {
@@ -293,7 +293,7 @@ def options_text(o: dict) -> str:
         mode += {"screen": ", lời lấy từ chữ trên video", "speech": ", lời lấy từ giọng nói"}.get(o.get("text_from"), "")
     if o.get("profile"):
         mode = f"hồ sơ <b>{esc(o['profile'])}</b> — " + mode
-    sty = prompt_store.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
+    sty = prompts.styles().get(o.get("style") or "tu_nhien", {}).get("name", "Tự nhiên")
     voice = "" if o.get("mode") == "subs" else f", giọng <b>{esc(S.voice_label(o))}</b>"
     return (f"Tuỳ chọn: {mode}{voice}{', in phụ đề' if o.get('burn_subs', True) else ''}, văn phong <b>{esc(sty)}</b>"
             + (", AI ChatGPT" if o.get("ai") == "chatgpt" else "") + ".")
@@ -376,7 +376,7 @@ def extract_ai(text: str) -> tuple[str | None, str]:
 def style_from_text(text: str) -> tuple[str | None, str]:
     """'link + văn phong hài genz, nhân vật chính tên Tiểu Quất' → ('hai_genz', 'nhân vật chính tên Tiểu Quất')."""
     low = text.lower()
-    for k, v in prompt_store.styles().items():
+    for k, v in prompts.styles().items():
         for cand in {v["name"].lower(), v["name"].split(",")[0].strip().lower(), k.replace("_", " ")}:
             if cand in low:
                 rest = re.sub(r"(?i)(văn phong|giọng|style)?\s*:?\s*" + re.escape(cand), "", text, count=1)
@@ -669,7 +669,7 @@ def _ago(t: float) -> str:
 
 def watch_cmd(cmd: str, args: list[str]):
     """Theo dõi kênh Douyin: /theodoi link · /kenh · /botheodoi số · /kiemtra"""
-    import watcher
+    from douyin_dub.sources import watcher
     if cmd == "/theodoi":
         if not args:
             return say("Cú pháp: <code>/theodoi link-trang-cá-nhân-kênh</code> (thêm chữ <code>meme</code> nếu là kênh meme / toàn chữ)\n"

@@ -14,7 +14,7 @@ import json
 import re
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent.parent   # thư mục gốc của app
+from douyin_dub.paths import ROOT as HERE   # thư mục gốc của app
 DEFAULT_DIR = HERE / "prompts"
 CUSTOM_DIR = HERE / "prompts_custom"
 

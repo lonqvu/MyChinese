@@ -13,9 +13,9 @@ import re
 import threading
 import time
 
-import portable
+from douyin_dub import paths
 
-FILE = portable.ROOT / "profiles.json"
+FILE = paths.ROOT / "profiles.json"
 _LOCK = threading.RLock()
 SKIP = ("cookies", "profile")          # không lưu vào hồ sơ: cookie trình duyệt, tên hồ sơ (tự gắn khi dùng)
 

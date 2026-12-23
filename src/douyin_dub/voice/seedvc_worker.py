@@ -1,7 +1,7 @@
 """Tiến trình Seed-VC thường trực: nạp model 1 lần, nhận nhiều yêu cầu đổi giọng qua stdin.
 
 Chạy bằng Python của venv Seed-VC, cwd = thư mục seed-vc:
-    seed-vc/.venv/Scripts/python.exe <app>/seedvc_worker.py
+    seed-vc/.venv/Scripts/python.exe <app>/src/douyin_dub/voice/seedvc_worker.py
 Mỗi dòng stdin là 1 JSON: {"source": ..., "target": ..., "output": <thư mục>, "steps": 30}
 Trả về 1 dòng "@@DONE {json}" (hoặc "@@ERR ...") sau mỗi yêu cầu. Dòng khác là log của Seed-VC.
 

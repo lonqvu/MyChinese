@@ -4,7 +4,7 @@ Mọi việc cài THƯ VIỆN Python (Seed-VC, VieNeu, yt-dlp, kiểm tra, tải
 để chỉ có MỘT nơi cài theo file khoá → không cài chồng làm hỏng nhau.
 File này chỉ còn phần không phải thư viện Python: Claude Code, Codex CLI, Ollama.
 """
-import portable  # model + cache nằm trong thư mục app
+from douyin_dub import paths  # model + cache nằm trong thư mục app
 import json
 import os
 import platform
@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-HERE = portable.ROOT                       # thư mục gốc của app
+HERE = paths.ROOT                       # thư mục gốc của app
 MANAGER = HERE / "setup" / "manager.py"
 IS_WIN = platform.system() == "Windows"
 SEEDVC = HERE / "seed-vc"
@@ -22,7 +22,7 @@ SEEDVC = HERE / "seed-vc"
 
 def env_with_dotenv() -> dict:
     """Biến môi trường = hệ thống + giá trị MỚI NHẤT trong .env (để đổi key trong giao diện là có hiệu lực ngay)."""
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    env = dict(paths.python_env(), PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     try:
         from dotenv import dotenv_values
         env.update({k: v for k, v in dotenv_values(HERE / ".env").items() if v is not None})
@@ -110,15 +110,15 @@ def ollama_status() -> tuple[bool, list[str]]:
 
 def install_ollama():
     """Windows: cài Ollama vào <app>/tools/ollama (không vào ổ C), model ở <app>/cache/ollama."""
-    import portable
+    from douyin_dub import paths
     models_dir = HERE / "cache" / "ollama"
     models_dir.mkdir(parents=True, exist_ok=True)
     if not IS_WIN:
         yield "Tải và cài Ollama tại: https://ollama.com/download  (Linux: curl -fsSL https://ollama.com/install.sh | sh)"
         return
     subprocess.run(["setx", "OLLAMA_MODELS", str(models_dir)], capture_output=True)
-    target = portable.TOOLS / "ollama"
-    setup = portable.TMP / "OllamaSetup.exe"
+    target = paths.TOOLS / "ollama"
+    setup = paths.TMP / "OllamaSetup.exe"
     yield "Tải bộ cài Ollama…"
     import requests
     with requests.get("https://ollama.com/download/OllamaSetup.exe", stream=True, timeout=60) as r:

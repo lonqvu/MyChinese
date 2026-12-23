@@ -1,8 +1,9 @@
 """
-Douyin Dub — backend cho giao diện web (FastAPI). Mở bằng DouyinDub.bat / start.sh, hoặc: python server.py
-Pipeline vẫn là douyin_dub.py; server chỉ quản lý dự án, hàng đợi, tiến độ và các file.
+Douyin Dub — backend cho giao diện web (FastAPI). Mở bằng DouyinDub.bat / douyin.sh, hoặc: python -m douyin_dub.web
+Xử lý video do pipeline (douyin_dub.pipeline) làm trong tiến trình riêng; server chỉ quản lý dự án, hàng đợi,
+tiến độ và các file.
 """
-import portable  # noqa: F401  (model + cache nằm trong thư mục app)
+from douyin_dub import paths  # noqa: F401  (model + cache nằm trong thư mục app)
 import asyncio
 import json
 import os
@@ -26,18 +27,17 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-import addons as ins
-import notify
-import tgbot
-import publish
-import prompt_store as ps
-import voices_lib
-import fetch_video
-import watcher
-import profiles
+from douyin_dub import addons as ins
+from douyin_dub import notify
+from douyin_dub import telegram_bot
+from douyin_dub import publish
+from douyin_dub.ai import prompts as ps
+from douyin_dub.voice import library as voices_lib
+from douyin_dub.sources import douyin
+from douyin_dub.sources import watcher
+from douyin_dub import profiles
 
-HERE = portable.ROOT                 # thư mục gốc (.env, jobs/, web/)
-APP = portable.APP                   # thư mục code
+HERE = paths.ROOT                 # thư mục gốc (.env, jobs/, web/)
 JOBS = HERE / "jobs"
 JOBS.mkdir(exist_ok=True)
 WEB = HERE / "web"
@@ -230,7 +230,7 @@ NOISE = re.compile(r"Warning|warnings\.warn|^\s*(from|import) \w|\.py:\d+|^\s*[~
 
 
 def run_pipeline(task: Task, args: list[str]):
-    """Chạy douyin_dub.py trong luồng nền, cập nhật bước hiện tại theo các dòng '[N] ...'."""
+    """Chạy pipeline trong luồng nền, cập nhật bước hiện tại theo các dòng '[N] ...'."""
     d = JOBS / task.job_id
     task.partial = any(a in ("--until", "--only") for a in args) or (
         "--steps" in args and not args[args.index("--steps") + 1].endswith(("render", "package")))
@@ -243,7 +243,7 @@ def run_pipeline(task: Task, args: list[str]):
                   text=True, encoding="utf-8", errors="replace", bufsize=1)
         if not IS_WIN:
             kw["start_new_session"] = True
-        task.proc = subprocess.Popen([sys.executable, str(APP / "douyin_dub.py"), *args], **kw)
+        task.proc = subprocess.Popen([sys.executable, "-m", "douyin_dub.pipeline", *args], **kw)
         logf = open(d / "run.log", "a", encoding="utf-8")
         logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(args[1:])}\n")
         for line in task.proc.stdout:
@@ -320,10 +320,10 @@ def telegram_job(task: "Task", d: Path):
 
 def _telegram_job(task: "Task", d: Path):
     if task.partial and task.status == "done":
-        return tgbot.paused(d, task)
+        return telegram_bot.paused(d, task)
     if task.status == "done" and (d / "output.mp4").exists():
         save_job_state(d, review="pending")             # video xong → chờ bạn duyệt rồi mới được đăng
-        if tgbot.ask_approval(d, task):
+        if telegram_bot.ask_approval(d, task):
             return
     job = job_summary(d)
     job["status"] = task.status
@@ -595,7 +595,7 @@ async def create_job(file: UploadFile | None = File(None), url: str = Form(""), 
     if not file and not url.strip():
         raise HTTPException(400, "Chọn file video hoặc dán link")
     if not file:                                   # dán cả đoạn chia sẻ Douyin ("复制打开抖音… https://v.douyin.com/…") → lấy link
-        url = fetch_video.find_url(url)
+        url = douyin.find_url(url)
     name = Path(file.filename).stem if file else re.sub(r"^https?://(www\.)?", "", url.strip())[:60]
     d = new_job_dir(name)
     job_id = d.name
@@ -998,7 +998,7 @@ def gpu_info():
 _OLLAMA = {"state": (False, []), "checked": 0}
 
 
-CC_FILE = portable.ROOT / "cache" / "claude_code_state.json"
+CC_FILE = paths.ROOT / "cache" / "claude_code_state.json"
 
 
 def _cc_check():
@@ -1072,14 +1072,14 @@ def _migrate_llm_chatgpt():
 
 @app.on_event("startup")
 def _start_probe():
-    import portable
+    from douyin_dub import paths
     try:
         _migrate_llm_chatgpt()
     except OSError as err:
         print(f"[llm] không ghi được .env: {err}")
-    n = portable.clean_tmp()
+    n = paths.clean_tmp()
     if n:
-        print(f"Đã dọn {n} file tạm cũ trong {portable.TMP}")
+        print(f"Đã dọn {n} file tạm cũ trong {paths.TMP}")
     threading.Thread(target=_probe_loop, daemon=True, name="probe").start()
     threading.Thread(target=_cc_loop, daemon=True, name="claude-check").start()
     watcher.start_loop(watch_start_job, COOKIES_FILE, watch_notify)
@@ -1087,9 +1087,9 @@ def _start_probe():
 
 def disks() -> list[dict]:
     """Dung lượng trống của ổ chứa app và ổ C (Windows) — báo sớm trước khi đầy."""
-    import portable
+    from douyin_dub import paths
     out, seen = [], set()
-    for label, p in [("app", portable.ROOT), ("system", Path(os.environ.get("SystemDrive", "C:") + "\\") if os.name == "nt" else None)]:
+    for label, p in [("app", paths.ROOT), ("system", Path(os.environ.get("SystemDrive", "C:") + "\\") if os.name == "nt" else None)]:
         if p is None:
             continue
         try:
@@ -1239,7 +1239,7 @@ def put_settings(body: dict):
 
 @app.get("/api/cookies")
 def get_cookies():
-    info = fetch_video.cookie_info(COOKIES_FILE)
+    info = douyin.cookie_info(COOKIES_FILE)
     info["updated"] = COOKIES_FILE.stat().st_mtime if COOKIES_FILE.exists() else 0
     return info
 
@@ -1252,7 +1252,7 @@ def put_cookies(body: dict):
     if "\t" not in text and "=" not in text:
         raise HTTPException(400, "Không giống cookie: cần file cookies.txt (Netscape) hoặc chuỗi dạng ten=gia_tri; ten2=gia_tri2")
     COOKIES_FILE.write_text(text + "\n", encoding="utf-8")
-    info = fetch_video.cookie_info(COOKIES_FILE)
+    info = douyin.cookie_info(COOKIES_FILE)
     if info["kind"] == "invalid":
         COOKIES_FILE.unlink(missing_ok=True)
         raise HTTPException(400, "File cookie không đọc được. Xuất lại bằng extension \"Get cookies.txt LOCALLY\" (định dạng Netscape)")
@@ -1493,7 +1493,7 @@ def watch_start_job(v: dict, channel: str, kind: str = "normal", profile: str = 
     """Video mới của kênh đang theo dõi → tạo dự án và chạy luôn, cùng tuỳ chọn như gửi link qua Telegram
     (kiểu âm thanh / phụ đề / văn phong của dự án gần nhất; giọng, ghi chú… về mặc định)."""
     last = list_jobs()
-    o = tgbot.reset_defaults(dict(last[0]["options"]) if last else {})
+    o = telegram_bot.reset_defaults(dict(last[0]["options"]) if last else {})
     prof = profiles.get(profile) if profile else None
     if prof:                                      # kênh gắn hồ sơ: làm đúng theo hồ sơ đó
         o = profiles.apply(prof)
@@ -1512,7 +1512,7 @@ def watch_notify(text: str):
     e = env_values()
     if e.get("TELEGRAM_BOT_TOKEN") and e.get("TELEGRAM_CHAT_ID"):
         try:
-            tgbot.say(text)
+            telegram_bot.say(text)
         except Exception as err:  # noqa: BLE001
             print(f"[watch] không gửi được Telegram: {err}", flush=True)
 
@@ -1612,7 +1612,8 @@ def free_port(start=7860) -> int:
     return start
 
 
-if __name__ == "__main__":
+def main():
+    global PORT
     import uvicorn
     if not ENV_FILE.exists() and (HERE / ".env.example").exists():
         shutil.copy(HERE / ".env.example", ENV_FILE)
@@ -1621,9 +1622,13 @@ if __name__ == "__main__":
         if st and st.get("status") in ("running", "queued"):
             save_job_state(d, status="stopped")
     port = PORT = free_port()
-    tgbot.start(sys.modules[__name__])
+    telegram_bot.start(sys.modules[__name__])
     url = f"http://127.0.0.1:{port}"
     print(f"\n  Douyin Dub đang chạy: {url}\n  Đóng cửa sổ này để tắt.\n")
     if "--no-browser" not in sys.argv:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

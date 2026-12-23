@@ -27,7 +27,8 @@ Trong app: **Cài đặt** → chọn AI dịch (mặc định ChatGPT Go/Plus q
 ## Cấu trúc thư mục
 ```
 DouyinDub.bat / douyin.sh   menu duy nhất
-app/                        code chạy (server, pipeline, bot Telegram...)
+src/douyin_dub/             code chạy — xem phần "Code" bên dưới
+tests/                      bài thử tự động (pytest)
 setup/manager.py            MỌI việc cài đặt: ensure, install, seedvc, vieneu, ytdlp, check, models, clean
 setup/lock/                 danh sách thư viện đã khoá phiên bản (*.in = yêu cầu, *-windows/linux.txt = bản khoá)
 setup/bootstrap.ps1         tải uv + ffmpeg lần đầu
@@ -151,7 +152,7 @@ video (vd "TẬP 01") và chữ nhỏ giữ nguyên. Tắt: **Tiêu đề in tr�
   Có thể bật ghép các dòng liền nhau cùng giọng thành 1 câu (`SCREEN_GROUP=3`), nhưng mặc định tắt vì máy nhận giọng
   hay gộp nhiều người thành 1 giọng.
 - **Tên riêng đúng Hán Việt**: tên AI phiên âm sai (土总 → "sếp Tô") được sửa theo âm Hán Việt thật của chữ (→ "sếp Thổ"),
-  áp cho cả bảng nhân vật và bản dịch. Dữ liệu ở `app/data/hanviet.json` (nguồn: `app/data/HANVIET_SOURCES.md`).
+  áp cho cả bảng nhân vật và bản dịch. Dữ liệu ở `src/douyin_dub/data/hanviet.json` (nguồn: `src/douyin_dub/data/HANVIET_SOURCES.md`).
 - 您 không dịch thành "bạn"; truyện "hệ thống" giữ cách gọi "ký chủ" suốt video.
 - Chọn **meme** nhưng video thật ra là phim có phụ đề (đa số chữ nằm ở 1 dải cố định) → app vẫn chốt nhân vật và
   xưng hô từng câu. Phim có phụ đề nên chọn **Chỉ phụ đề** kiểu thường để có thêm nhận giọng.
@@ -263,7 +264,7 @@ Runtime → Change runtime type → T4 GPU, rồi:
 !apt -qq install -y ffmpeg
 !pip -q install -r setup/lock/app-linux.txt
 import os; os.environ["ANTHROPIC_API_KEY"] = "sk-ant-..."
-!python app/douyin_dub.py video.mp4 --out jobs/test01 --burn-subs
+!PYTHONPATH=src python -m douyin_dub.pipeline video.mp4 --out jobs/test01 --burn-subs
 ```
 
 ## File trong thư mục job
@@ -312,7 +313,7 @@ App phải đang mở trên máy thì bot mới trả lời.
 - Vẫn có thể tách **AI phụ** riêng cho tiêu đề / mô tả (`LLM_LIGHT_PROVIDER`), để trống = dùng AI chính.
 - Video xong → **chờ duyệt**: bot gửi video + 3 tiêu đề + mô tả, nút ✅ Duyệt / 🗑 Bỏ / chọn tiêu đề / AI viết lại.
   Sửa tay: `/tieude`, `/mota`. Danh sách chờ: `/cho`. Trên web có nút **Duyệt đăng**.
-- **Chưa duyệt thì không bao giờ đăng** (`publish.py` kiểm tra `review == "approved"`). Hiện duyệt xong video được
+- **Chưa duyệt thì không bao giờ đăng** (`src/douyin_dub/publish.py` kiểm tra `review == "approved"`). Hiện duyệt xong video được
   đóng gói vào `publish_queue/<ngày>_<dự án>/` (video, tiêu đề + mô tả, phụ đề); đăng tự động lên nền tảng sẽ thêm sau.
 - **Lấy video trên điện thoại qua Google Drive**: cài Google Drive cho máy tính (Drive for desktop), đăng nhập, rồi
   Cài đặt → **Video đã duyệt** → *Tìm Google Drive trên máy* → Lưu. Duyệt xong, video + tiêu đề/mô tả được chép vào

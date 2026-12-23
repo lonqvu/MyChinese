@@ -1,13 +1,13 @@
 """Thư viện giọng đọc tiếng Việt: danh mục tất cả giọng miễn phí + đọc thử + đọc thật.
 
-Dùng chung cho web (nghe thử, chọn giọng) và douyin_dub.py (lồng tiếng).
+Dùng chung cho web (nghe thử, chọn giọng) và pipeline (lồng tiếng).
 Mã giọng (voice id):
   edge:<ShortName>            giọng Microsoft Edge (vd edge:vi-VN-HoaiMyNeural)
   preset:<tên>                giọng Edge đã chỉnh cao độ / tốc độ (bé gái, ông cụ…)
   google                      "chị Google" (Google Dịch)
   piper:<model>               giọng offline Piper (chạy trên máy)
-  vc                          giống giọng nhân vật gốc (Seed-VC) — xử lý trong douyin_dub.py
-  clone / eleven              VieNeu / ElevenLabs — xử lý trong douyin_dub.py
+  vc                          giống giọng nhân vật gốc (Seed-VC) — xử lý trong pipeline
+  clone / eleven              VieNeu / ElevenLabs — xử lý trong pipeline
 """
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ import time
 import urllib.parse
 from pathlib import Path
 
-import portable
+from douyin_dub import paths
 
-ROOT = portable.ROOT
+ROOT = paths.ROOT
 MODELS = ROOT / "models"
 CACHE = ROOT / "cache"
 PREVIEW_DIR = CACHE / "voice_preview"

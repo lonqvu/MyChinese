@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent.parent   # thư mục gốc của app
+from douyin_dub.paths import ROOT as HERE   # thư mục gốc của app
 QUEUE = HERE / "publish_queue"
 
 PLATFORMS: dict = {}          # "youtube": hàm(d, pkg) -> link   (thêm sau)

@@ -1,5 +1,5 @@
 """
-compare_voices.py — So sánh các cách đọc tiếng Việt trên CÙNG một job của douyin_dub.py
+compare_voices.py — So sánh các cách đọc tiếng Việt trên CÙNG một job của pipeline
 
 Các phương án (cái nào lỗi / thiếu thư viện thì tự bỏ qua):
   A_phang      edge-tts, giọng phẳng
@@ -8,21 +8,20 @@ Các phương án (cái nào lỗi / thiếu thư viện thì tự bỏ qua):
   D_vieneu     VieNeu-TTS: clone giọng, giọng mẫu từng câu như C
   E_eleven     ElevenLabs Dubbing (cần ELEVENLABS_API_KEY) — dub nguyên đoạn video đầu
 
-Yêu cầu: đã chạy douyin_dub.py tới bước translate (có segments.vi.json, audio/vocals.wav).
+Yêu cầu: đã chạy pipeline tới bước translate (có segments.vi.json, audio/vocals.wav).
 
 Colab:
   !pip -q install edge-tts praat-parselmouth soundfile
   !pip -q install git+https://github.com/tronghieuit/v-tts.git      # cho C
   !pip -q install vieneu                                             # cho D
-  !python douyin_dub.py video.mp4 --out job1 --only prosody          # nếu chưa có prosody.json
+  !python -m douyin_dub.pipeline video.mp4 --out job1 --only prosody          # nếu chưa có prosody.json
   !python compare_voices.py job1 --n 8
   # → job1/compare/nghe_thu.wav  (mỗi câu: gốc → A → B → C → D, cách nhau tiếng bíp)
   #   job1/compare/index.html    (bảng nghe từng ô)
 """
 import sys as _sys
 from pathlib import Path as _P
-_sys.path.insert(0, str(_P(__file__).resolve().parent.parent / "app"))   # code app nằm ở app/
-import portable  # noqa: F401,E402  (model + cache nằm trong thư mục app)
+_sys.path.insert(0, str(_P(__file__).resolve().parent.parent / "src"))   # code app nằm ở src/douyin_dub
 import argparse
 import asyncio
 import json
@@ -35,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-import douyin_dub as d
+from douyin_dub.pipeline import core as d
 
 SR = 24000
 

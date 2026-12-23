@@ -16,10 +16,10 @@ import time
 import urllib.parse
 from pathlib import Path
 
-import portable
-import fetch_video
+from douyin_dub import paths
+from douyin_dub.sources import douyin
 
-WATCH_FILE = portable.ROOT / "watch.json"
+WATCH_FILE = paths.ROOT / "watch.json"
 _LOCK = threading.RLock()                 # watch.json: luồng định kỳ, web và Telegram cùng sửa
 _CHECKING = threading.Lock()              # mỗi lúc chỉ 1 lượt kiểm tra (mỗi lượt mở 1 trình duyệt)
 POST_API = "/aweme/v1/web/aweme/post/"
@@ -30,7 +30,7 @@ def _env(k: str, default: str = "") -> str:
     """Giá trị mới nhất trong .env (đổi ở Cài đặt là có hiệu lực, không cần mở lại app)."""
     try:
         from dotenv import dotenv_values
-        v = dotenv_values(portable.ROOT / ".env").get(k)
+        v = dotenv_values(paths.ROOT / ".env").get(k)
     except Exception:  # noqa: BLE001
         v = None
     return v if v not in (None, "") else os.getenv(k) or default
@@ -81,13 +81,13 @@ def _update(sec_uid: str, **kw):
 # ------------------------------------------------------------------ thêm / bỏ kênh
 def resolve(text: str) -> str:
     """Link trang cá nhân (douyin.com/user/…, link chia sẻ v.douyin.com/…) → sec_uid của kênh."""
-    url = fetch_video.find_url(text.strip())
+    url = douyin.find_url(text.strip())
     if re.search(r"douyin\.com/(video|note)/\d+|[?&]modal_id=\d+", url):
         raise ValueError("Đây là link 1 video, không phải link kênh. Mở trang cá nhân của kênh rồi lấy link.")
     m = re.search(r"/user/([\w\-.]+)", url) or re.search(r"[?&]sec_uid=([\w\-.]+)", url)
     if not m and re.match(r"https?://", url):
         try:                                       # link rút gọn → mở để lấy link thật
-            r = fetch_video.session().get(url, timeout=20, allow_redirects=True)
+            r = douyin.session().get(url, timeout=20, allow_redirects=True)
             final = r.url + " " + " ".join(h.headers.get("location", "") for h in r.history)
             m = re.search(r"/user/([\w\-.]+)", final) or re.search(r"sec_uid=([\w\-.]+)", final)
         except Exception as e:  # noqa: BLE001
@@ -167,7 +167,7 @@ def remove(sec_uid_or_index: str) -> dict | None:
 
 # ------------------------------------------------------------------ đọc danh sách video của kênh
 def _cookies_for_browser(cookie_file: Path | None) -> list[dict]:
-    jar, header = fetch_video.load_cookies(cookie_file) if cookie_file and Path(cookie_file).exists() else (None, "")
+    jar, header = douyin.load_cookies(cookie_file) if cookie_file and Path(cookie_file).exists() else (None, "")
     out = []
     for kv in (header or "").split(";"):          # chuỗi "a=1; b=2" copy từ DevTools
         if "=" in kv:

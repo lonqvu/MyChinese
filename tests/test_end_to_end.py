@@ -1,0 +1,96 @@
+"""Chạy cả app như người dùng: lệnh pipeline, máy chủ web tạo dự án, đăng video với khung + tiêu đề.
+AI là AI giả (fake_llm), video là video giả lập → không cần mạng."""
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+import pytest
+from PIL import Image
+
+from conftest import needs_ffmpeg, needs_ocr
+from videos import SHOP_SUBS
+
+pytestmark = [pytest.mark.slow, needs_ocr, needs_ffmpeg]
+
+
+def run_pipeline(app_root, app_env, src, out, *args):
+    r = subprocess.run([sys.executable, "-m", "douyin_dub.pipeline", str(src), "--out", str(out), *args],
+                       cwd=app_root, env=app_env, capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    return r.stdout
+
+
+def test_subtitles_only_from_screen(app_root, app_env, media):
+    job = app_root / "jobs" / "shop"
+    run_pipeline(app_root, app_env, media["shop"], job, "--subs-only", "--text-from", "screen", "--burn-subs")
+    segs = json.loads((job / "segments.vi.json").read_text())
+    assert [s["zh"] for s in segs] == SHOP_SUBS
+    assert segs[0]["vi"] == "Ông chủ"
+    assert "Ông chủ" in (job / "vi.srt").read_text()
+    assert (job / "output.mp4").stat().st_size > 10_000
+
+
+def test_meme(app_root, app_env, media):
+    job = app_root / "jobs" / "meme"
+    run_pipeline(app_root, app_env, media["meme"], job, "--meme", "--subs-only", "--burn-subs")
+    assert "Bảo hiểm" in (job / "vi.ass").read_text()
+    assert (job / "output.mp4").stat().st_size > 10_000
+
+
+def test_web_server_creates_and_runs_job(app_root, app_env, media):
+    log = app_root / "server.log"
+    p = subprocess.Popen([sys.executable, "-m", "douyin_dub.web", "--no-browser"], cwd=app_root, env=app_env,
+                         stdout=open(log, "w"), stderr=subprocess.STDOUT)
+    try:
+        base = None
+        for _ in range(90):
+            time.sleep(1)
+            m = re.search(r"http://127\.0\.0\.1:\d+", log.read_text())
+            if m:
+                base = m.group(0)
+                break
+        assert base, log.read_text()[-2000:]
+
+        def get(path):
+            with urllib.request.urlopen(base + path, timeout=60) as r:
+                return r.read()
+
+        for path in ("/", "/app.js", "/api/jobs", "/api/settings", "/api/prompts", "/api/profiles", "/api/frame_info"):
+            get(path)
+        bnd = uuid.uuid4().hex
+        body = (f'--{bnd}\r\nContent-Disposition: form-data; name="options"\r\n\r\n'
+                + json.dumps({"mode": "subs", "text_from": "screen"})
+                + f'\r\n--{bnd}\r\nContent-Disposition: form-data; name="file"; filename="shop.mp4"\r\n'
+                  "Content-Type: video/mp4\r\n\r\n").encode() + media["shop"].read_bytes() + f"\r\n--{bnd}--\r\n".encode()
+        req = urllib.request.Request(base + "/api/jobs", data=body, method="POST",
+                                     headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
+        job_id = json.loads(urllib.request.urlopen(req).read())["id"]
+        for _ in range(300):
+            time.sleep(1)
+            job = json.loads(get(f"/api/jobs/{job_id}"))
+            if job.get("status") not in ("running", "queued"):
+                break
+        assert job["status"] == "done", (app_root / "jobs" / job_id / "run.log").read_text()[-3000:]
+        segs = json.loads(get(f"/api/jobs/{job_id}/segments"))
+        assert [s["zh"] for s in segs] == SHOP_SUBS
+    finally:
+        p.terminate()
+        p.wait(timeout=30)
+
+
+def test_frame_title_replaced(media, tmp_path):
+    from douyin_dub import publish
+    png = media["frame"]
+    hole = publish.frame_hole(png)
+    lines = publish.frame_text_lines(png, hole)
+    assert len(lines) == 2
+    out = tmp_path / "framed.png"
+    publish.frame_with_title(png, "Ông chủ bán bật lửa giá một tệ thôi", out, lines)
+    a, b = Image.open(png).convert("RGBA"), Image.open(out).convert("RGBA")
+    assert a.size == b.size
+    assert a.crop((0, 100, 1080, 330)).tobytes() != b.crop((0, 100, 1080, 330)).tobytes()   # tiêu đề đã thay
+    assert b.getpixel((540, 900))[3] == 0                                                     # lỗ đặt video vẫn trong suốt

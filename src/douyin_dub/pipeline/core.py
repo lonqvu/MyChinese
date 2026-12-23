@@ -19,9 +19,9 @@ Ví dụ:
   python douyin_dub.py video.mp4 --out jobs/test01
   python douyin_dub.py "https://www.douyin.com/video/xxx" --cookies-from-browser chrome --burn-subs
 """
-import portable  # model, cache, file tạm, ffmpeg nằm trong thư mục app
-import prompt_store
-import voices_lib
+from douyin_dub import paths  # model, cache, file tạm, ffmpeg nằm trong thư mục app
+from douyin_dub.ai import prompts
+from douyin_dub.voice import library as voices_lib
 import argparse
 import asyncio
 import json
@@ -43,7 +43,7 @@ import soundfile as sf
 
 try:                                   # đọc key / cấu hình từ file .env (nếu có)
     from dotenv import load_dotenv
-    load_dotenv(portable.ROOT / ".env")
+    load_dotenv(paths.ROOT / ".env")
 except ImportError:
     pass
 
@@ -132,26 +132,26 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
     print("[1] Lấy video")
     if done(wd, "input.mp4", force=force):
         return
-    import fetch_video
+    from douyin_dub.sources import douyin
     if re.match(r"https?://", src) or re.search(r"https?://\S*douyin\.com", src):
-        src = fetch_video.find_url(src)
+        src = douyin.find_url(src)
         out = wd / "input.mp4"
-        if fetch_video.is_douyin(src):           # Douyin: tự tải trước (yt-dlp hay đòi cookie "fresh")
+        if douyin.is_douyin(src):           # Douyin: tự tải trước (yt-dlp hay đòi cookie "fresh")
             try:
-                info = fetch_video.douyin(src, out, cookies_file, on_progress=lambda f: progress(0.9 * f))
+                info = douyin.douyin(src, out, cookies_file, on_progress=lambda f: progress(0.9 * f))
                 if _valid_video(out):
                     if info.get("title"):
                         print(f"  tiêu đề: {info['title'][:80]}" + (f" — {info['author']}" if info.get("author") else ""))
                     return
                 out.unlink(missing_ok=True)
                 print("  ! file tải trực tiếp không mở được → thử yt-dlp")
-            except fetch_video.FetchError as e:
+            except douyin.FetchError as e:
                 print(f"  ! tự tải Douyin không được: {e} → thử yt-dlp")
             except Exception as e:  # noqa: BLE001
                 print(f"  ! tự tải Douyin lỗi lạ: {type(e).__name__}: {str(e)[:160]} → thử yt-dlp")
         cmd = ["yt-dlp", "-f", "mp4/bestvideo+bestaudio/best", "--merge-output-format", "mp4",
                "-o", out, src]
-        ck = fetch_video.netscape_file(cookies_file, wd / "cookies.yt.txt") if cookies_file else None
+        ck = douyin.netscape_file(cookies_file, wd / "cookies.yt.txt") if cookies_file else None
         if ck:                                    # yt-dlp ghi đè file cookie → đưa bản sao, không đưa file gốc
             cmd[1:1] = ["--cookies", ck]
         if cookies_browser:
@@ -1608,17 +1608,17 @@ def step_asr(wd: Path, force=False):
     from funasr import AutoModel
     sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "audio/vocals.wav",
         "-ac", "1", "-ar", "16000", wd / "audio/vocals_16k.wav"])
-    paths = {n: local_model(n) for n in ("paraformer-zh", "fsmn-vad", "ct-punc", "cam++")}
-    missing = [n for n, p in paths.items() if p == n]
+    model_paths = {n: local_model(n) for n in ("paraformer-zh", "fsmn-vad", "ct-punc", "cam++")}
+    missing = [n for n, p in model_paths.items() if p == n]
     if missing:
         print(f"  Chưa có model {', '.join(missing)} trên máy → tải từ ModelScope (lần đầu ~2GB, mạng chậm có thể mất 10–30 phút).", flush=True)
     else:
         print("  Đang nạp model nhận dạng từ máy (không cần mạng)…", flush=True)
-    for n, p in paths.items():
+    for n, p in model_paths.items():
         print(f"    {n}: {p}", flush=True)
     t0 = time.time()
-    model = AutoModel(model=paths["paraformer-zh"], vad_model=paths["fsmn-vad"], device=DEVICE, disable_update=True,
-                      punc_model=paths["ct-punc"], spk_model=paths["cam++"], check_latest=False)
+    model = AutoModel(model=model_paths["paraformer-zh"], vad_model=model_paths["fsmn-vad"], device=DEVICE, disable_update=True,
+                      punc_model=model_paths["ct-punc"], spk_model=model_paths["cam++"], check_latest=False)
     print(f"  Nạp model xong sau {time.time() - t0:.0f}s. Đang nhận dạng trên {DEVICE.upper()}"
           + (" (CPU sẽ chậm hơn GPU nhiều lần)" if DEVICE == "cpu" else "") + "…", flush=True)
     audio_path = str(wd / "audio/vocals_16k.wav")
@@ -1652,8 +1652,8 @@ def step_asr(wd: Path, force=False):
             gc.collect()
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            model = AutoModel(model=paths["paraformer-zh"], vad_model=paths["fsmn-vad"], device="cpu",
-                              disable_update=True, punc_model=paths["ct-punc"], spk_model=paths["cam++"],
+            model = AutoModel(model=model_paths["paraformer-zh"], vad_model=model_paths["fsmn-vad"], device="cpu",
+                              disable_update=True, punc_model=model_paths["ct-punc"], spk_model=model_paths["cam++"],
                               check_latest=False)
             res = model.generate(input=audio_path, batch_size_s=20)
     info = res[0].get("sentence_info") if res else None
@@ -1792,7 +1792,7 @@ def _llm_claude_code(prompt: str, model: str | None = None) -> str:
     thư mục trống (khỏi đọc CLAUDE.md / code của app) → khởi động nhanh hơn mỗi lần gọi."""
     global _CC_DIR
     if _CC_DIR is None:
-        _CC_DIR = portable.ROOT / "cache" / "claude_empty"
+        _CC_DIR = paths.ROOT / "cache" / "claude_empty"
         _CC_DIR.mkdir(parents=True, exist_ok=True)
     exe = claude_cli()
     if not exe:
@@ -2167,7 +2167,7 @@ def _ask_terms(wd: Path) -> tuple[dict, dict]:
     attach_ocr(wd, segs)
     transcript = "\n".join(f"[spk{s['spk']}] {s['zh']}" + (f"   (phụ đề gốc: {s['ocr']})" if s.get("ocr") else "")
                            for s in segs)[:30000]
-    text = llm(prompt_store.render("terms", WD, transcript=transcript))
+    text = llm(prompts.render("terms", WD, transcript=transcript))
     try:
         obj = parse_json_object(text)
         items = obj.get("terms") or []
@@ -2180,7 +2180,7 @@ def _ask_terms(wd: Path) -> tuple[dict, dict]:
 
 def _print_sheet(sheet: dict):
     for a in sheet.get("address", []):
-        print(f"    {prompt_store.who_label(a.get('from'))} → {prompt_store.who_label(a.get('to'), True)}: "
+        print(f"    {prompts.who_label(a.get('from'))} → {prompts.who_label(a.get('to'), True)}: "
               f"xưng \"{a.get('self', '')}\", gọi \"{a.get('other', '')}\"")
 
 
@@ -2207,9 +2207,9 @@ _HV: dict = {}
 
 
 def hv_readings(ch: str) -> list[str]:
-    """Các âm Hán Việt của 1 chữ Hán (app/data/hanviet.json, có cả giản thể)."""
+    """Các âm Hán Việt của 1 chữ Hán (data/hanviet.json, có cả giản thể)."""
     if not _HV:
-        p = Path(__file__).parent / "data" / "hanviet.json"
+        p = paths.PKG / "data" / "hanviet.json"
         _HV.update(read_json(p) if p.exists() else {"_": []})
     return _HV.get(ch, [])
 
@@ -2301,7 +2301,7 @@ def ask_roles(wd: Path, segs: list, sheet: dict, terms: dict | None = None) -> d
         transcript = ("Tên riêng / danh xưng đã chốt, đặt tên nhân vật đúng cách viết này: " + "; ".join(names)
                       + "\n\n" + transcript)
     try:
-        obj = parse_json_object(llm(prompt_store.render("roles", WD, transcript=transcript,
+        obj = parse_json_object(llm(prompts.render("roles", WD, transcript=transcript,
                                                         summary=sheet.get("summary") or "(chưa có)")))
     except Exception as e:  # noqa: BLE001
         print(f"  ! không đoán được ai nói câu nào ({str(e)[:160]}) — dịch theo xưng hô chung")
@@ -2389,7 +2389,7 @@ def ensure_sheet(wd: Path):
 def load_sheet(wd: Path) -> str:
     """Bộ quy ước (sheet.json) dạng chữ để chèn vào prompt."""
     p = wd / "sheet.json"
-    return prompt_store.sheet_text(read_json(p) if p.exists() else {})
+    return prompts.sheet_text(read_json(p) if p.exists() else {})
 
 
 # ---------------------------------------------------------------- [4] translate (2 lượt, theo từng vế)
@@ -2519,7 +2519,7 @@ def _translate_pass(segs, terms, cps, sheet, prosody=None) -> dict[int, list[str
     out, by_id = {}, {s["id"]: s for s in segs}
     chunks = _chunks(len(segs))
     for n_, (i0, i1) in enumerate(chunks, 1):
-        prompt = prompt_store.render("translate", WD, terms=terms, sheet=sheet, context=_context(segs, i0, out),
+        prompt = prompts.render("translate", WD, terms=terms, sheet=sheet, context=_context(segs, i0, out),
                                      items=_items(segs[i0:i1], cps, prosody))
         _collect(ask_json_array(prompt), by_id, out)
         print(f"  lượt 1 (dịch): {i1}/{len(segs)} câu" + (f" — đoạn {n_}/{len(chunks)}" if len(chunks) > 1 else ""),
@@ -2532,7 +2532,7 @@ def _review_pass(segs, draft, terms, cps, sheet) -> dict[int, list[str]]:
     """Lượt 2: đọc lại toàn bộ kịch bản như hội thoại liền, AI chỉ trả câu cần sửa.
     Video dài: các đoạn soát song song (đã có bản nháp đầy đủ để làm ngữ cảnh nối đoạn)."""
     out, by_id = dict(draft), {s["id"]: s for s in segs}
-    jobs = [(i0, i1, prompt_store.render("review", WD, terms=terms, sheet=sheet, context=_context(segs, i0, draft),
+    jobs = [(i0, i1, prompts.render("review", WD, terms=terms, sheet=sheet, context=_context(segs, i0, draft),
                                          items=_items(segs[i0:i1], cps, parts=draft)))
             for i0, i1 in _chunks(len(segs))]
     fixed = {}
@@ -2555,7 +2555,7 @@ def _fix_lengths(segs, final, cps, sheet) -> int:
                         "parts_zh": [c["zh"] for c in cl], "parts": parts, "max": hi})
     if not bad:
         return 0
-    prompt = prompt_store.render("shorten", WD, sheet=sheet, items=bad)
+    prompt = prompts.render("shorten", WD, sheet=sheet, items=bad)
     fixed = {}
     try:
         _collect(ask_json_array(prompt), {b["id"]: b for b in bad}, fixed)
@@ -2574,7 +2574,7 @@ def _repair_counts(segs, final, terms, cps, sheet) -> int:
     bad = [s for s in segs if len(final.get(s["id"], [])) != len(seg_clauses(s))]
     if not bad:
         return 0
-    prompt = prompt_store.render("repair_counts", WD, terms=terms, sheet=sheet, items=_items(bad, cps, parts=final))
+    prompt = prompts.render("repair_counts", WD, terms=terms, sheet=sheet, items=_items(bad, cps, parts=final))
     try:
         _collect(ask_json_array(prompt), {s["id"]: s for s in bad}, final)
     except ValueError as e:
@@ -2639,7 +2639,7 @@ def _check_address(segs, final, sheet_obj: dict, sheet: str) -> int:
     for k in range(0, len(items), 60):
         batch = items[k:k + 60]
         try:
-            rows = parse_json_array(llm(prompt_store.render("fix_address", WD, sheet=sheet, items=batch)))
+            rows = parse_json_array(llm(prompts.render("fix_address", WD, sheet=sheet, items=batch)))
         except Exception as e:  # noqa: BLE001
             print(f"  ! soát xưng hô lỗi ({str(e)[:160]}) — giữ bản dịch")
             continue
@@ -2895,7 +2895,7 @@ async def _tts_one(text: str, voice: str, out: Path, rate_pct: int = 0, pitch_st
 # ---------------------------------------------------------------- giọng theo từng người nói
 WD: Path | None = None              # thư mục dự án đang chạy (đặt trong main)
 TTS_ENGINE = "edge"                 # edge | piper | clone  (đặt bằng --tts)
-PIPER_MODEL = os.getenv("PIPER_MODEL", str(portable.ROOT / "models" / "vi_VN-vais1000-medium.onnx"))
+PIPER_MODEL = os.getenv("PIPER_MODEL", str(paths.ROOT / "models" / "vi_VN-vais1000-medium.onnx"))
 _ENGINES = {}
 _ENGINE_LOCK = threading.Lock()        # nhiều luồng đọc song song → chỉ 1 luồng nạp model giọng
 
@@ -3045,7 +3045,7 @@ def _eleven_tts(wd: Path, text: str, spk: int, out: Path, rate_pct: int = 0):
 
 
 # ---------------------------------------------------------------- Seed-VC: đổi âm sắc sang giọng người gốc
-SEEDVC_DIR = os.getenv("SEEDVC_DIR", str(portable.ROOT / "seed-vc"))
+SEEDVC_DIR = os.getenv("SEEDVC_DIR", str(paths.ROOT / "seed-vc"))
 
 
 def _seedvc_python() -> str:
@@ -3113,7 +3113,7 @@ def short_ref(ref: Path) -> Path:
         return ref
     import hashlib
     tag = hashlib.md5(str(ref.resolve()).encode()).hexdigest()[:10]
-    out = portable.ROOT / "cache" / "seedvc_refs" / f"{ref.stem}_{tag}_{SEEDVC_REF_SEC:g}s.wav"
+    out = paths.ROOT / "cache" / "seedvc_refs" / f"{ref.stem}_{tag}_{SEEDVC_REF_SEC:g}s.wav"
     out.parent.mkdir(parents=True, exist_ok=True)
     with _REF_LOCK:                                     # nhiều câu song song cùng cần 1 giọng mẫu → cắt đúng 1 lần
         if not out.exists() or out.stat().st_mtime < ref.stat().st_mtime:
@@ -3136,7 +3136,7 @@ class _SeedVCWorker:
         self.proc, self.broken, self.restarts, self.last_err = None, False, 0, ""
 
     def _start(self):
-        script = Path(__file__).with_name("seedvc_worker.py").resolve()
+        script = paths.PKG / "voice" / "seedvc_worker.py"
         self.proc = subprocess.Popen([_seedvc_python(), str(script)], cwd=SEEDVC_DIR, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1, **_LOW_PRIO)
@@ -3724,7 +3724,7 @@ def _sync_rewrite(bad: list[dict], rows: list, terms: dict, sheet: str = "") -> 
                       "len_target": max(3, int(want * cps)),
                       "can": "DÀI HƠN" if m["status"] == "ngắn" else "NGẮN HƠN",
                       "truoc": rows[k - 1][3] if k > 0 else "", "sau": rows[k + 1][3] if k + 1 < len(rows) else ""})
-    prompt = prompt_store.render("sync_rewrite", WD, terms=terms, sheet=sheet or "(chưa có)", items=items)
+    prompt = prompts.render("sync_rewrite", WD, terms=terms, sheet=sheet or "(chưa có)", items=items)
     want = {k for k, _ in bad}
     out = {}
     try:
@@ -3939,7 +3939,7 @@ _ENC = None
 
 
 SUB_FONT = os.getenv("SUB_FONT", "")      # trống = Be Vietnam Pro (đi kèm app); hoặc tên font đã cài, vd Arial
-_FONT_FILE = portable.ROOT / "web" / "fonts" / "BeVietnamPro-SemiBold.ttf"
+_FONT_FILE = paths.ROOT / "web" / "fonts" / "BeVietnamPro-SemiBold.ttf"
 
 
 def subtitle_font(wd: Path) -> tuple[str, str]:
@@ -4079,7 +4079,7 @@ def step_package(wd: Path, force=False):
     script = "\n".join(s.get("vi", "") for s in segs)[:6000]
     st = read_json(wd / "state.json") if (wd / "state.json").exists() else {}
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
-    prompt = prompt_store.render("package", WD, name=st.get("name", ""), terms=terms, script=script)
+    prompt = prompts.render("package", WD, name=st.get("name", ""), terms=terms, script=script)
     try:
         text = llm(prompt, kind="light")
         pkg = parse_json_object(text)
@@ -4220,7 +4220,7 @@ def main():
     wd = Path(a.out)
     wd.mkdir(parents=True, exist_ok=True)
     global WD
-    WD = wd                                    # prompt_store lấy prompt riêng của dự án (nếu có) từ thư mục này
+    WD = wd                                    # ai.prompts lấy prompt riêng của dự án (nếu có) từ thư mục này
     glossary = read_json(Path(a.glossary)) if a.glossary else {}
 
     run = {
@@ -4241,8 +4241,8 @@ def main():
         "package":   lambda f: step_package(wd, f),
     }
     log_environment(a)
-    free = portable.disk_free_gb(wd)
-    print(f"ℹ Ổ chứa dự án còn trống {free:.1f} GB · file tạm: {portable.TMP}", flush=True)
+    free = paths.disk_free_gb(wd)
+    print(f"ℹ Ổ chứa dự án còn trống {free:.1f} GB · file tạm: {paths.TMP}", flush=True)
     if free < 3:
         raise SystemExit(f"✖ Ổ đĩa chứa app chỉ còn {free:.1f} GB trống (cần ít nhất 3 GB để tải model và xử lý video). "
                          "Dọn bớt rồi chạy lại.")

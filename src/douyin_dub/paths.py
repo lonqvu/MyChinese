@@ -11,8 +11,9 @@ import tempfile
 import time
 from pathlib import Path
 
-APP = Path(__file__).resolve().parent         # thư mục code (app/)
-ROOT = APP.parent                             # thư mục gốc của app: .env, cache/, jobs/, web/, prompts/...
+PKG = Path(__file__).resolve().parent         # thư mục code: src/douyin_dub/
+SRC = PKG.parent                              # src/ — đặt vào PYTHONPATH khi chạy các tiến trình con
+ROOT = SRC.parent                             # thư mục gốc của app: .env, cache/, jobs/, web/, prompts/...
 CACHE = ROOT / "cache"
 TOOLS = ROOT / "tools"
 TMP = CACHE / "tmp"
@@ -64,6 +65,12 @@ def clean_tmp(max_age_h: float = 24) -> int:
 
 def disk_free_gb(path: Path = ROOT) -> float:
     return shutil.disk_usage(path).free / 2**30
+
+
+def python_env() -> dict:
+    """Biến môi trường cho tiến trình Python con (pipeline, kiểm tra giọng…): thấy được gói douyin_dub trong src/."""
+    old = os.environ.get("PYTHONPATH", "")
+    return dict(os.environ, PYTHONPATH=os.pathsep.join([str(SRC)] + ([old] if old else [])))
 
 
 apply()

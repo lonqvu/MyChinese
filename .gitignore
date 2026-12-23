@@ -18,3 +18,5 @@ watch.json
 watch.tmp
 profiles.json
 profiles.tmp
+.pytest_cache/
+.ruff_cache/
