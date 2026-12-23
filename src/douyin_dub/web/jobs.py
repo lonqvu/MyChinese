@@ -245,6 +245,7 @@ def get_segments(job_id: str):
             status = "review"
         out.append({"check": s.get("check", ""), "check_kind": s.get("check_kind", ""),
                     "zh_screen": s.get("zh_screen", ""), "zh_fix": s.get("zh_fix", ""), "restored": bool(s.get("restored")),
+                    "ocr": s.get("ocr", ""),
                     "id": s["id"], "start": s["start"], "end": s["end"], "spk": s.get("spk", 0),
                     "speaker": names.get(str(s.get("spk", 0)), ""), "zh": s["zh"], "vi": s.get("vi", ""),
                     "draft": s.get("vi_draft", ""), "sync": status,
