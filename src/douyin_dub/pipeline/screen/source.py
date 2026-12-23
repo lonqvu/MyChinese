@@ -5,8 +5,9 @@ from douyin_dub.pipeline import config as cfg
 from douyin_dub.pipeline.asr import whole_clause
 from douyin_dub.pipeline.config import MISSED_FROM_OCR, SCREEN_EXTRA_TEXT, SR, SUBS_FOLLOW_SCREEN
 from douyin_dub.pipeline.mode import forget_screen_mode, screen_mode, set_screen_mode
+from douyin_dub.pipeline.screen.clean import drop_outro, drop_repeated, fix_with_speech, merge_fragments
 from douyin_dub.pipeline.screen.lines import group_screen_lines, merge_screen_lines, screen_lines
-from douyin_dub.pipeline.util import done, HAN, han_count, read_json, same_line, sh, write_json
+from douyin_dub.pipeline.util import done, duration, HAN, han_count, note_dropped, read_json, same_line, sh, write_json
 
 
 def _covers(line: str, other: str) -> bool:
@@ -89,6 +90,7 @@ def _filter_overlays(wd: Path, overlays: list[dict], region: dict, asr: list[dic
     ht = wd / "hardsub_text.json"
     skit = region.get("dialogue", bool(region) and ht.exists() and len(read_json(ht)) >= 6) if region else False
     kept, cut, spoken = [], [], 0
+    cut_lines: list[dict] = []
     for o in overlays:
         said = bool(asr) and han_count(o["zh"]) >= 2 and _fuzzy_in(o["zh"], _speech_near(asr, o["start"], o["end"]), 0.6)
         if said:
@@ -97,17 +99,20 @@ def _filter_overlays(wd: Path, overlays: list[dict], region: dict, asr: list[dic
             continue
         if skit and not SCREEN_EXTRA_TEXT:
             cut.append(o["zh"])
+            cut_lines.append(o)
             continue
         if "straight" in o:                       # dự án cũ không có dấu hiệu → giữ như trước
             signs = sum(bool(o.get(k)) for k in ("still", "outline_seen", "straight"))
             if signs < 2:
                 cut.append(o["zh"])
+                cut_lines.append(o)
                 continue
         kept.append(o)
     if cut:
         why = ("video có phụ đề lời thoại → chỉ lấy chữ trong dải phụ đề" if skit and not SCREEN_EXTRA_TEXT
                else "không giống chữ chèn: rung theo cảnh / không viền / nghiêng")
         print(f"  Bỏ {len(cut)} chữ ngoài phụ đề ({why}): " + ", ".join(list(dict.fromkeys(cut))[:5]))
+        note_dropped(wd, cut_lines, "Chữ ngoài dải phụ đề: " + why)
     if spoken:
         print(f"  Giữ {spoken} chữ ngoài dải vì khớp tiếng nói (lời thoại in chỗ khác)")
     return kept
@@ -130,6 +135,7 @@ def _mark_unspoken(segs: list[dict], asr: list[dict], voices: list) -> int:
         talking = max(said, heard) >= 0.4 * dur      # có người nói trong phần lớn lúc dòng chữ hiện
         if not talking:
             sg["check"] = "Không nghe thấy ai nói câu này — có thể là chữ trên hình, không phải lời thoại"
+            sg["check_kind"] = "unspoken"
             n += 1
     return n
 
@@ -149,6 +155,11 @@ def step_screen(wd: Path, force=False):
     overlays = read_json(wd / "screen_overlay_text.json") if (wd / "screen_overlay_text.json").exists() else []
     segs = read_json(wd / "segments.zh.json") if (wd / "segments.zh.json").exists() else []
     asr = [s for s in segs if not s.get("from_screen")]          # lời máy nghe được (so với chữ trên hình)
+    if asr:
+        write_json(wd / "asr_text.json", asr)        # giữ lại: chạy lại bước này sau khi đã đổi sang chữ trên hình
+    elif (wd / "asr_text.json").exists():
+        asr = read_json(wd / "asr_text.json")
+    video_sec = duration(wd / "input.mp4") if (wd / "input.mp4").exists() else 0.0
     overlays = _filter_overlays(wd, overlays, region, asr)
     if cfg.TEXT_FROM == "speech":
         write_json(wd / "text_source.json", {"source": "speech", "hybrid_ocr": True})
@@ -165,6 +176,8 @@ def step_screen(wd: Path, force=False):
         ocr_chars = sum(han_count(t["zh"]) for t in {t["zh"]: t for t in ocr}.values())
         ocr_chars += sum(han_count(t["zh"]) for t in overlays)
         if segs and (not region and not overlays or asr_chars >= max(8, 0.35 * ocr_chars)):
+            ocr = drop_repeated(wd, ocr, segs)
+            overlays = drop_outro(wd, drop_repeated(wd, overlays, segs), ocr, video_sec)
             voiced, silent = _add_missed_lines(segs, ocr) if MISSED_FROM_OCR else (0, 0)
             if voiced or silent:
                 print(f"  Phụ đề Trung có {voiced} câu nằm trong khoảng lặng mà nhận dạng giọng nói bỏ sót → bổ sung")
@@ -187,6 +200,7 @@ def step_screen(wd: Path, force=False):
     for line in primary:
         line["band"] = True
     lines = merge_screen_lines(primary, overlays)
+    lines = drop_repeated(wd, drop_outro(wd, lines, primary, video_sec), asr)
     if not lines:
         raise RuntimeError("Không có lời Trung hoặc chữ trên video đọc được.")
     write_json(wd / "hardsub_text.json", primary)
@@ -194,6 +208,15 @@ def step_screen(wd: Path, force=False):
              "zh": line["zh"], "from_screen": True, **({"band": True} if line.get("band") else {}),
              "clauses": [whole_clause(line["zh"], line["start"], line["end"])]}
             for i, line in enumerate(lines)]
+    if not cfg.MEME:
+        n = merge_fragments(segs)
+        if n:
+            print(f"  Ghép {n} mẩu chữ bị tách khỏi dòng phụ đề ngay trước")
+        for i, sg in enumerate(segs):
+            sg["id"] = i
+        n = fix_with_speech(wd, segs, asr)
+        if n:
+            print(f"  Sửa {n} dòng chữ Trung đọc sai / bị cụt theo lời nghe được")
     voices = read_json(wd / "asr_voices.json") if (wd / "asr_voices.json").exists() else []
     nck = _mark_unspoken(segs, asr, voices)
     if nck:

@@ -56,6 +56,7 @@ MEME_FPS = float(os.getenv("MEME_FPS") or "4")      # meme: số khung/giây đ�
 OCR_SKIP_SAME = os.getenv("OCR_SKIP_SAME", "1") != "0"   # khung có nét chữ y hệt khung vừa đọc → không đọc lại
 SCREEN_VOICES = os.getenv("SCREEN_VOICES", "1") != "0"    # lời từ chữ: vẫn tách + nghe giọng để biết ai nói câu nào
 MISSED_FROM_OCR = os.getenv("MISSED_FROM_OCR", "1") != "0"   # bổ sung câu bị nhận dạng giọng nói bỏ sót từ phụ đề in sẵn
+ZH_FIX = os.getenv("ZH_FIX", "1") != "0"                       # AI sửa chữ Trung đọc sai / câu cụt theo lời nghe được
 
 # Chỉ phụ đề + video có phụ đề Trung in sẵn → lời và mốc hiện/tắt lấy theo đúng từng dòng chữ Trung (không mất ý,
 # chữ Việt hiện lâu đúng bằng chữ gốc). 0 = theo giọng nói như cũ.
@@ -81,6 +82,7 @@ PITCH_FOLLOW = float(os.getenv("PITCH_FOLLOW", "0.4"))   # chỉ theo 40% độ 
 LLM_PARALLEL = int(os.getenv("LLM_PARALLEL", "3"))   # số lượt gọi AI cùng lúc khi soát video dài nhiều đoạn (Pro chịu được 2-3)
 TRANSLATE_WHOLE = int(os.getenv("TRANSLATE_WHOLE", "80"))   # ≤ số câu này: dịch/soát cả bài trong 1 lượt gọi AI
 TRANSLATE_CHUNK = int(os.getenv("TRANSLATE_CHUNK", "50"))   # video dài hơn: chia đoạn cỡ này, dịch nối tiếp
+TRANSLATE_CHECK = os.getenv("TRANSLATE_CHECK", "1") != "0"  # soát bản dịch: thiếu số / quá ngắn / tên riêng lạ → dịch lại
 
 
 # ---------------- [5] Phụ đề

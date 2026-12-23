@@ -5,8 +5,8 @@ from pathlib import Path
 import numpy as np
 
 from douyin_dub.pipeline.config import OCR_SKIP_SAME, SCREEN_FPS, SCREEN_GROUP
-from douyin_dub.pipeline.screen.detect import drop_odd_lines, fast_ocr, text_colors
-from douyin_dub.pipeline.util import HAN, han_count, progress, same_line, sh
+from douyin_dub.pipeline.screen.detect import ODD_WHY, drop_odd_lines, fast_ocr, text_colors
+from douyin_dub.pipeline.util import HAN, han_count, note_dropped, progress, same_line, sh
 
 
 def _frame_text(result, y0: int) -> str:
@@ -218,7 +218,10 @@ def screen_lines(wd: Path, region: dict, fps: float = SCREEN_FPS) -> list[dict]:
             xs = np.array(c["xs"], dtype=float)
             line["x1"], line["x2"] = int(np.percentile(xs[:, 0], 20)), int(np.percentile(xs[:, 1], 80))
         out.append(line)
-    return drop_odd_lines(out)
+    odd: list = []
+    out = drop_odd_lines(out, odd)
+    note_dropped(wd, [{**x, "band": True} for x in odd], ODD_WHY)
+    return out
 
 
 
@@ -237,6 +240,11 @@ def group_screen_lines(segs: list, max_lines: int | None = None, gap: float = 0.
               and s["end"] - prev["start"] <= max_sec
               and s.get("vspk") is not None and s.get("vspk") == prev.get("vspk"))   # không biết giọng: không ghép
         if ok:
+            if s.get("zh_screen") or prev.get("zh_screen"):     # giữ chữ đọc gốc của các dòng đã sửa
+                prev["zh_screen"] = prev.get("zh_screen", prev["zh"]) + "，" + s.get("zh_screen", s["zh"])
+                prev["zh_fix"] = "; ".join(x for x in (prev.get("zh_fix"), s.get("zh_fix")) if x)
+            if s.get("check") and not prev.get("check"):
+                prev["check"] = s["check"]
             prev["clauses"] = prev["clauses"] + s["clauses"]
             prev["end"] = s["end"]
             prev["zh"] = prev["zh"] + "，" + s["zh"]

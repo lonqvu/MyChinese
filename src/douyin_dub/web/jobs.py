@@ -243,7 +243,9 @@ def get_segments(job_id: str):
             status = "ok" if all(x == "ok" for x in sts) else "review"
         if s.get("check"):                         # phụ đề không khớp tiếng nói → cần bạn xem
             status = "review"
-        out.append({"check": s.get("check", ""), "id": s["id"], "start": s["start"], "end": s["end"], "spk": s.get("spk", 0),
+        out.append({"check": s.get("check", ""), "check_kind": s.get("check_kind", ""),
+                    "zh_screen": s.get("zh_screen", ""), "zh_fix": s.get("zh_fix", ""), "restored": bool(s.get("restored")),
+                    "id": s["id"], "start": s["start"], "end": s["end"], "spk": s.get("spk", 0),
                     "speaker": names.get(str(s.get("spk", 0)), ""), "zh": s["zh"], "vi": s.get("vi", ""),
                     "draft": s.get("vi_draft", ""), "sync": status,
                     "parts": [{"start": p["start"], "target": p.get("target"), "speech": p.get("speech"),
@@ -265,11 +267,58 @@ def save_segments(job_id: str, edits: dict):
         vi = (vi or "").strip()
         if s and vi and vi != s.get("vi"):
             s["vi"] = vi
+            if s.get("check_kind") == "restored":         # câu thêm lại: bạn đã gõ bản dịch → hết Cần xem
+                s.pop("check", None)
+                s.pop("check_kind", None)
             n += 1
     write_json(f, segs)
     st = read_json(d / "state.json", {})
     save_job_state(d, edited=st.get("edited", 0) + n)
     return {"saved": n}
+
+
+RESTORED_NOTE = ("Câu thêm lại từ mục Chữ đã bỏ, chưa có bản dịch: gõ bản dịch, hoặc bấm Làm lại video để AI dịch")
+
+
+@router.get("/api/jobs/{job_id}/dropped")
+def get_dropped(job_id: str):
+    """Chữ các lớp lọc đã bỏ (logo, biển hiệu, chữ lặp…), chưa thêm lại. k = vị trí trong dropped.json."""
+    items = read_json(job_dir(job_id) / "dropped.json", []) or []
+    return [{"k": k, **it} for k, it in enumerate(items) if not it.get("restored")]
+
+
+@router.post("/api/jobs/{job_id}/dropped/{k}/restore")
+def restore_dropped(job_id: str, k: int):
+    """Đưa 1 dòng đã bỏ trở lại lời thoại (cả bản Trung và bản dịch, nếu đã dịch). Chưa có bản dịch: bạn gõ, hoặc
+    lần Làm lại video tới AI dịch câu đó (pipeline: translate.fill_restored)."""
+    d = job_dir(job_id)
+    if active_task(job_id):
+        raise HTTPException(409, "Dự án đang chạy, đợi xong rồi thêm lại")
+    items = read_json(d / "dropped.json", []) or []
+    if not 0 <= k < len(items) or items[k].get("restored"):
+        raise HTTPException(404, "Không có dòng này")
+    it = items[k]
+    files = [f for f in (d / "segments.zh.json", d / "segments.vi.json") if f.exists()]
+    if not files:
+        raise HTTPException(409, "Dự án chưa có lời thoại")
+    new_id = max((int(s["id"]) for f in files for s in (read_json(f, []) or [])), default=-1) + 1
+    for f in files:
+        segs = read_json(f, []) or []
+        near = min(segs, key=lambda s: abs(s["start"] - it["start"]), default=None)
+        seg = {"id": new_id, "start": it["start"], "end": it["end"], "spk": near.get("spk", 0) if near else 0,
+               "zh": it["zh"], "from_screen": True, "restored": True,
+               **({"band": True} if it.get("band") else {}),
+               "clauses": [{"start": it["start"], "end": it["end"], "speech_end": it["end"], "zh": it["zh"]}]}
+        if near and near.get("vspk") is not None:
+            seg["vspk"] = near["vspk"]
+        if f.name == "segments.vi.json":
+            seg.update({"vi": "", "vi_parts": [], "vi_draft": "", "check": RESTORED_NOTE, "check_kind": "restored"})
+        segs.append(seg)
+        segs.sort(key=lambda s: (s["start"], s["end"]))
+        write_json(f, segs)
+    it["restored"] = True
+    write_json(d / "dropped.json", items)
+    return {"id": new_id}
 
 
 def meme_job(d: Path) -> bool:

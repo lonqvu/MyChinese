@@ -218,7 +218,10 @@ async function viewProject(main, id) {
   }
 
   function syncInfo(s) {
-    if (s.check) return { label: "Không nghe thấy ai nói", cls: "review", title: s.check };
+    if (s.check) {
+      const label = { translate: "Bản dịch cần xem", restored: "Câu thêm lại, chưa dịch" }[s.check_kind] || "Không nghe thấy ai nói";
+      return { label, cls: "review", title: s.check };
+    }
     if (!s.parts.length) return { label: "", cls: "" };
     if (s.sync === "ok") return { label: "Khớp", cls: "" };
     const over = s.parts.some((p) => (p.overflow || 0) > 0.2);
@@ -258,13 +261,14 @@ async function viewProject(main, id) {
         const who = s.speaker || `Người ${s.spk + 1}`;
         return `<div class="line ${S.edits[s.id] !== undefined ? "edited" : ""}" data-id="${s.id}" style="--spk:${spkColor(s.spk)}">
           <div class="t"><button data-seek="${s.start}" aria-label="Phát từ ${fmtTime(s.start)}">${fmtTime(s.start)}</button><span class="who">${esc(who)}</span></div>
-          <div class="zh-line" lang="zh">${esc(s.zh)}</div>
+          <div class="zh-line" lang="zh">${esc(s.zh)}${s.zh_screen ? ` <span class="zh-fixed" title="${esc("Máy đã sửa chữ đọc trên hình: " + (s.zh_fix || ""))}">(trên hình: <s>${esc(s.zh_screen)}</s>)</span>` : ""}</div>
           <textarea class="vi-line" rows="1" lang="vi" aria-label="Câu tiếng Việt lúc ${fmtTime(s.start)}">${esc(S.edits[s.id] ?? s.vi)}</textarea>
           <div class="sync">${lane(s)}<span class="sync-label ${si.cls}"${si.title ? ` title="${esc(si.title)}"` : ""}>${si.label}</span>
             ${s.parts.some((p) => p.wav) ? `<button class="play" data-play="${s.id}" aria-label="Nghe giọng Việt câu này">${ICON.play}</button>` : ""}</div>
         </div>`;
       }).join("")}</div>
-      <div id="savebar"></div>`;
+      <div id="savebar"></div>
+      <div id="dropped"></div>`;
 
     $$("input[name=flt]", box).forEach((r) => (r.onchange = () => { S.filter = r.value; renderLines(); }));
     $("#followChk", box).onchange = (e) => (S.follow = e.target.checked);
@@ -285,6 +289,35 @@ async function viewProject(main, id) {
     }));
     $$("[data-play]", box).forEach((b) => (b.onclick = () => playLine(Number(b.dataset.play), b)));
     renderSavebar();
+    loadDropped();
+  }
+
+  // ---------------- chữ các lớp lọc đã bỏ (logo, biển hiệu, chữ lặp…): xem lại, bấm Thêm lại nếu bỏ nhầm
+  async function loadDropped() {
+    const box = $("#dropped", page);
+    if (!box) return;
+    let items = [];
+    try { items = await api(`/jobs/${id}/dropped`); } catch { items = []; }
+    if (!items.length) { box.innerHTML = ""; return; }
+    box.innerHTML = `<details class="dropped"><summary>Chữ đã bỏ: ${items.length} dòng (máy cho là chữ của cảnh, logo nên không dịch)</summary>
+      <p class="hint">Bỏ nhầm câu thoại thật thì bấm Thêm lại, rồi gõ bản dịch hoặc bấm Làm lại video để AI dịch.</p>
+      <div class="lines">${items.map((it) => `<div class="line dropped-line">
+        <div class="t"><button data-seek="${it.start}" aria-label="Phát từ ${fmtTime(it.start)}">${fmtTime(it.start)}</button></div>
+        <div class="zh-line" lang="zh">${esc(it.zh)}</div>
+        <div class="hint">${esc(it.why)}</div>
+        <div><button class="btn ghost" data-restore="${it.k}">Thêm lại</button></div></div>`).join("")}</div></details>`;
+    $$("[data-seek]", box).forEach((b) => (b.onclick = () => {
+      if (!S.video) return;
+      S.video.currentTime = Number(b.dataset.seek); S.video.play();
+    }));
+    $$("[data-restore]", box).forEach((b) => (b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api(`/jobs/${id}/dropped/${b.dataset.restore}/restore`, { method: "POST" });
+        toast("Đã thêm lại câu này vào lời thoại");
+        await loadSegments();
+      } catch (err) { b.disabled = false; toast(err.message, true); }
+    }));
   }
 
   function autosize(ta) { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + 2 + "px"; }
@@ -328,14 +361,16 @@ async function viewProject(main, id) {
     const box = $("#savebar", page);
     if (!box) return;
     const n = Object.keys(S.edits).length;
-    if (!n) { box.innerHTML = ""; return; }
-    box.innerHTML = `<div class="savebar"><span><b>${n} câu đã sửa.</b> Lưu để đọc lại các câu này và xuất video mới.</span>
-      <span><button class="btn ghost" id="discard">Bỏ sửa</button> <button class="btn primary" id="saveRebuild">Lưu và làm lại video</button></span></div>`;
-    $("#discard", box).onclick = () => { S.edits = {}; renderLines(); };
+    const restored = S.segs.filter((x) => x.check_kind === "restored" && S.edits[x.id] === undefined).length;
+    if (!n && !restored) { box.innerHTML = ""; return; }
+    const msg = [n ? `<b>${n} câu đã sửa.</b>` : "", restored ? `<b>${restored} câu thêm lại chưa dịch</b> (AI dịch khi làm lại video).` : ""].join(" ");
+    box.innerHTML = `<div class="savebar"><span>${msg} Lưu để đọc lại các câu này và xuất video mới.</span>
+      <span>${n ? `<button class="btn ghost" id="discard">Bỏ sửa</button> ` : ""}<button class="btn primary" id="saveRebuild">${n ? "Lưu và làm lại video" : "Làm lại video"}</button></span></div>`;
+    if ($("#discard", box)) $("#discard", box).onclick = () => { S.edits = {}; renderLines(); };
     $("#saveRebuild", box).onclick = async (e) => {
       e.target.disabled = true;
       try {
-        await api(`/jobs/${id}/segments`, { method: "PUT", body: S.edits });
+        if (Object.keys(S.edits).length) await api(`/jobs/${id}/segments`, { method: "PUT", body: S.edits });
         S.edits = {};
         await api(`/jobs/${id}/run`, { body: { mode: "rebuild" } });
         toast("Đã lưu, đang làm lại video");
