@@ -1,7 +1,7 @@
 """Đọc JSON trong câu trả lời của AI (AI hay viết thêm lời, bọc ```json, trả 2 mảng…)."""
 import pytest
 
-from douyin_dub.pipeline.core import parse_json_array, parse_json_object
+from douyin_dub.ai.llm import parse_json_array, parse_json_object
 
 
 def test_array_with_chatter():

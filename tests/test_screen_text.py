@@ -5,7 +5,9 @@ import shutil
 import numpy as np
 
 from conftest import needs_ocr
-from douyin_dub.pipeline import core
+from douyin_dub.pipeline import config
+from douyin_dub.pipeline.screen import detect, lines, source
+from douyin_dub.pipeline.util import sh
 from videos import MEME_CAPS, SHOP_SUBS
 
 
@@ -18,7 +20,7 @@ def test_keep_subtitle_drops_vertical_and_side_text():
     result = [(_box(40, 20, 90, 180), "育果", 0.95),          # biển dọc bên trái
               (_box(300, 80, 420, 130), "老板", 0.97),        # phụ đề giữa khung
               (_box(640, 85, 710, 125), "特价", 0.9)]         # nhãn góc phải, cách xa
-    keep, dropped = core._keep_subtitle(result, img, line_h=50)
+    keep, dropped = lines._keep_subtitle(result, img, line_h=50)
     assert [t for _, t, _ in keep] == ["老板"]
     assert len(dropped) == 2
 
@@ -31,9 +33,9 @@ def test_shop_subtitles_without_signs(media, tmp_path):
     wd = tmp_path / "job"
     (wd / "frames").mkdir(parents=True)
     shutil.copy(media["shop"], wd / "input.mp4")
-    core.sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", "fps=4", wd / "frames" / "%04d.jpg"])
-    region = core._ocr_frames(wd, sorted((wd / "frames").glob("*.jpg")), cv2, RapidOCR, True, 4.0)
-    assert [line["zh"] for line in core.screen_lines(wd, region)] == SHOP_SUBS
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", wd / "input.mp4", "-vf", "fps=4", wd / "frames" / "%04d.jpg"])
+    region = detect._ocr_frames(wd, sorted((wd / "frames").glob("*.jpg")), cv2, RapidOCR, True, 4.0)
+    assert [line["zh"] for line in lines.screen_lines(wd, region)] == SHOP_SUBS
 
 
 @needs_ocr
@@ -41,11 +43,10 @@ def test_meme_keeps_captions_and_label(media, tmp_path, monkeypatch):
     wd = tmp_path / "job"
     wd.mkdir()
     shutil.copy(media["meme"], wd / "input.mp4")
-    monkeypatch.setattr(core, "MEME", True)
-    monkeypatch.setattr(core, "TEXT_FROM", "screen")
-    monkeypatch.setattr(core, "progress", lambda *a, **k: None)
-    core.step_hardsub(wd, force=True)
-    core.step_screen(wd, force=True)
+    monkeypatch.setattr(config, "MEME", True)
+    monkeypatch.setattr(config, "TEXT_FROM", "screen")
+    detect.step_hardsub(wd, force=True)
+    source.step_screen(wd, force=True)
     texts = [s["zh"] for s in json.loads((wd / "segments.zh.json").read_text())]
     assert all(c in texts for _, _, c in MEME_CAPS)
     assert "保险" in texts

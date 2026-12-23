@@ -34,7 +34,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from douyin_dub.pipeline import core as d
+from douyin_dub.pipeline.config import VOICES
+from douyin_dub.pipeline.prosody import load_prosody
+from douyin_dub.pipeline.tts import _tts_one
+from douyin_dub.pipeline.util import read_json
 
 SR = 24000
 
@@ -61,7 +64,7 @@ def make_edge(prosody_on: bool, pros: dict):
     def run(s, ref_path, out):
         p = pros.get(s["id"], {}) if prosody_on else {}
         mp3 = str(out) + ".mp3"
-        asyncio.run(d._tts_one(s["vi"], d.VOICES[s["spk"] % len(d.VOICES)], Path(mp3),
+        asyncio.run(_tts_one(s["vi"], VOICES[s["spk"] % len(VOICES)], Path(mp3),
                                p.get("rate_pct", 0), p.get("pitch_st", 0.0)))
         x = load_audio(mp3)
         os.remove(mp3)
@@ -142,8 +145,8 @@ def main():
     wd = Path(a.wd)
     out_dir = wd / "compare"
     out_dir.mkdir(exist_ok=True)
-    segs = [s for s in d.read_json(wd / "segments.vi.json") if s.get("vi")]
-    pros = d.load_prosody(wd)
+    segs = [s for s in read_json(wd / "segments.vi.json") if s.get("vi")]
+    pros = load_prosody(wd)
     vocals = load_audio(wd / "audio/vocals.wav")
     chosen = pick_segments(segs, pros, a.n)
 

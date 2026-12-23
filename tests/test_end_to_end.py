@@ -1,12 +1,15 @@
 """Chạy cả app như người dùng: lệnh pipeline, máy chủ web tạo dự án, đăng video với khung + tiêu đề.
 AI là AI giả (fake_llm), video là video giả lập → không cần mạng."""
+import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 import urllib.request
 import uuid
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -94,3 +97,21 @@ def test_frame_title_replaced(media, tmp_path):
     assert a.size == b.size
     assert a.crop((0, 100, 1080, 330)).tobytes() != b.crop((0, 100, 1080, 330)).tobytes()   # tiêu đề đã thay
     assert b.getpixel((540, 900))[3] == 0                                                     # lỗ đặt video vẫn trong suốt
+
+
+def _piper_model():
+    m = Path(os.environ.get("PIPER_MODEL", "models/vi_VN-vais1000-medium.onnx"))
+    return m if importlib.util.find_spec("piper") and m.exists() else None
+
+
+@pytest.mark.skipif(_piper_model() is None, reason="cần piper-tts và giọng vi_VN-vais1000-medium (PIPER_MODEL)")
+def test_dub_with_piper(app_root, app_env, media):
+    """Lồng tiếng đủ bước: đọc chữ → dịch → đọc giọng Piper (offline) → khớp thời gian → trộn âm → xuất video."""
+    job = app_root / "jobs" / "dub"
+    app_env["PIPER_MODEL"] = str(_piper_model().resolve())
+    log = run_pipeline(app_root, app_env, media["shop"], job, "--text-from", "screen", "--tts", "piper", "--burn-subs")
+    for step in ("tts", "sync", "mix", "render"):
+        assert f"✓ {step} xong" in log
+    manifest = json.loads((job / "tts" / "manifest.json").read_text())
+    assert len(manifest) == len(SHOP_SUBS)
+    assert (job / "output.mp4").stat().st_size > 10_000

@@ -1,3 +1,3 @@
-from douyin_dub.pipeline.core import main
+from douyin_dub.pipeline.cli import main
 
 main()
