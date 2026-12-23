@@ -348,6 +348,7 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
     for tx in texts:              # bề ngang riêng từng câu (px ảnh OCR) → vùng mờ vừa khít câu, không theo câu dài nhất
         xs = np.array(tx.pop("xs"), dtype=float)
         tx["x1"], tx["x2"] = int(np.median(xs[:, 0])), int(np.median(xs[:, 1]))
+    texts = drop_odd_lines(texts)
     write_json(wd / "hardsub_text.json", texts)
     b = np.array([f[2:6] for f in keep])
     pad = int(H * 0.015)
@@ -382,3 +383,29 @@ def attach_ocr(wd: Path, segs: list) -> int:
             s["ocr"] = " / ".join(hit)
             n += 1
     return n
+
+
+def _text_units(zh: str) -> float:
+    """Bề ngang ước tính của câu, tính theo số chữ Hán (chữ số / chữ Latin hẹp ~ nửa chữ Hán)."""
+    return sum(0.55 if c.isascii() else 1.0 for c in zh if not c.isspace())
+
+
+def drop_odd_lines(lines: list[dict]) -> list[dict]:
+    """Bỏ dòng vừa NHỎ CHỮ hơn hẳn vừa LỆCH khỏi giữa so với phụ đề cả video: đó là chữ của cảnh (logo, chữ
+    trên áo, chữ chạy) lọt vào dải phụ đề lúc không có phụ đề nào hiện để so cùng khung. Phụ đề thật cùng 1 cỡ
+    chữ, căn giữa cùng 1 trục. Chỉ làm khi đủ dòng để biết cỡ / trục chuẩn."""
+    sized = [ln for ln in lines if "x1" in ln and _text_units(ln["zh"]) >= 1]
+    if len(sized) < 8:
+        return lines
+    char_w = float(np.median([(ln["x2"] - ln["x1"]) / _text_units(ln["zh"]) for ln in sized]))
+    axis = float(np.median([(ln["x1"] + ln["x2"]) / 2 for ln in sized]))
+    keep = []
+    for ln in lines:
+        if ln in sized:
+            small = (ln["x2"] - ln["x1"]) / _text_units(ln["zh"]) < 0.85 * char_w
+            off = abs((ln["x1"] + ln["x2"]) / 2 - axis) > 0.6 * char_w
+            if small and off:
+                print(f"  Bỏ chữ không phải phụ đề (nhỏ + lệch giữa): {ln['zh']} @ {ln['start']}s", flush=True)
+                continue
+        keep.append(ln)
+    return keep

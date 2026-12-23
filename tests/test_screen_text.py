@@ -50,3 +50,17 @@ def test_meme_keeps_captions_and_label(media, tmp_path, monkeypatch):
     texts = [s["zh"] for s in json.loads((wd / "segments.zh.json").read_text())]
     assert all(c in texts for _, _, c in MEME_CAPS)
     assert "保险" in texts
+
+
+def test_drop_small_off_center_lines():
+    """Video thật: chữ 海训 (nhỏ hơn, lệch phải) lọt vào dải phụ đề lúc không có phụ đề → bỏ; câu thật giữ hết,
+    kể cả câu ngắn và câu có chữ số."""
+    from douyin_dub.pipeline.screen.detect import drop_odd_lines
+    rows = [("来柚子柚子", 494, 787), ("太甜了太甜了", 465, 810), ("这个大的40一个", 430, 847), ("海训", 692, 776),
+            ("哎好好好", 520, 758), ("我送入", 547, 730), ("海训", 711, 804), ("来哥", 578, 702), ("啊啊", 579, 702),
+            ("兄弟们看一看啊", 357, 849), ("好好好好", 521, 759), ("海训", 642, 737), ("我给我给", 521, 760),
+            ("个", 569, 704), ("哪张是100的", 474, 806)]
+    lines = [{"start": i, "end": i + 1, "zh": z, "x1": a, "x2": b} for i, (z, a, b) in enumerate(rows)]
+    kept = [ln["zh"] for ln in drop_odd_lines(lines)]
+    assert kept == [z for z, *_ in rows if z != "海训"]
+    assert drop_odd_lines(lines[:5]) == lines[:5]          # quá ít dòng để biết cỡ chuẩn → không bỏ gì
