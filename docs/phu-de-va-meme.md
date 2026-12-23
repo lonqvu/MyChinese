@@ -24,6 +24,18 @@ Bước `hardsub` tự dò bằng OCR (1 frame/giây). Nếu video có phụ đ�
 sẽ làm mờ dải đó và đặt phụ đề Việt vào đúng chỗ. Không có thì tự bỏ qua. Kết quả ở `hardsub.json`
 (sửa tay được nếu muốn chỉnh vùng che, hoặc ghi `{}` để tắt).
 
+### Không dịch thiếu, không thêm thừa chữ
+Lời lấy từ phụ đề in sẵn đi qua 4 lớp:
+
+| Lớp | Làm gì | Tắt bằng |
+|---|---|---|
+| 1. Sửa chữ Trung | Mẩu 1 chữ bị tách (多少 / 个) ghép lại; AI so chữ trên hình với lời nghe được, sửa chữ đọc sai (我送入 → 我送人) và bổ sung câu cụt. Chỉ nhận chữ có trong lời nghe được, không bịa. Câu đã sửa hiện chữ cũ bên cạnh: *(trên hình: ~~…~~)* | `ZH_FIX=0` |
+| 2. Soát bản dịch | Câu thiếu số, quá ngắn so với câu gốc, hoặc có tên Hán Việt lạ không có trong bộ quy ước → AI dịch lại; vẫn sai → nhãn **Bản dịch cần xem** | `TRANSLATE_CHECK=0` |
+| 3. Bỏ chữ thừa | Chữ nhỏ + lệch khỏi giữa, logo kênh cuối video, dòng chữ lặp lại nhiều lần mà không ai nói | — |
+| 4. Chữ đã bỏ | Mọi dòng bị bỏ liệt kê cuối tab Lời thoại, kèm lý do. Bỏ nhầm → **Thêm lại**, rồi gõ bản dịch hoặc bấm **Làm lại video** để AI dịch | — |
+
+Lớp 1 và việc bỏ chữ lặp cần lời nghe được (để `SCREEN_VOICES=1`, mặc định bật).
+
 ## Video meme / toàn chữ
 
 Chọn **Video meme / toàn chữ** khi dịch (hoặc gõ `meme` kèm link trên Telegram). App đọc chữ Trung ở mọi chỗ trên hình

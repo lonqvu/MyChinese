@@ -5,6 +5,7 @@ from pathlib import Path
 from douyin_dub.ai import prompts
 from douyin_dub.pipeline import config as cfg
 from douyin_dub.ai.llm import ask_json_array, llm, parse_json_array
+from douyin_dub.pipeline.check import check_translation
 from douyin_dub.pipeline.config import LLM_PARALLEL, SUB_READ_CPS, TRANSLATE_CHUNK, TRANSLATE_WHOLE, VI_CHARS_PER_SEC
 from douyin_dub.pipeline.hanviet import apply_name_fixes
 from douyin_dub.pipeline.prosody import load_prosody
@@ -287,9 +288,55 @@ def _assemble(s: dict, parts: list[str]) -> dict:
     return {"parts": parts, "text": " ".join(parts)}
 
 
+def _heard(wd: Path, segs: list[dict]) -> dict:
+    """Video lấy lời từ chữ trên hình: lời máy nghe được của từng câu (để AI soát lại câu nghi đọc sai chữ)."""
+    p = wd / "asr_text.json"
+    if not p.exists() or not any(s.get("from_screen") for s in segs):
+        return {}
+    asr = read_json(p)
+    return {s["id"]: h for s in segs
+            if (h := "".join(a.get("zh", "") for a in asr if a["start"] < s["end"] + 1 and s["start"] - 1 < a["end"])[:80])}
+
+
+def fill_restored(wd: Path) -> int:
+    """Câu bạn bấm Thêm lại (mục Chữ đã bỏ) mà chưa gõ bản dịch → AI dịch riêng những câu đó, có ngữ cảnh câu trước."""
+    p = wd / "segments.vi.json"
+    if not p.exists():
+        return 0
+    segs = read_json(p)
+    miss = [s for s in segs if s.get("restored") and not (s.get("vi") or "").strip()]
+    if not miss:
+        return 0
+    print(f"  dịch {len(miss)} câu bạn đã thêm lại")
+    terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
+    cps = SUB_READ_CPS if cfg.SUBS_ONLY else calibrate_cps(wd)
+    sheet = load_sheet(wd)
+    done_vi = {s["id"]: (s.get("vi_parts") or [s.get("vi", "")]) for s in segs if (s.get("vi") or "").strip()}
+    out: dict = {}
+    for s in miss:
+        prompt = prompts.render("translate", wd, terms=terms, sheet=sheet, context=_context(segs, segs.index(s), done_vi),
+                                items=_items([s], cps))
+        try:
+            _collect(ask_json_array(prompt), {s["id"]: s}, out)
+        except ValueError as e:
+            print(f"  ! Không dịch được câu {s['zh']} ({str(e)[:120]})", flush=True)
+    n = 0
+    for s in miss:
+        if out.get(s["id"]):
+            a = _assemble(s, out[s["id"]])
+            s["vi_parts"], s["vi"], s["vi_draft"] = a["parts"], a["text"], a["text"]
+            if s.get("check_kind") == "restored":
+                s.pop("check", None)
+                s.pop("check_kind", None)
+            n += 1
+    write_json(p, segs)
+    return n
+
+
 def step_translate(wd: Path, review: bool = True, force=False):
     print("[4] Dịch sang tiếng Việt (theo từng vế)")
     if done(wd, "segments.vi.json", force=force):
+        fill_restored(wd)
         return
     segs = read_json(wd / "segments.zh.json")
     if attach_ocr(wd, segs):
@@ -325,6 +372,9 @@ def step_translate(wd: Path, review: bool = True, force=False):
         for s in segs:
             if s["id"] in final:
                 final[s["id"]] = [apply_name_fixes(p, fx, s["zh"]) for p in final[s["id"]]]
+    redone, flagged = check_translation(wd, segs, final, terms, sh, sheet, heard=_heard(wd, segs))
+    if redone or flagged:
+        print(f"  soát bản dịch: dịch lại {redone} câu, {flagged} câu gắn Cần xem")
     for s in segs:
         d_ = _assemble(dict(s), draft.get(s["id"], []))
         f_ = _assemble(s, final.get(s["id"], []))

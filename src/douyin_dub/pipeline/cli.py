@@ -23,7 +23,7 @@ from douyin_dub.pipeline.separate import step_separate
 from douyin_dub.pipeline.subtitle import step_subtitle
 from douyin_dub.pipeline.sync import step_sync
 from douyin_dub.pipeline.terms import step_terms
-from douyin_dub.pipeline.translate import step_translate
+from douyin_dub.pipeline.translate import fill_restored, step_translate
 from douyin_dub.pipeline.tts import step_tts
 from douyin_dub.pipeline.util import free_gpu, read_json, reset_progress
 from douyin_dub.pipeline.voices import step_voices
@@ -270,6 +270,7 @@ def main():
               + ("; có phụ đề Trung in sẵn thì chữ Việt theo đúng từng dòng chữ gốc" if SUBS_FOLLOW_SCREEN and not cfg.MEME else ""),
               flush=True)
     if a.rebuild:
+        fill_restored(wd)                      # câu bạn bấm Thêm lại mà chưa gõ bản dịch → AI dịch trước
         names = plan(REBUILD)
         timings = run_steps(names, True)
     else:

@@ -250,6 +250,11 @@ details.more > summary::-webkit-details-marker { display: none; }
 .t button:hover { color: var(--ink); text-decoration: underline; }
 .who { font-size: 12px; font-weight: 600; color: var(--spk); }
 .zh-line { font-family: var(--font-zh); color: var(--ink-2); font-size: 14.5px; padding-right: 64px; }
+.zh-fixed { font-size: 12.5px; color: var(--ink-3, #8a8a8a); }
+.dropped { margin-top: 18px; }
+.dropped summary { cursor: pointer; font-weight: 600; color: var(--ink-2); padding: 6px 0; }
+.dropped .hint { font-size: 13px; color: var(--ink-2); margin: 4px 0 10px; }
+.dropped-line .hint { margin: 0; }
 .vi-line { width: 100%; border: 1px solid transparent; border-radius: var(--r-s); padding: 5px 8px; margin-left: -9px; resize: none; overflow: hidden; background: transparent; line-height: 1.5; font-size: 15.5px; font-weight: 500; min-height: 0; }
 .vi-line:hover { border-color: var(--line); }
 .vi-line:focus-visible { background: var(--surface); }

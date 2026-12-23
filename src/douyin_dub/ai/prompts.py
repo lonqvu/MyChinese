@@ -26,6 +26,10 @@ FORMAT = {
     "roles": ('Chỉ trả về JSON object: {"characters": [{"name": "...", "who": "..."}], '
               '"lines": [{"id": 0, "who": "<tên nhân vật>", "to": "<tên nhân vật hoặc khán giả>"}], '
               '"address": [{"from": "<tên>", "to": "<tên>", "self": "...", "other": "..."}]}'),
+    "fix_zh": ('Chỉ trả JSON array các dòng đã sửa: [{"id": <id>, "zh": "chữ Trung đã sửa", "why": "lý do ngắn, tiếng Việt"}] '
+               '(không sửa dòng nào thì trả [])'),
+    "recheck": ('Chỉ trả JSON array: [{"id": <id>, "parts": [...]}] hoặc [{"id": <id>, "unclear": "lý do ngắn"}] '
+                'cho câu không đoán được nghĩa'),
     "translate": 'Chỉ trả về JSON array: [{"id": <id>, "parts": ["vế 1", "vế 2", ...]}]',
     "review": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "repair_counts": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',

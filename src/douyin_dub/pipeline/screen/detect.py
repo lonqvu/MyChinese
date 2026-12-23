@@ -7,7 +7,7 @@ import numpy as np
 from douyin_dub.pipeline import config as cfg
 from douyin_dub.pipeline.config import MEME_FPS, OVERLAY_MIN_H, SUB_MATCH_STYLE
 from douyin_dub.pipeline.mode import screen_mode
-from douyin_dub.pipeline.util import done, HAN, han_count, progress, read_json, same_line, sh, write_json
+from douyin_dub.pipeline.util import done, HAN, han_count, note_dropped, progress, read_json, same_line, sh, write_json
 
 
 def step_hardsub(wd: Path, force=False):
@@ -20,6 +20,7 @@ def step_hardsub(wd: Path, force=False):
         write_json(wd / "screen_overlay_text.json", [])
         print("  (skip — đã có hardsub.json)")
         return
+    (wd / "dropped.json").unlink(missing_ok=True)      # đọc chữ lại từ đầu → danh sách chữ đã bỏ cũng làm lại
     try:
         import cv2
         from rapidocr_onnxruntime import RapidOCR
@@ -348,7 +349,9 @@ def _ocr_frames(wd: Path, frames: list, cv2, RapidOCR, wide: bool, fps: float = 
     for tx in texts:              # bề ngang riêng từng câu (px ảnh OCR) → vùng mờ vừa khít câu, không theo câu dài nhất
         xs = np.array(tx.pop("xs"), dtype=float)
         tx["x1"], tx["x2"] = int(np.median(xs[:, 0])), int(np.median(xs[:, 1]))
-    texts = drop_odd_lines(texts)
+    odd: list = []
+    texts = drop_odd_lines(texts, odd)
+    note_dropped(wd, odd, ODD_WHY)
     write_json(wd / "hardsub_text.json", texts)
     b = np.array([f[2:6] for f in keep])
     pad = int(H * 0.015)
@@ -390,7 +393,10 @@ def _text_units(zh: str) -> float:
     return sum(0.55 if c.isascii() else 1.0 for c in zh if not c.isspace())
 
 
-def drop_odd_lines(lines: list[dict]) -> list[dict]:
+ODD_WHY = "Chữ nhỏ hơn và lệch khỏi giữa so với phụ đề của video (chữ của cảnh, logo)"
+
+
+def drop_odd_lines(lines: list[dict], dropped: list | None = None) -> list[dict]:
     """Bỏ dòng vừa NHỎ CHỮ hơn hẳn vừa LỆCH khỏi giữa so với phụ đề cả video: đó là chữ của cảnh (logo, chữ
     trên áo, chữ chạy) lọt vào dải phụ đề lúc không có phụ đề nào hiện để so cùng khung. Phụ đề thật cùng 1 cỡ
     chữ, căn giữa cùng 1 trục. Chỉ làm khi đủ dòng để biết cỡ / trục chuẩn."""
@@ -406,6 +412,8 @@ def drop_odd_lines(lines: list[dict]) -> list[dict]:
             off = abs((ln["x1"] + ln["x2"]) / 2 - axis) > 0.6 * char_w
             if small and off:
                 print(f"  Bỏ chữ không phải phụ đề (nhỏ + lệch giữa): {ln['zh']} @ {ln['start']}s", flush=True)
+                if dropped is not None:
+                    dropped.append(ln)
                 continue
         keep.append(ln)
     return keep

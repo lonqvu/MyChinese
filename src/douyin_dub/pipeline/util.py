@@ -71,6 +71,25 @@ def write_json(p, data):
 HAN = re.compile(r"[一-鿿]")
 
 
+def note_dropped(wd: Path, items: list[dict], why: str):
+    """Ghi lại chữ bị các lớp lọc bỏ đi vào dropped.json → app liệt kê ở mục "Chữ đã bỏ", bấm Thêm lại được.
+    Không ghi trùng (cùng chữ, cùng lúc)."""
+    if not items:
+        return
+    p = Path(wd) / "dropped.json"
+    old = read_json(p) if p.exists() else []
+    seen = {(d["zh"], round(d["start"], 1)) for d in old}
+    for it in items:
+        key = (it["zh"], round(float(it["start"]), 1))
+        if key in seen or not it["zh"].strip():
+            continue
+        seen.add(key)
+        old.append({"start": round(float(it["start"]), 2), "end": round(float(it["end"]), 2), "zh": it["zh"],
+                    "why": why, **({"band": True} if it.get("band") else {})})
+    old.sort(key=lambda d: d["start"])
+    write_json(p, old)
+
+
 def han_count(text: str) -> int:
     return len(HAN.findall(text))
 

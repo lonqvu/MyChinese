@@ -21,7 +21,9 @@ src/douyin_dub/
     config.py        MỌI cài đặt đọc từ .env, chia nhóm theo bước + chế độ lần chạy (cfg.MEME, cfg.SUBS_ONLY…)
     ingest, separate, asr, prosody, voices, terms, translate, tts, sync, subtitle, mix, render, package
                      mỗi bước 1 file, hàm chính là step_<tên>(wd, force)
-    screen/          đọc chữ Trung trên hình: detect (dò dải phụ đề), lines (đọc từng dòng), source (chọn lời)
+    screen/          đọc chữ Trung trên hình: detect (dò dải phụ đề), lines (đọc từng dòng), source (chọn lời),
+                     clean (sửa chữ đọc sai, bỏ logo / chữ lặp)
+    check.py         soát bản dịch: thiếu số, quá ngắn, tên riêng lạ → dịch lại / Cần xem
     overlay.py       chữ Việt in đè, che chữ Trung, phụ đề .ass kiểu meme
     hanviet, seedvc, elevenlabs, speakers, segments, mode, util
   web/               máy chủ FastAPI cho giao diện
