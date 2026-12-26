@@ -116,7 +116,7 @@ def panel_frame_png(out: Path) -> Path:
     d.rounded_rectangle((200, 100, 1050, 230), radius=60, fill=(255, 244, 205), outline=(250, 200, 30), width=10)
     d.ellipse((950, 125, 1030, 205), fill=(240, 150, 140))                     # biểu tượng trong ô
     d.ellipse((20, 70, 230, 260), fill=(200, 200, 205))                        # hình trang trí đè đầu ô
-    d.text((560, 165), "TIÊU ĐỀ VIDEO Ở ĐÂY", font=ImageFont.truetype(VN_FONT, 64), fill=(60, 30, 20), anchor="mm")
+    d.text((590, 165), "TIÊU ĐỀ VIDEO Ở ĐÂY", font=ImageFont.truetype(VN_FONT, 58), fill=(60, 30, 20), anchor="mm")
     d.rounded_rectangle((30, 250, 1050, 1690), radius=50, fill=(250, 200, 30))
     d.rounded_rectangle((42, 262, 1038, 1678), radius=42, fill=(0, 0, 0, 0))
     im.save(out)

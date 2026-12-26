@@ -155,6 +155,25 @@ def test_opaque_frame_gets_transparent_hole(media, tmp_path):
     assert Image.open(out).size == (1080, 1920)                        # 941x1672 phóng đúng 1080x1920, không ra 1919
 
 
+def test_opaque_frame_hole_same_color_as_background(tmp_path):
+    """Khung 3:4, trong ô đặt video cùng màu nền khung; hình trang trí viền đen đè lên viền vàng của ô (nối thông
+    trong/ngoài ô qua nét đen) → vẫn tách đúng ô, không lan ra cả nền."""
+    from PIL import ImageDraw
+    from douyin_dub import publish
+    im = Image.new("RGB", (1086, 1448), (9, 15, 26))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((15, 465, 1070, 1005), radius=50, outline=(254, 206, 52), width=16)
+    for cx, cy in ((80, 480), (1005, 985)):                  # bàn chân: viền đen dày nối trong/ngoài ô
+        d.ellipse((cx - 40, cy - 40, cx + 40, cy + 40), fill=(255, 255, 255), outline=(0, 0, 8), width=8)
+        d.line((cx - 60, cy, cx + 60, cy), fill=(0, 0, 8), width=6)
+    src, out = tmp_path / "k.png", tmp_path / "k_trong.png"
+    im.save(src)
+    assert publish.make_transparent_hole(src, out)
+    h = publish.frame_hole(out)
+    assert 25 <= h["x"] <= 45 and 470 <= h["y"] <= 495 and 990 <= h["w"] <= 1040 and 490 <= h["h"] <= 535
+    assert Image.open(out).getpixel((300, 1200))[3] == 255     # nền ngoài ô không bị làm trong suốt
+
+
 def _piper_model():
     m = Path(os.environ.get("PIPER_MODEL", "models/vi_VN-vais1000-medium.onnx"))
     return m if importlib.util.find_spec("piper") and m.exists() else None

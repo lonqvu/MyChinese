@@ -96,10 +96,22 @@ def make_transparent_hole(src: Path, out: Path) -> bool:
     same = (np.abs(a.astype(np.int16) - c).max(2) < 30).astype(np.uint8)
     if not same[H // 2, W // 2]:
         return False
-    ff, m = same.copy(), np.zeros((H + 2, W + 2), np.uint8)
-    cv2.floodFill(ff, m, (W // 2, H // 2), 2)
-    hole = cv2.morphologyEx((ff == 2).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-    if hole.mean() < 0.2:
+    hole = None
+    for k in (1, 9, 21):        # ô cùng màu nền khung: nét viền tối của hình trang trí có thể nối thông trong/ngoài ô
+        core = cv2.erode(same, np.ones((k, k), np.uint8)) if k > 1 else same.copy()   # → co lại để cắt chỗ nối mảnh
+        if not core[H // 2, W // 2]:
+            break
+        ff, m = core.copy(), np.zeros((H + 2, W + 2), np.uint8)
+        cv2.floodFill(ff, m, (W // 2, H // 2), 2)
+        reg = (ff == 2).astype(np.uint8)
+        ys, xs = np.where(reg)
+        if min(xs.min(), ys.min()) <= 2 or xs.max() >= W - 3 or ys.max() >= H - 3:
+            continue                                         # chạm mép ảnh → đã lan ra nền ngoài khung
+        if k > 1:
+            reg = cv2.dilate(reg, np.ones((k, k), np.uint8)) & same
+        hole = cv2.morphologyEx(reg, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        break
+    if hole is None or hole.mean() < 0.12:
         return False
     hole = cv2.dilate(hole, np.ones((5, 5), np.uint8))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -282,13 +294,20 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
         X0, Y0, X1, Y1 = max(x0 - 6, 0), max(y0 - e, 0), min(x1 + 6, W), min(y1 + e, hole["y"])
         reg = lum[Y0:Y1, X0:X1]
         bg = float(np.median(reg))
-        sub = (np.abs(reg - bg) > 14).astype(np.uint8)
-        n, lab, st, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+        diff = np.abs(reg - bg)
+        sub = (diff > 14).astype(np.uint8)
+        strong = (diff > 60).astype(np.uint8)      # nét đậm: bóng mờ dưới hình trang trí không nối được dấu chữ vào hình
+        n, lab, st, _ = cv2.connectedComponentsWithStats(strong, connectivity=8)
         hh, ww = sub.shape
-        for k in range(1, n):                       # viền ô / đường kẻ chạy ra ngoài vùng chữ → không phải chữ, giữ
+        for k in range(1, n):                       # viền ô / hình chạy ra ngoài vùng chữ → không phải chữ, giữ
             x, y, w, h = st[k, :4]
-            if x == 0 or y == 0 or x + w >= ww or y + h >= hh:
-                sub[lab == k] = 0
+            cy_ = Y0 + y + h / 2
+            col = rgb[Y0:Y1, X0:X1][lab == k].mean(0)
+            if (x == 0 or y == 0 or x + w >= ww or y + h >= hh
+                    or not (y0 <= cy_ <= y1)                    # nằm ngoài dòng chữ (viền ô phía trên / dưới)
+                    or np.abs(col - np.array(l.get("color", col))).max() > 90):   # khác màu chữ (vd đệm chân mèo)
+                strong[lab == k] = 0
+        sub &= cv2.dilate(strong, np.ones((7, 7), np.uint8))   # nét chữ + quầng mờ sát nét
         mask[Y0:Y1, X0:X1] |= sub
     _erase(rgba, cv2.dilate(mask * 255, np.ones((13, 13), np.uint8)))   # cả quầng mờ quanh nét chữ
 
@@ -309,8 +328,12 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
         if panel:                                 # ô tiêu đề có màu riêng (vd ô kem giữa mèo và bàn chân)
             px0, py0, px1, py1 = panel
             if px1 - px0 < avail_w or py1 - py0 < avail_h:
-                avail_w, avail_h = min(avail_w, px1 - px0), min(avail_h, py1 - py0)
-                cx, cy, boxed = (px0 + px1) / 2, (py0 + py1) / 2, True
+                avail_h = min(avail_h, py1 - py0)
+                if px0 < cx < px1:                  # giữ tâm chữ mẫu (người vẽ khung đặt chữ ở đó), bề ngang đối xứng
+                    avail_w = min(avail_w, 2 * min(cx - px0, px1 - cx))
+                if avail_w < (px1 - px0) * 0.6:     # tâm chữ mẫu quá lệch → căn giữa phần trống
+                    cx, avail_w = (px0 + px1) / 2, min(max(X1 - X0, W * 0.86), px1 - px0)
+                cy, boxed = (py0 + py1) / 2, True
         fs0 = max(12, int(lh0 * 0.74))              # cỡ chữ gốc (ô chữ OCR ≈ 1.35 × cỡ chữ)
         words = title.split()
         best = None
@@ -480,10 +503,10 @@ def _probe_size(mp4: Path) -> tuple[int, int]:
 
 
 def frame_filter(hole: dict, vw: int, vh: int) -> str:
-    """Video vào chỗ trống của khung: cùng tỷ lệ (lệch < ~20%) → phủ kín, cắt chút mép; lệch nhiều (video ngang
+    """Video vào chỗ trống của khung: cùng tỷ lệ (lệch < ~8%) → phủ kín, cắt chút mép; lệch nhiều (video ngang
     trong khung dọc) → video nguyên khung ở giữa, phần dư lấp bằng chính video làm mờ. Rồi phủ ảnh khung lên trên."""
     W, H, x, y, w, h = (hole[k] for k in ("W", "H", "x", "y", "w", "h"))
-    if abs(math.log((vw / vh) / (w / h))) < 0.18:
+    if abs(math.log((vw / vh) / (w / h))) < 0.08:   # chỉ cắt tối đa ~8% (cắt nhiều mất phụ đề ở đáy video)
         v = f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1[v]"
     else:
         v = (f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
