@@ -85,8 +85,11 @@ def make_transparent_hole(src: Path, out: Path) -> bool:
     import numpy as np
     from PIL import Image
     im = Image.open(src).convert("RGB")
-    if im.width < 1080:
-        im = im.resize((1080, round(im.height * 1080 / im.width)), Image.LANCZOS)
+    if abs(im.width / im.height - 9 / 16) < 0.02:          # gần 9:16 → đúng 1080x1920 (lệch 1px ra video 1918)
+        im = im.resize((1080, 1920), Image.LANCZOS)
+    elif im.width < 1080:
+        h = round(im.height * 1080 / im.width / 2) * 2       # chiều cao chẵn (video yuv420 cần số chẵn)
+        im = im.resize((1080, h), Image.LANCZOS)
     a = np.array(im)
     H, W = a.shape[:2]
     c = np.median(a[H // 2 - 20:H // 2 + 20, W // 2 - 20:W // 2 + 20].reshape(-1, 3), 0)

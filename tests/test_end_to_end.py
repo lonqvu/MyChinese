@@ -152,6 +152,7 @@ def test_opaque_frame_gets_transparent_hole(media, tmp_path):
     hole = publish.frame_hole(out)
     assert hole["W"] == 1080 and abs(hole["x"] - 40) <= 6 and abs(hole["y"] - 260) <= 8 and hole["h"] > 1380
     assert Image.open(out).getpixel((540, 1000))[3] == 0 and Image.open(out).getpixel((540, 160))[3] == 255
+    assert Image.open(out).size == (1080, 1920)                        # 941x1672 phóng đúng 1080x1920, không ra 1919
 
 
 def _piper_model():
