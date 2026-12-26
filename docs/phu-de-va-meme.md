@@ -29,12 +29,12 @@ Lời lấy từ phụ đề in sẵn đi qua 4 lớp:
 
 | Lớp | Làm gì | Tắt bằng |
 |---|---|---|
-| 1. Sửa chữ Trung | **Chữ trên hình là chính, lời nghe được chỉ để so.** Mẩu 1 chữ bị tách (多少 / 个) ghép lại; dòng đọc sai khác hẳn nghĩa lời nghe được thì AI thay đúng chữ sai (我送入 → 我送人), không bổ sung / viết lại câu. Câu đã sửa hiện chữ cũ bên cạnh: *(trên hình: ~~…~~)* | `ZH_FIX=0` |
+| 1. Sửa chữ Trung | **Chữ trên hình là chính, lời nghe được chỉ để so.** Mẩu 1 chữ bị tách (多少 / 个) ghép lại; chữ đọc nhầm hiển nhiên thành cụm vô nghĩa (也不兴定 → 也不一定, không cần lời nghe được) hoặc dòng khác hẳn nghĩa lời nghe được (我送入 → 我送人) thì AI thay đúng chữ sai, không bổ sung / viết lại câu. Câu đã sửa hiện chữ cũ bên cạnh: *(trên hình: ~~…~~)* | `ZH_FIX=0` |
 | 2. Soát bản dịch | Câu thiếu số, quá ngắn so với câu gốc, hoặc có tên Hán Việt lạ không có trong bộ quy ước → AI dịch lại; vẫn sai → nhãn **Bản dịch cần xem** | `TRANSLATE_CHECK=0` |
 | 3. Bỏ chữ thừa | Chữ nhỏ + lệch khỏi giữa, logo kênh cuối video, dòng chữ lặp lại nhiều lần mà không ai nói | — |
 | 4. Chữ đã bỏ | Mọi dòng bị bỏ liệt kê cuối tab Lời thoại, kèm lý do. Bỏ nhầm → **Thêm lại**, rồi gõ bản dịch hoặc bấm **Làm lại video** để AI dịch | — |
 
-Lớp 1 và việc bỏ chữ lặp cần lời nghe được (để `SCREEN_VOICES=1`, mặc định bật).
+Phần so với lời nghe được của lớp 1 và việc bỏ chữ lặp cần app nghe giọng (`SCREEN_VOICES=1`, mặc định bật).
 
 Video lồng tiếng / thuyết minh (lời lấy theo giọng nói để khớp thời gian): phụ đề trên hình vẫn là bản chính để dịch,
 lời nghe được chỉ dùng để chia vế. Tab Lời thoại hiện phụ đề trên hình, kèm *(nghe được: …)* để so.

@@ -81,3 +81,43 @@ def frame_png(out: Path) -> Path:
     d.rectangle((0, 420, 1079, 1500), fill=(0, 0, 0, 0))
     im.save(out)
     return out
+
+
+VN_FONT = str(Path(__file__).resolve().parent.parent / "web" / "fonts" / "BeVietnamPro-SemiBold.ttf")
+
+
+def channel_frame_png(out: Path) -> Path:
+    """Khung giống khung thật của người dùng: dưới video có ô vàng "TẬP 01" + 2 đường kẻ vàng hai bên, dòng
+    "@kenhcuaban", dòng "THEO DÕI ĐỂ XEM PHẦN TIẾP THEO" và đường cong vàng ở góc phải."""
+    gold, ink = (236, 196, 60, 255), (25, 25, 25, 255)
+    im = Image.new("RGBA", (1080, 1920), (18, 18, 20, 255))
+    d = ImageDraw.Draw(im)
+    big, small = ImageFont.truetype(VN_FONT, 46), ImageFont.truetype(VN_FONT, 30)
+    d.text((540, 150), "Cụ ông liều mạng tặng khăn", font=big, fill=(255, 255, 255), anchor="mm")
+    d.text((540, 215), "len cho người mình thương", font=big, fill=(240, 200, 60), anchor="mm")
+    d.rectangle((40, 330, 1039, 1440), fill=(0, 0, 0, 0))
+    d.rectangle((150, 1528, 360, 1532), fill=gold)                       # đường kẻ trái
+    d.rectangle((720, 1528, 930, 1532), fill=gold)                       # đường kẻ phải
+    d.rounded_rectangle((395, 1495, 685, 1565), radius=35, fill=gold)    # ô nhãn tập
+    d.text((540, 1530), "TẬP 01", font=big, fill=ink, anchor="mm")
+    d.text((540, 1625), "@kenhcuaban", font=big, fill=(255, 255, 255), anchor="mm")
+    d.text((540, 1700), "T H E O   D Õ I   Đ Ể   X E M   P H Ầ N   T I Ế P   T H E O", font=small,
+           fill=(235, 235, 235), anchor="mm")
+    d.arc((700, 1500, 1040, 1860), start=0, end=90, fill=gold, width=6)  # đường cong góc phải dưới
+    im.save(out)
+    return out
+
+
+def panel_frame_png(out: Path) -> Path:
+    """Khung kiểu "mèo": tiêu đề chữ nâu đậm trong ô màu kem có viền vàng, biểu tượng tròn ở mép phải ô,
+    hình trang trí bên trái đè lên đầu ô, nền khung tối."""
+    im = Image.new("RGBA", (1080, 1920), (28, 28, 28, 255))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((200, 100, 1050, 230), radius=60, fill=(255, 244, 205), outline=(250, 200, 30), width=10)
+    d.ellipse((950, 125, 1030, 205), fill=(240, 150, 140))                     # biểu tượng trong ô
+    d.ellipse((20, 70, 230, 260), fill=(200, 200, 205))                        # hình trang trí đè đầu ô
+    d.text((590, 165), "TIÊU ĐỀ VIDEO Ở ĐÂY", font=ImageFont.truetype(VN_FONT, 58), fill=(60, 30, 20), anchor="mm")
+    d.rounded_rectangle((30, 250, 1050, 1690), radius=50, fill=(250, 200, 30))
+    d.rounded_rectangle((42, 262, 1038, 1678), radius=42, fill=(0, 0, 0, 0))
+    im.save(out)
+    return out
