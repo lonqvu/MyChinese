@@ -156,6 +156,25 @@ def _wrap(words: list[str], k: int, width) -> list[str]:
     return best
 
 
+def _erase(rgba, mask):
+    """Xoá vùng `mask` (uint8, >0 = xoá) trên ảnh khung RGBA tại chỗ: lấp bằng màu nền làm mượt lấy từ chỗ KHÔNG
+    bị xoá ngay quanh đó, bỏ cả điểm sáng (đường kẻ, hoạ tiết) để không loang màu vào (nền khung thường phẳng /
+    chuyển màu nhẹ)."""
+    import cv2
+    import numpy as np
+    rgb = np.ascontiguousarray(rgba[:, :, :3])
+    lum = rgb.astype(np.float32).mean(2)
+    near = cv2.dilate(mask, np.ones((61, 61), np.uint8)) > 0
+    base = float(np.median(lum[near & (mask == 0)])) if (near & (mask == 0)).any() else 0.0
+    keep = ((mask == 0) & (lum < base + 18)).astype(np.float32)
+    num = cv2.GaussianBlur(rgb.astype(np.float32) * keep[:, :, None], (0, 0), 18)
+    den = cv2.GaussianBlur(keep, (0, 0), 18)[:, :, None]
+    fill = np.where(den > 1e-3, num / np.maximum(den, 1e-3), cv2.inpaint(rgb, mask, 5, cv2.INPAINT_TELEA))
+    soft = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 2)[:, :, None]
+    rgba[:, :, :3] = np.clip(fill * soft + rgb.astype(np.float32) * (1 - soft), 0, 255).astype(np.uint8)
+    rgba[:, :, 3] = np.where(mask > 0, 255, rgba[:, :, 3])
+
+
 def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | None = None) -> bool:
     """Ảnh khung mới: xoá tiêu đề mẫu phía trên video, viết tiêu đề của video vào đúng chỗ đó (giữ màu từng dòng,
     căn giữa, tự co chữ). Không thấy chữ trên khung → False (dùng khung gốc)."""
@@ -178,19 +197,7 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
         reg = lum[Y0:Y1, X0:X1]
         bg = float(np.median(reg))
         mask[Y0:Y1, X0:X1] |= (np.abs(reg - bg) > 14).astype(np.uint8)
-    mask = cv2.dilate(mask * 255, np.ones((13, 13), np.uint8))   # cả quầng mờ quanh nét chữ
-    near = cv2.dilate(mask, np.ones((61, 61), np.uint8)) > 0
-    base = float(np.median(lum[near & (mask == 0)])) if (near & (mask == 0)).any() else 0.0
-    keep = ((mask == 0) & (lum < base + 18)).astype(np.float32)   # lấp: màu nền làm mượt lấy từ chỗ KHÔNG có chữ,
-    # bỏ cả điểm sáng (đường kẻ, hoạ tiết) để không bị loang màu vào chỗ xoá (nền khung
-    num = cv2.GaussianBlur(rgb.astype(np.float32) * keep[:, :, None], (0, 0), 18)   # thường phẳng / chuyển màu nhẹ)
-    den = cv2.GaussianBlur(keep, (0, 0), 18)[:, :, None]
-    fill = np.where(den > 1e-3, num / np.maximum(den, 1e-3), cv2.inpaint(rgb, mask, 5, cv2.INPAINT_TELEA))
-    soft = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 2)[:, :, None]
-    rgb = np.clip(fill * soft + rgb.astype(np.float32) * (1 - soft), 0, 255).astype(np.uint8)
-    rgba[:, :, :3] = rgb
-    alpha_keep = rgba[:, :, 3].copy()
-    rgba[:, :, 3] = np.where(mask > 0, 255, alpha_keep)
+    _erase(rgba, cv2.dilate(mask * 255, np.ones((13, 13), np.uint8)))   # cả quầng mờ quanh nét chữ
 
     title = clean_title(title)
     img = Image.fromarray(rgba, "RGBA")
@@ -237,16 +244,128 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
     return True
 
 
+EPISODE_RE = re.compile(r"(t[aạậâấầ]p|ep\.?|episode|phần)\s*\d+", re.I)
+
+
+def _lines_below(rgba, hole: dict) -> list[dict]:
+    """Các dòng chữ PHÍA DƯỚI chỗ đặt video: {box, text}."""
+    import numpy as np
+    rgb = (rgba[:, :, :3].astype(np.float32) * (rgba[:, :, 3:4] / 255.0)).astype(np.uint8)
+    res, _ = _ocr()(rgb[:, :, ::-1].copy())
+    out = []
+    for poly, txt, sc in res or []:
+        pts = np.array(poly, dtype=np.float32)
+        (x0, y0), (x1, y1) = pts.min(0), pts.max(0)
+        if y0 >= hole["y"] + hole["h"] - 4 and sc >= 0.5:
+            out.append({"box": [int(x0), int(y0), int(x1), int(y1)], "text": txt.strip()})
+    return out
+
+
+def _badge_mask(rgba, box: list[int]):
+    """Vùng nhãn chứa dòng chữ `box` (vd ô vàng "TẬP 01") + đường kẻ trang trí cùng hàng hai bên."""
+    import cv2
+    import numpy as np
+    H, W = rgba.shape[:2]
+    x0, y0, x1, y1 = box
+    h = y1 - y0
+    Y0, Y1 = max(int(y0 - 1.5 * h), 0), min(int(y1 + 1.5 * h), H)
+    rgb = rgba[Y0:Y1, :, :3].astype(np.int16)
+    bg = np.median(rgb.reshape(-1, 3), 0)                      # nền của cả dải hàng này
+    diff = (np.abs(rgb - bg).max(2) > 30).astype(np.uint8)      # khác nền: nhãn, chữ, đường kẻ
+    n, lab, st, _ = cv2.connectedComponentsWithStats(diff, connectivity=8)
+    mask = np.zeros((H, W), np.uint8)
+    cy0, cy1 = y0 - Y0, y1 - Y0
+    hit = [k for k in range(1, n)                                 # vùng chạm ô chữ: nhãn + chữ
+           if st[k, 0] < x1 and st[k, 0] + st[k, 2] > x0 and st[k, 1] < cy1 and st[k, 1] + st[k, 3] > cy0]
+    if not hit:
+        return mask
+    top = min(st[k, 1] for k in hit)
+    bot = max(st[k, 1] + st[k, 3] for k in hit)
+    for k in range(1, n):
+        x, y, w, hh = st[k, :4]
+        mid = y + hh / 2
+        side = k not in hit and top <= mid <= bot and hh <= (bot - top) * 0.6 and w >= 3 * hh   # đường kẻ ngang cùng hàng
+        if k in hit or side:
+            mask[Y0:Y1][lab == k] = 255
+    return cv2.dilate(mask, np.ones((15, 15), np.uint8))       # cả viền khử răng cưa (không để lại bóng mờ)
+
+
+def frame_bottom(png: Path, out_png: Path, episode: str = "", channel: str = "") -> bool:
+    """Sửa chữ phía dưới video trên khung: episode="bo" → xoá nhãn tập (ô "TẬP 01" + đường kẻ hai bên);
+    channel="@ten" → thay dòng tên kênh (@…) bằng tên mới, giữ màu và cỡ chữ. Không đổi gì → False."""
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    hole = frame_hole(png)
+    W, H = hole["W"], hole["H"]
+    rgba = np.array(Image.open(png).convert("RGBA").resize((W, H)))
+    lines = _lines_below(rgba, hole)
+    channel = channel.strip()
+    if channel and not channel.startswith("@"):
+        channel = "@" + channel
+    changed, draw = False, None
+    if episode.strip().lower() in ("bo", "bỏ", "0", "off", "remove"):
+        for l in [l for l in lines if EPISODE_RE.search(l["text"])]:
+            m = _badge_mask(rgba, l["box"])
+            if m.any():
+                _erase(rgba, m)
+                changed = True
+    if channel:
+        for l in [l for l in lines if l["text"].startswith("@")][:1]:
+            x0, y0, x1, y1 = l["box"]
+            rgb = rgba[:, :, :3]
+            lum = rgb.astype(np.float32).mean(2)
+            reg, lr = rgb[y0:y1, x0:x1].reshape(-1, 3), lum[y0:y1, x0:x1].reshape(-1)
+            bgl = float(np.median(lr))
+            ink = reg[np.abs(lr - bgl) > max(40.0, (np.abs(lr - bgl).max()) * 0.5)]
+            color = tuple(int(v) for v in np.median(ink, 0)) if len(ink) else (255, 255, 255)
+            m = np.zeros((H, W), np.uint8)
+            e = int((y1 - y0) * 0.5)                  # ô OCR hay hẹp hơn nét chữ thật → nới rộng khi xoá
+            Y0, Y1, X0, X1 = max(y0 - e, 0), min(y1 + e, H), max(x0 - 2 * e, 0), min(x1 + 2 * e, W)
+            m[Y0:Y1, X0:X1] = (np.abs(lum[Y0:Y1, X0:X1] - bgl) > 14).astype(np.uint8) * 255
+            rows = np.where(m[Y0:Y1, X0:X1].any(1))[0]
+            ink_h = (rows[-1] - rows[0] + 1) if len(rows) else (y1 - y0)   # chiều cao nét chữ cũ (cả @, chữ có đuôi)
+            _erase(rgba, cv2.dilate(m, np.ones((11, 11), np.uint8)))
+            fs = max(12, int(ink_h))                  # cỡ chữ mới: nét chữ cao bằng nét chữ cũ
+            while fs > 12:
+                font = ImageFont.truetype(str(_FONT), fs)
+                b = font.getbbox(l["text"] if l["text"].startswith("@") else channel)
+                if b[3] - b[1] <= ink_h * 1.02 and font.getlength(channel) <= W * 0.9:
+                    break
+                fs -= 1
+            font = ImageFont.truetype(str(_FONT), fs)
+            draw = ((x0 + x1) / 2, (y0 + y1) / 2, channel, font, color, fs)
+            changed = True
+    if not changed:
+        return False
+    img = Image.fromarray(rgba, "RGBA")
+    if draw:
+        cx, cy, text, font, color, fs = draw
+        ImageDraw.Draw(img).text((cx, cy), text, font=font, fill=(*color, 255), anchor="mm",
+                                 stroke_width=max(1, fs // 30), stroke_fill=(*color, 255))
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png)
+    return True
+
+
 def title_frame_for(d: Path, png: Path, title: str, env: dict) -> Path:
-    """Khung dùng cho dự án d: có tiêu đề riêng (FRAME_TITLE bật) hoặc khung gốc nếu tắt / lỗi."""
-    if (env.get("FRAME_TITLE") or "1").strip().lower() in ("0", "off", "false", "no", "tat", "tắt"):
-        return png
-    try:
-        out = d / "frame_title.png"
-        if frame_with_title(png, title, out):
-            return out
-    except Exception as e:  # noqa: BLE001
-        print(f"! Không thay được tiêu đề trên khung ({e}) → dùng khung gốc", flush=True)
+    """Khung dùng cho dự án d: có tiêu đề riêng (FRAME_TITLE bật), chữ phía dưới đã sửa (FRAME_EPISODE /
+    FRAME_CHANNEL), hoặc khung gốc nếu tắt / lỗi."""
+    if (env.get("FRAME_TITLE") or "1").strip().lower() not in ("0", "off", "false", "no", "tat", "tắt"):
+        try:
+            out = d / "frame_title.png"
+            if frame_with_title(png, title, out):
+                png = out
+        except Exception as e:  # noqa: BLE001
+            print(f"! Không thay được tiêu đề trên khung ({e}) → dùng khung gốc", flush=True)
+    episode, channel = env.get("FRAME_EPISODE") or "", env.get("FRAME_CHANNEL") or ""
+    if episode.strip() or channel.strip():
+        try:
+            out = d / "frame_final.png"
+            if frame_bottom(png, out, episode, channel):
+                png = out
+        except Exception as e:  # noqa: BLE001
+            print(f"! Không sửa được chữ phía dưới khung ({e}) → giữ nguyên", flush=True)
     return png
 
 

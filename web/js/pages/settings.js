@@ -144,10 +144,16 @@ async function viewSettings(main) {
           trong khung dọc) thì phần dư được lấp bằng chính video làm mờ.</span>
           <input type="text" name="FRAME_IMAGE" value="${esc(s.FRAME_IMAGE || "")}" placeholder="D:\\MyChinese\\khung.png"></label>
         <label class="field">Tiêu đề in trên khung<span class="help">Khung có sẵn chữ tiêu đề mẫu phía trên video → app xoá chữ đó và
-          viết <b>tiêu đề của từng video</b> vào đúng chỗ (giữ màu từng dòng, tự co chữ). Chữ phía dưới video (vd "TẬP 01") giữ nguyên.</span>
+          viết <b>tiêu đề của từng video</b> vào đúng chỗ (giữ màu từng dòng, tự co chữ).</span>
           <select name="FRAME_TITLE">
             <option value="1" ${(s.FRAME_TITLE || "1") !== "0" ? "selected" : ""}>Thay bằng tiêu đề của video</option>
             <option value="0" ${s.FRAME_TITLE === "0" ? "selected" : ""}>Giữ nguyên chữ trên khung</option></select></label>
+        <label class="field">Nhãn tập phía dưới video (vd "TẬP 01")<select name="FRAME_EPISODE">
+            <option value="" ${(s.FRAME_EPISODE || "") !== "bo" ? "selected" : ""}>Giữ nguyên</option>
+            <option value="bo" ${s.FRAME_EPISODE === "bo" ? "selected" : ""}>Bỏ (xoá cả ô nhãn và đường kẻ hai bên)</option></select></label>
+        <label class="field">Tên kênh trên khung<span class="help">Khung có dòng tên kênh mẫu (vd "@kenhcuaban") → app thay bằng tên này,
+          giữ màu và cỡ chữ. Để trống = giữ nguyên.</span>
+          <input type="text" name="FRAME_CHANNEL" value="${esc(s.FRAME_CHANNEL || "")}" placeholder="@tenkenh"></label>
         <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="frTest">Kiểm tra khung</button>
           <span class="muted" id="frOut"></span></div>
         <img id="frImg" alt="" hidden style="max-width:240px;border-radius:8px;margin-top:8px">
@@ -183,7 +189,7 @@ async function viewSettings(main) {
       const r = await api(`/frame_info?path=${encodeURIComponent(p)}`);
       if (!r.ok) { frOut.textContent = "✖ " + r.error; return; }
       frOut.textContent = `✓ Khung ${r.W}×${r.H}, chỗ đặt video ${r.w}×${r.h} (ô xám trong ảnh)${r.title_lines ? `, tiêu đề mẫu ${r.title_lines} dòng sẽ được thay (ảnh dưới là tiêu đề ví dụ)` : ""}. Nhớ bấm Lưu cài đặt.`;
-      frImg.src = `/api/frame_preview?path=${encodeURIComponent(p)}&title=${$("select[name=FRAME_TITLE]", f).value}&t=${Date.now()}`;
+      frImg.src = `/api/frame_preview?path=${encodeURIComponent(p)}&title=${$("select[name=FRAME_TITLE]", f).value}&episode=${$("select[name=FRAME_EPISODE]", f).value}&channel=${encodeURIComponent($("input[name=FRAME_CHANNEL]", f).value)}&t=${Date.now()}`;
       frImg.hidden = false;
     } catch (e) { frOut.textContent = "✖ " + e.message; }
   };

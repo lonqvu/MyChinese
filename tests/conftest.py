@@ -23,7 +23,7 @@ def media(tmp_path_factory) -> dict[str, Path]:
         pytest.skip("cần ffmpeg và font chữ Trung")
     d = tmp_path_factory.mktemp("media")
     return {"shop": videos.shop(d / "shop.mp4"), "meme": videos.meme(d / "meme.mp4"),
-            "frame": videos.frame_png(d / "frame.png")}
+            "frame": videos.frame_png(d / "frame.png"), "channel_frame": videos.channel_frame_png(d / "channel_frame.png")}
 
 
 @pytest.fixture(scope="session")

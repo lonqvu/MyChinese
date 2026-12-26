@@ -51,7 +51,7 @@ def frame_info(path: str = ""):
 
 
 @router.get("/api/frame_preview")
-def frame_preview(path: str = "", title: str = "1"):
+def frame_preview(path: str = "", title: str = "1", episode: str = "", channel: str = ""):
     """Ảnh xem trước: khung + chỗ đặt video (ô xám) — để biết app hiểu đúng khung. title=1: thay tiêu đề mẫu
     trên khung bằng 1 tiêu đề ví dụ (như khi Duyệt)."""
     from io import BytesIO
@@ -69,6 +69,17 @@ def frame_preview(path: str = "", title: str = "1"):
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td) / "khung.png"
                 if publish.frame_with_title(p, "Tiêu đề ví dụ của video sẽ nằm ở đây, tự xuống dòng cho vừa", tmp):
+                    fr = Image.open(tmp).convert("RGBA")
+                    fr.load()
+        except Exception:  # noqa: BLE001
+            pass
+    if episode.strip() or channel.strip():           # chữ phía dưới: bỏ nhãn tập / thay tên kênh
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                src, tmp = Path(td) / "a.png", Path(td) / "b.png"
+                fr.save(src)
+                if publish.frame_bottom(src, tmp, episode, channel):
                     fr = Image.open(tmp).convert("RGBA")
                     fr.load()
         except Exception:  # noqa: BLE001

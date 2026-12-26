@@ -99,6 +99,27 @@ def test_frame_title_replaced(media, tmp_path):
     assert b.getpixel((540, 900))[3] == 0                                                     # lỗ đặt video vẫn trong suốt
 
 
+def test_frame_bottom_episode_and_channel(media, tmp_path):
+    """Khung thật của người dùng: bỏ ô "TẬP 01" (cả đường kẻ hai bên), thay "@kenhcuaban" bằng tên kênh mới;
+    dòng "THEO DÕI…", đường cong góc và lỗ đặt video giữ nguyên."""
+    import numpy as np
+    from douyin_dub import publish
+    png, out = media["channel_frame"], tmp_path / "bottom.png"
+    assert publish.frame_bottom(png, out, episode="bo", channel="meofmeosmeo")
+    hole = publish.frame_hole(out)
+    texts = [l["text"] for l in publish._lines_below(np.array(Image.open(out).convert("RGBA")), hole)]
+    joined = " ".join(texts).replace(" ", "").lower()
+    assert "tập" not in joined and "kenhcuaban" not in joined
+    assert "@meofmeosmeo" in joined and "theod" in joined
+    a, b = np.array(Image.open(png).convert("RGB")).astype(int), np.array(Image.open(out).convert("RGB")).astype(int)
+    gold = lambda im, box: int(((im[box[1]:box[3], box[0]:box[2], 0] > 200) & (im[box[1]:box[3], box[0]:box[2], 2] < 120)).sum())  # noqa: E731
+    assert gold(b, (395, 1495, 685, 1565)) < 50 and gold(b, (150, 1520, 360, 1540)) < 20 and gold(b, (720, 1520, 930, 1540)) < 20
+    assert gold(b, (900, 1700, 1045, 1860)) > 0.9 * gold(a, (900, 1700, 1045, 1860))       # đường cong góc còn nguyên
+    assert np.abs(a[1680:1720] - b[1680:1720]).max() < 10                                   # dòng THEO DÕI không đổi
+    assert Image.open(out).convert("RGBA").getpixel((540, 900))[3] == 0
+    assert not publish.frame_bottom(png, tmp_path / "x.png")                                # không sửa gì → False
+
+
 def _piper_model():
     m = Path(os.environ.get("PIPER_MODEL", "models/vi_VN-vais1000-medium.onnx"))
     return m if importlib.util.find_spec("piper") and m.exists() else None
