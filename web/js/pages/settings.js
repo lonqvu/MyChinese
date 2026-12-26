@@ -140,7 +140,8 @@ async function viewSettings(main) {
         <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="pdFind">Tìm Google Drive trên máy</button>
           <button type="button" class="btn" id="pdTest">Kiểm tra thư mục</button><span class="muted" id="pdOut"></span></div>
         <label class="field">Khung video (ảnh PNG)<span class="help">Khi bấm <b>Duyệt</b>, video được đặt vào chỗ <b>trong suốt</b> của ảnh khung
-          rồi mới chép vào thư mục trên (mất thêm 1-3 phút, chạy nền). Để trống = không khung. Video khác tỷ lệ chỗ trống (vd video ngang
+          rồi mới chép vào thư mục trên (mất thêm 1-3 phút, chạy nền). Khung không có chỗ trong suốt (giữa là 1 màu trơn, vd
+          màu trắng) thì app tự làm vùng đó trong suốt. Để trống = không khung. Video khác tỷ lệ chỗ trống (vd video ngang
           trong khung dọc) thì phần dư được lấp bằng chính video làm mờ.</span>
           <input type="text" name="FRAME_IMAGE" value="${esc(s.FRAME_IMAGE || "")}" placeholder="D:\\MyChinese\\khung.png"></label>
         <label class="field">Tiêu đề in trên khung<span class="help">Khung có sẵn chữ tiêu đề mẫu phía trên video → app xoá chữ đó và

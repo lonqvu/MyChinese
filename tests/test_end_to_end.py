@@ -120,6 +120,40 @@ def test_frame_bottom_episode_and_channel(media, tmp_path):
     assert not publish.frame_bottom(png, tmp_path / "x.png")                                # không sửa gì → False
 
 
+def test_frame_title_in_light_panel(media, tmp_path):
+    """Khung có ô tiêu đề màu kem, chữ nâu: chữ mới màu nâu (không trắng), nằm gọn trong ô — không đè biểu tượng
+    bên phải, hình trang trí bên trái, viền vàng của ô; chỗ xoá lấp màu kem, không lem màu nền tối."""
+    import numpy as np
+    from douyin_dub import publish
+    png, out = media["panel_frame"], tmp_path / "panel.png"
+    assert publish.frame_with_title(png, "Cụ ông liều mạng tặng khăn len cho người mình thương", out)
+    a, b = np.array(Image.open(png).convert("RGB")).astype(int), np.array(Image.open(out).convert("RGB")).astype(int)
+    changed = np.abs(a - b).max(2) > 30
+    ys, xs = np.where(changed[:250])
+    assert xs.min() > 235 and xs.max() < 945 and ys.min() >= 106 and ys.max() < 224    # chỉ đổi bên trong ô
+    assert np.abs(a[95:106, 300:900] - b[95:106, 300:900]).max() < 10                   # viền trên của ô còn nguyên
+    new_ink = (b.mean(2) < 120) & (a.mean(2) > 200)                                       # nét tối vẽ lên chỗ từng là nền kem
+    assert new_ink[110:225, 235:945].sum() > 2000                                         # chữ mới màu nâu, không phải trắng
+    cream = b[110:225, 235:945][~changed[110:225, 235:945]]
+    assert np.median(cream.mean(1)) > 200                                                # nền ô vẫn màu kem
+
+
+def test_opaque_frame_gets_transparent_hole(media, tmp_path):
+    """Khung do AI vẽ thường không có vùng trong suốt (giữa trắng đặc, ảnh nhỏ hơn 1080) → app tự làm vùng giữa
+    trong suốt, phóng lên 1080 bề ngang."""
+    from douyin_dub import publish
+    src = Image.open(media["panel_frame"]).convert("RGBA")
+    white = Image.new("RGB", src.size, (254, 254, 254))
+    white.paste(src, mask=src.getchannel("A"))
+    jpg_like = tmp_path / "khung_trang.png"
+    white.resize((941, 1672)).save(jpg_like)
+    out = tmp_path / "khung_trong.png"
+    assert publish.make_transparent_hole(jpg_like, out)
+    hole = publish.frame_hole(out)
+    assert hole["W"] == 1080 and abs(hole["x"] - 40) <= 6 and abs(hole["y"] - 260) <= 8 and hole["h"] > 1380
+    assert Image.open(out).getpixel((540, 1000))[3] == 0 and Image.open(out).getpixel((540, 160))[3] == 255
+
+
 def _piper_model():
     m = Path(os.environ.get("PIPER_MODEL", "models/vi_VN-vais1000-medium.onnx"))
     return m if importlib.util.find_spec("piper") and m.exists() else None

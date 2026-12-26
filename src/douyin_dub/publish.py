@@ -52,7 +52,57 @@ def frame_path(env: dict) -> Path | None:
     if not raw:
         return None
     p = Path(raw).expanduser()
-    return p if p.is_file() else None
+    return usable_frame(p) if p.is_file() else None
+
+
+def usable_frame(p: Path) -> Path:
+    """Ảnh khung không có vùng trong suốt (thường gặp với khung do AI vẽ: giữa là màu trắng đặc) → tự làm 1 bản
+    có vùng màu trơn ở giữa thành trong suốt, phóng lên 1080x1920 nếu nhỏ hơn, lưu ở cache/frames (làm 1 lần).
+    Không tìm được vùng trơn đủ lớn → trả ảnh gốc (frame_hole sẽ báo lỗi rõ ràng)."""
+    import numpy as np
+    from PIL import Image
+    try:
+        im = Image.open(p)
+        if ("A" in im.getbands() or im.mode == "P") and (np.array(im.convert("RGBA"))[:, :, 3] < 40).mean() >= 0.05:
+            return p                                    # đã có vùng trong suốt
+    except Exception:  # noqa: BLE001
+        return p
+    out = HERE / "cache" / "frames" / f"{p.stem}_{int(p.stat().st_mtime)}_{p.stat().st_size}.png"
+    if out.exists():
+        return out
+    try:
+        if make_transparent_hole(p, out):
+            return out
+    except Exception as e:  # noqa: BLE001
+        print(f"! Không tự làm được vùng trong suốt cho khung ({e})", flush=True)
+    return p
+
+
+def make_transparent_hole(src: Path, out: Path) -> bool:
+    """Vùng màu trơn (gần 1 màu) chứa tâm ảnh, chiếm ≥ 20% ảnh → trong suốt (nới thêm 2px ăn viền khử răng cưa).
+    Ảnh nhỏ hơn 1080 bề ngang thì phóng lên giữ tỉ lệ."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    im = Image.open(src).convert("RGB")
+    if im.width < 1080:
+        im = im.resize((1080, round(im.height * 1080 / im.width)), Image.LANCZOS)
+    a = np.array(im)
+    H, W = a.shape[:2]
+    c = np.median(a[H // 2 - 20:H // 2 + 20, W // 2 - 20:W // 2 + 20].reshape(-1, 3), 0)
+    same = (np.abs(a.astype(np.int16) - c).max(2) < 30).astype(np.uint8)
+    if not same[H // 2, W // 2]:
+        return False
+    ff, m = same.copy(), np.zeros((H + 2, W + 2), np.uint8)
+    cv2.floodFill(ff, m, (W // 2, H // 2), 2)
+    hole = cv2.morphologyEx((ff == 2).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    if hole.mean() < 0.2:
+        return False
+    hole = cv2.dilate(hole, np.ones((5, 5), np.uint8))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.dstack([a, np.where(hole > 0, 0, 255).astype(np.uint8)]), "RGBA").save(out)
+    print(f"  Khung không có vùng trong suốt → tự làm vùng giữa trong suốt: {out.name}", flush=True)
+    return True
 
 
 def frame_hole(png: Path) -> dict:
@@ -128,11 +178,13 @@ def frame_text_lines(png: Path, hole: dict | None = None) -> list[dict]:
     out = [l for l in out if l["box"][3] - l["box"][1] >= hmax * 0.6]    # chữ nhỏ (tên kênh…) để nguyên
     out.sort(key=lambda l: l["box"][1])
     lum = rgb.astype(np.float32).mean(2)
-    for l in out:                                   # màu chữ: các điểm sáng nhất trong ô chữ
-        x0, y0, x1, y1 = l["box"]
+    for l in out:                                   # màu chữ: các điểm khác nền nhiều nhất trong ô chữ
+        x0, y0, x1, y1 = l["box"]                   # (chữ sáng trên nền tối, hoặc chữ tối trên ô tiêu đề sáng)
         reg, lr = rgb[y0:y1, x0:x1].reshape(-1, 3), lum[y0:y1, x0:x1].reshape(-1)
-        bg = float(np.median(lr))
-        ink = reg[lr > bg + max(40.0, (lr.max() - bg) * 0.5)]
+        ring = np.concatenate([lum[y0:y1, x0:x0 + 3].reshape(-1), lum[y0:y1, x1 - 3:x1].reshape(-1)])
+        bg = float(np.median(ring)) if len(ring) else float(np.median(lr))   # nền: mép trái / phải ô chữ
+        dist = np.abs(lr - bg)
+        ink = reg[dist > max(40.0, dist.max() * 0.5)]
         l["color"] = tuple(int(v) for v in np.median(ink, 0)) if len(ink) else (255, 255, 255)
     return out
 
@@ -163,16 +215,47 @@ def _erase(rgba, mask):
     import cv2
     import numpy as np
     rgb = np.ascontiguousarray(rgba[:, :, :3])
-    lum = rgb.astype(np.float32).mean(2)
-    near = cv2.dilate(mask, np.ones((61, 61), np.uint8)) > 0
-    base = float(np.median(lum[near & (mask == 0)])) if (near & (mask == 0)).any() else 0.0
-    keep = ((mask == 0) & (lum < base + 18)).astype(np.float32)
+    ring = (cv2.dilate(mask, np.ones((9, 9), np.uint8)) > 0) & (mask == 0)
+    base = np.median(rgb[ring], 0) if ring.any() else np.zeros(3)          # màu nền ngay sát chỗ xoá
+    keep = ((mask == 0) & (np.abs(rgb.astype(np.float32) - base).max(2) < 40)).astype(np.float32)
     num = cv2.GaussianBlur(rgb.astype(np.float32) * keep[:, :, None], (0, 0), 18)
     den = cv2.GaussianBlur(keep, (0, 0), 18)[:, :, None]
     fill = np.where(den > 1e-3, num / np.maximum(den, 1e-3), cv2.inpaint(rgb, mask, 5, cv2.INPAINT_TELEA))
     soft = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 2)[:, :, None]
     rgba[:, :, :3] = np.clip(fill * soft + rgb.astype(np.float32) * (1 - soft), 0, 255).astype(np.uint8)
     rgba[:, :, 3] = np.where(mask > 0, 255, rgba[:, :, 3])
+
+
+def _free_box(rgba, box, y_max: int):
+    """Phần trống của ô chứa tiêu đề (sau khi đã xoá chữ mẫu): mở rộng từ giữa ô chữ ra 4 phía, cột / hàng nào
+    ≥ 92% điểm cùng màu nền ô thì còn trống, gặp mèo / biểu tượng / viền ô thì dừng. Chừa lề bằng 1/4 chiều
+    cao. Trả (x0, y0, x1, y1), hoặc None nếu ô trống phủ gần hết bề ngang (khung nền trơn → giữ cách đặt cũ)."""
+    import numpy as np
+    H, W = rgba.shape[:2]
+    x0, y0, x1, y1 = (int(v) for v in box)
+    rgb = rgba[:, :, :3].astype(np.int16)
+    pc = np.median(rgb[y0:y1, x0:x1].reshape(-1, 3), 0)
+    free = np.abs(rgb - pc).max(2) < 40
+    band = free[y0:y1]
+    cx = (x0 + x1) // 2
+    L = cx
+    while L > 0 and band[:, L - 1].mean() >= 0.92:
+        L -= 1
+    R = cx
+    while R < W - 1 and band[:, R + 1].mean() >= 0.92:
+        R += 1
+    if R - L >= 0.95 * W:
+        return None
+    cols = free[:, L:R + 1]
+    cy = (y0 + y1) // 2
+    T = cy
+    while T > 0 and cols[T - 1].mean() >= 0.92:
+        T -= 1
+    B = cy
+    while B < y_max - 1 and cols[B + 1].mean() >= 0.92:
+        B += 1
+    m = (B - T) * 0.12
+    return (L + 2 * m, T + m, R - 2 * m, B - m) if R - L > 4 * m and B - T > 2 * m else None
 
 
 def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | None = None) -> bool:
@@ -196,7 +279,14 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
         X0, Y0, X1, Y1 = max(x0 - 6, 0), max(y0 - e, 0), min(x1 + 6, W), min(y1 + e, hole["y"])
         reg = lum[Y0:Y1, X0:X1]
         bg = float(np.median(reg))
-        mask[Y0:Y1, X0:X1] |= (np.abs(reg - bg) > 14).astype(np.uint8)
+        sub = (np.abs(reg - bg) > 14).astype(np.uint8)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+        hh, ww = sub.shape
+        for k in range(1, n):                       # viền ô / đường kẻ chạy ra ngoài vùng chữ → không phải chữ, giữ
+            x, y, w, h = st[k, :4]
+            if x == 0 or y == 0 or x + w >= ww or y + h >= hh:
+                sub[lab == k] = 0
+        mask[Y0:Y1, X0:X1] |= sub
     _erase(rgba, cv2.dilate(mask * 255, np.ones((13, 13), np.uint8)))   # cả quầng mờ quanh nét chữ
 
     title = clean_title(title)
@@ -211,6 +301,13 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
         avail_w = min(avail_w, 2 * min(cx, W - cx) - W * 0.04)
         lh0 = float(np.median([l["box"][3] - l["box"][1] for l in lines]))
         avail_h = (Y1 - Y0) + lh0 * 0.6          # tiêu đề dài: được lấn lên khoảng trống phía trên một chút
+        panel = _free_box(rgba, (X0, Y0, X1, Y1), hole["y"])
+        boxed = False
+        if panel:                                 # ô tiêu đề có màu riêng (vd ô kem giữa mèo và bàn chân)
+            px0, py0, px1, py1 = panel
+            if px1 - px0 < avail_w or py1 - py0 < avail_h:
+                avail_w, avail_h = min(avail_w, px1 - px0), min(avail_h, py1 - py0)
+                cx, cy, boxed = (px0 + px1) / 2, (py0 + py1) / 2, True
         fs0 = max(12, int(lh0 * 0.74))              # cỡ chữ gốc (ô chữ OCR ≈ 1.35 × cỡ chữ)
         words = title.split()
         best = None
@@ -221,8 +318,9 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
             while fs >= 12:
                 font = ImageFont.truetype(str(_FONT), fs)
                 ls = _wrap(words, k, lambda t: font.getlength(t))
-                lh = fs * 1.32
-                if max(font.getlength(t) for t in ls) <= avail_w and (lh * len(ls) <= avail_h or len(ls) <= len(lines)):
+                lh = fs * (1.18 if boxed else 1.32)       # chữ trong ô: giãn dòng hẹp hơn cho chữ to
+                fits_h = lh * len(ls) <= avail_h or (len(ls) <= len(lines) and not boxed)
+                if max(font.getlength(t) for t in ls) <= avail_w and fits_h:
                     break
                 fs -= 2
             score = fs + (3 if len(ls) == len(lines) else 0)
@@ -230,10 +328,12 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
                 best = (score, fs, ls)
         _, fs, ls = best
         font = ImageFont.truetype(str(_FONT), fs)
-        lh = fs * 1.32
+        lh = fs * (1.18 if boxed else 1.32)
         dr = ImageDraw.Draw(img)
         top = min(cy - lh * len(ls) / 2, Y1 + lh0 * 0.1 - lh * len(ls))   # cao hơn chữ mẫu → đẩy lên, không đè đường kẻ dưới
         top = max(top, Y1 + lh0 * 0.1 - avail_h) if len(ls) > len(lines) else cy - lh * len(ls) / 2
+        if boxed:
+            top = cy - lh * len(ls) / 2
         cols = [l["color"] for l in lines]
         for i, t in enumerate(ls):
             col = cols[min(i * len(cols) // len(ls), len(cols) - 1)]

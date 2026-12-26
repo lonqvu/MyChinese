@@ -106,3 +106,18 @@ def channel_frame_png(out: Path) -> Path:
     d.arc((700, 1500, 1040, 1860), start=0, end=90, fill=gold, width=6)  # đường cong góc phải dưới
     im.save(out)
     return out
+
+
+def panel_frame_png(out: Path) -> Path:
+    """Khung kiểu "mèo": tiêu đề chữ nâu đậm trong ô màu kem có viền vàng, biểu tượng tròn ở mép phải ô,
+    hình trang trí bên trái đè lên đầu ô, nền khung tối."""
+    im = Image.new("RGBA", (1080, 1920), (28, 28, 28, 255))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((200, 100, 1050, 230), radius=60, fill=(255, 244, 205), outline=(250, 200, 30), width=10)
+    d.ellipse((950, 125, 1030, 205), fill=(240, 150, 140))                     # biểu tượng trong ô
+    d.ellipse((20, 70, 230, 260), fill=(200, 200, 205))                        # hình trang trí đè đầu ô
+    d.text((560, 165), "TIÊU ĐỀ VIDEO Ở ĐÂY", font=ImageFont.truetype(VN_FONT, 64), fill=(60, 30, 20), anchor="mm")
+    d.rounded_rectangle((30, 250, 1050, 1690), radius=50, fill=(250, 200, 30))
+    d.rounded_rectangle((42, 262, 1038, 1678), radius=42, fill=(0, 0, 0, 0))
+    im.save(out)
+    return out

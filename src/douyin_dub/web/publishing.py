@@ -40,6 +40,7 @@ def frame_info(path: str = ""):
     if not p or not p.is_file():
         return {"ok": False, "error": "Không thấy file ảnh ở đường dẫn này."}
     try:
+        p = publish.usable_frame(p)
         hole = publish.frame_hole(p)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)}
@@ -59,6 +60,7 @@ def frame_preview(path: str = "", title: str = "1", episode: str = "", channel: 
     from fastapi.responses import Response
     p = Path(path.strip().strip('"').strip("'")).expanduser()
     try:
+        p = publish.usable_frame(p) if p.is_file() else p      # khung giữa màu trắng đặc → tự làm trong suốt
         hole = publish.frame_hole(p)
         fr = Image.open(p).convert("RGBA").resize((hole["W"], hole["H"]))
     except Exception as e:  # noqa: BLE001
