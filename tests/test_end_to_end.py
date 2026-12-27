@@ -210,6 +210,31 @@ def test_frame_title_in_light_panel(media, tmp_path):
     assert np.median(cream.mean(1)) > 200                                                # nền ô vẫn màu kem
 
 
+def test_frame_title_centered_when_ocr_misses_part(media, tmp_path):
+    """OCR chỉ nhận được nửa phải chữ mẫu: vẫn xoá hết chữ mẫu (cả nửa bị sót) và căn tiêu đề giữa ô kem,
+    không lệch theo ô chữ OCR; hình trang trí, biểu tượng trong ô giữ nguyên."""
+    import numpy as np
+    from douyin_dub import publish
+    png = media["panel_frame"]
+    lines = publish.frame_text_lines(png, publish.frame_hole(png))
+    x0, y0, x1, y1 = lines[0]["box"]
+    part = [dict(lines[0], box=[(x0 + x1) // 2, y0, x1, y1])]
+    out = tmp_path / "part.png"
+    assert publish.frame_with_title(png, "Mua bưởi", out, part)
+    a = np.array(Image.open(png).convert("RGB")).astype(int)
+    b = np.array(Image.open(out).convert("RGB")).astype(int)
+    dark_b = b.mean(2) < 120
+    ys, xs = np.where(dark_b[110:225, 235:945])
+    cx = (xs.min() + xs.max()) / 2 + 235
+    assert abs(cx - (235 + 945) / 2) < 40                                   # giữa ô, không lệch sang phải
+    full = tmp_path / "full.png"                                            # so với khi OCR nhận đủ chữ mẫu
+    assert publish.frame_with_title(png, "Mua bưởi", full)
+    c = np.array(Image.open(full).convert("RGB")).astype(int)
+    assert (np.abs(b - c).max(2) > 40).sum() < 300                         # nửa bị sót cũng xoá sạch, cùng chỗ đặt chữ
+    assert np.abs(a[125:205, 950:1030] - b[125:205, 950:1030]).max() < 10   # biểu tượng trong ô giữ nguyên
+    assert np.abs(a[70:260, 20:200] - b[70:260, 20:200]).max() < 10         # hình trang trí bên trái giữ nguyên
+
+
 def test_opaque_frame_gets_transparent_hole(media, tmp_path):
     """Khung do AI vẽ thường không có vùng trong suốt (giữa trắng đặc, ảnh nhỏ hơn 1080) → app tự làm vùng giữa
     trong suốt, phóng lên 1080 bề ngang."""
