@@ -246,8 +246,8 @@ def _erase(rgba, mask):
 
 
 def _free_box(rgba, box, y_max: int):
-    """Phần trống của ô chứa tiêu đề (sau khi đã xoá chữ mẫu): mở rộng từ giữa ô chữ ra 4 phía, cột / hàng nào
-    ≥ 92% điểm cùng màu nền ô thì còn trống, gặp mèo / biểu tượng / viền ô thì dừng. Chừa lề bằng 1/4 chiều
+    """Phần trống của ô chứa tiêu đề (sau khi đã xoá chữ mẫu): mở rộng từ giữa ô chữ ra 4 phía, cột (đo ở nửa giữa
+    ô chữ) / hàng nào ≥ 92% điểm cùng màu nền ô thì còn trống, gặp mèo / biểu tượng / viền ô thì dừng. Chừa lề bằng 1/4 chiều
     cao. Trả (x0, y0, x1, y1), hoặc None nếu ô trống phủ gần hết bề ngang (khung nền trơn → giữ cách đặt cũ)."""
     import numpy as np
     H, W = rgba.shape[:2]
@@ -255,7 +255,8 @@ def _free_box(rgba, box, y_max: int):
     rgb = rgba[:, :, :3].astype(np.int16)
     pc = np.median(rgb[y0:y1, x0:x1].reshape(-1, 3), 0)
     free = np.abs(rgb - pc).max(2) < 40
-    band = free[y0:y1]
+    q = max(2, (y1 - y0) // 4)                  # đo ở khúc giữa ô chữ: chân mèo / hình đè mép trên ô không chặn
+    band = free[(y0 + y1) // 2 - q:(y0 + y1) // 2 + q]
     cx = (x0 + x1) // 2
     L = cx
     while L > 0 and band[:, L - 1].mean() >= 0.92:
@@ -295,14 +296,17 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
     for l in lines:                                 # xoá: chỉ các nét chữ (khác nền) trong ô chữ nới rộng cho dấu
         x0, y0, x1, y1 = l["box"]
         e = int((y1 - y0) * 0.22)
-        X0, Y0, X1, Y1 = max(x0 - 6, 0), max(y0 - e, 0), min(x1 + 6, W), min(y1 + e, hole["y"])
+        Y0, Y1 = max(y0 - e, 0), min(y1 + e, hole["y"])
+        bg = float(np.median(lum[Y0:Y1, max(x0 - 6, 0):min(x1 + 6, W)]))
+        bg_rgb = np.median(rgb[Y0:Y1, max(x0 - 6, 0):min(x1 + 6, W)].reshape(-1, 3), 0)
+        X0, X1 = 0, W                               # cả hàng ngang: OCR sót 1 phần chữ mẫu (vd chữ sát hình mèo) vẫn xoá
         reg = lum[Y0:Y1, X0:X1]
-        bg = float(np.median(reg))
         diff = np.abs(reg - bg)
         sub = (diff > 14).astype(np.uint8)
         strong = (diff > 60).astype(np.uint8)      # nét đậm: bóng mờ dưới hình trang trí không nối được dấu chữ vào hình
         n, lab, st, _ = cv2.connectedComponentsWithStats(strong, connectivity=8)
         hh, ww = sub.shape
+        kept, accents = [], []
         for k in range(1, n):                       # viền ô / hình chạy ra ngoài vùng chữ → không phải chữ, giữ
             x, y, w, h = st[k, :4]
             cy_ = Y0 + y + h / 2
@@ -311,6 +315,26 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
                     or not (y0 <= cy_ <= y1)                    # nằm ngoài dòng chữ (viền ô phía trên / dưới)
                     or np.abs(col - np.array(l.get("color", col))).max() > 90):   # khác màu chữ (vd đệm chân mèo)
                 strong[lab == k] = 0
+            elif x + w < x0 - 6 or x > x1 + 6:      # ngoài ô chữ OCR: chỉ xoá nét được nền ô bao quanh (là chữ mẫu
+                a0, b0 = max(y - 4, 0), max(x - 4, 0)  # OCR bỏ sót), không xoá mắt / miệng mèo, viền biểu tượng
+                comp = (lab[a0:y + h + 4, b0:x + w + 4] == k).astype(np.uint8)
+                ring = (cv2.dilate(comp, np.ones((9, 9), np.uint8)) > 0) & (comp == 0)
+                near = rgb[Y0 + a0:Y0 + y + h + 4, b0:x + w + 4][ring].astype(np.int16)
+                if not len(near) or (np.abs(near - bg_rgb).max(1) < 30).mean() < 0.75:   # viền biểu tượng: 1 nửa là màu bên trong
+                    strong[lab == k] = 0
+                    if st[k, 4] < (y1 - y0) ** 2 * 0.06:
+                        accents.append(k)           # nét nhỏ sát hình (vd dấu mũ chữ Ê dưới chân mèo): xét lại bên dưới
+                else:
+                    kept.append(k)
+            else:
+                kept.append(k)
+        for k in accents:                           # dấu nhỏ nằm ngay trên / dưới 1 chữ đã xoá → là dấu của chữ đó, xoá luôn
+            x, y, w, h = st[k, :4]
+            for j in kept:
+                xj, yj, wj, hj = st[j, :4]
+                if x < xj + wj and xj < x + w and (yj - (y + h) < (y1 - y0) * 0.25) and (y - (yj + hj) < (y1 - y0) * 0.25):
+                    strong[lab == k] = 1
+                    break
         sub &= cv2.dilate(strong, np.ones((7, 7), np.uint8))   # nét chữ + quầng mờ sát nét
         mask[Y0:Y1, X0:X1] |= sub
     _erase(rgba, cv2.dilate(mask * 255, np.ones((13, 13), np.uint8)))   # cả quầng mờ quanh nét chữ
@@ -332,12 +356,9 @@ def frame_with_title(png: Path, title: str, out_png: Path, lines: list[dict] | N
         if panel:                                 # ô tiêu đề có màu riêng (vd ô kem giữa mèo và bàn chân)
             px0, py0, px1, py1 = panel
             if px1 - px0 < avail_w or py1 - py0 < avail_h:
-                avail_h = min(avail_h, py1 - py0)
-                if px0 < cx < px1:                  # giữ tâm chữ mẫu (người vẽ khung đặt chữ ở đó), bề ngang đối xứng
-                    avail_w = min(avail_w, 2 * min(cx - px0, px1 - cx))
-                if avail_w < (px1 - px0) * 0.6:     # tâm chữ mẫu quá lệch → căn giữa phần trống
-                    cx, avail_w = (px0 + px1) / 2, min(max(X1 - X0, W * 0.86), px1 - px0)
-                cy, boxed = (py0 + py1) / 2, True
+                # căn giữa phần trống của ô (không theo ô chữ OCR: OCR sót 1 phần chữ mẫu → tâm lệch, chữ bị ép hẹp)
+                avail_w, avail_h = px1 - px0, min(avail_h, py1 - py0)
+                cx, cy, boxed = (px0 + px1) / 2, (py0 + py1) / 2, True
         fs0 = max(12, int(lh0 * 0.74))              # cỡ chữ gốc (ô chữ OCR ≈ 1.35 × cỡ chữ)
         words = title.split()
         best = None
