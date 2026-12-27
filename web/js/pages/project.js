@@ -202,9 +202,20 @@ async function viewProject(main, id) {
       ${j.has_output ? `<div class="segmented" role="radiogroup" aria-label="Xem bản">
         <label><input type="radio" name="view" value="vi" ${S.view === "vi" ? "checked" : ""}>Tiếng Việt</label>
         <label><input type="radio" name="view" value="orig" ${S.view === "orig" ? "checked" : ""}>Bản gốc</label></div>` : ""}`;
+    if (S.badOutput && src === "input.mp4") box.insertAdjacentHTML("afterbegin",
+      `<div class="player-note">Bản tiếng Việt không phát được (file hỏng?) — bấm <b>Khác → Xuất lại video</b> để app xuất lại. Đang hiện bản gốc.</div>`);
     S.video = $("video", box);
     S.video.addEventListener("loadedmetadata", () => { if (t) S.video.currentTime = t; }, { once: true });
-    S.video.addEventListener("error", () => { box.innerHTML = `<div class="player-empty">Video gốc sẽ hiện sau bước Chuẩn bị</div>`; S.video = null; });
+    S.video.addEventListener("error", async () => {
+      S.video = null;
+      if (src === "output.mp4") {                 // bản tiếng Việt không phát được → thử bản gốc, báo rõ
+        S.view = "orig"; S.badOutput = true; renderPlayer(); return;
+      }
+      const hasFile = await fetch(`/api/jobs/${id}/file/${src}`, { method: "HEAD" }).then((r) => r.ok).catch(() => false);
+      box.innerHTML = `<div class="player-empty">${hasFile
+        ? "Video không phát được trong trình duyệt (file hỏng, hoặc định dạng trình duyệt không đọc được, vd H.265). Bấm Tải video để mở bằng trình xem trên máy."
+        : "Video gốc sẽ hiện sau bước Chuẩn bị"}</div>`;
+    });
     S.video.addEventListener("timeupdate", highlightNow);
     $$("input[name=view]", box).forEach((r) => (r.onchange = () => { S.view = r.value; renderPlayer(); }));
   }
@@ -668,7 +679,7 @@ async function viewProject(main, id) {
           await api(`/jobs/${id}/run`, { body: { mode: chain } });
           return reloadJob();
         }
-        if (S.job.status === "done") { toast("Xong! Video tiếng Việt đã sẵn sàng."); S.view = "vi"; }
+        if (S.job.status === "done") { toast("Xong! Video tiếng Việt đã sẵn sàng."); S.view = "vi"; S.badOutput = false; }
         renderHead(); renderProgress(); renderPlayer(); loadSegments(); loadStatus();
       },
     });

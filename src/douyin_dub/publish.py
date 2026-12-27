@@ -26,6 +26,10 @@ class NotApproved(Exception):
     pass
 
 
+def _write_json(p: Path, data) -> None:
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _read(p: Path, default=None):
     try:
         return json.loads(p.read_text(encoding="utf-8"))
@@ -536,20 +540,86 @@ def apply_frame(src: Path, png: Path, dst: Path) -> None:
     raise RuntimeError(f"ffmpeg ghép khung lỗi: {err}")
 
 
+_FRAMING: dict[str, threading.Thread] = {}       # dự án đang ghép khung (mỗi dự án 1 lần 1 lúc)
+_FRAMING_LOCK = threading.Lock()
+
+
+def framing_busy(d: Path) -> bool:
+    with _FRAMING_LOCK:
+        t = _FRAMING.get(str(d.resolve()))
+        return bool(t and t.is_alive())
+
+
 def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: str = "", env: dict | None = None):
-    """Chạy nền: ghép khung vào video trong thư mục đăng; lỗi thì để video không khung + ghi chú lỗi."""
+    """Chạy nền: ghép khung ra file trong thư mục dự án (ngoài Google Drive: Drive không thấy file đang ghi dở),
+    kiểm tra xem được rồi mới chép vào thư mục đăng thành video.mp4. Lỗi → để video không khung + ghi chú lỗi.
+    framing.json trong thư mục dự án đánh dấu đang ghép: tắt app giữa chừng thì lần mở sau làm lại."""
+    from douyin_dub.pipeline.util import video_ok
+    work = d if d is not None else src.parent
+    local = work / "framed.mp4"
+    (out / "video.tmp.mp4").unlink(missing_ok=True)         # file tạm kiểu cũ (từng ghi thẳng trong thư mục Drive)
     try:
         if d is not None:
             png = title_frame_for(d, png, title, env or {})
-        apply_frame(src, png, out / "video.mp4")
+        apply_frame(src, png, local)
+        if not video_ok(local):
+            raise RuntimeError("video ghép khung ra không đọc được")
+        shutil.copy2(local, out / "video.mp4")
         (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
         (out / "loi_ghep_khung.txt").unlink(missing_ok=True)
         print(f"✓ Đã ghép khung: {out / 'video.mp4'}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"! Ghép khung lỗi ({out.name}): {e}", flush=True)
-        shutil.copy2(src, out / "video.mp4")
-        (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
-        (out / "loi_ghep_khung.txt").write_text(f"Không ghép được khung: {e}\nĐã để video không khung.\n", encoding="utf-8")
+        try:
+            shutil.copy2(src, out / "video.mp4")
+            (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
+            (out / "loi_ghep_khung.txt").write_text(f"Không ghép được khung: {e}\nĐã để video không khung.\n",
+                                                    encoding="utf-8")
+        except OSError as e2:
+            print(f"! Không chép được video vào {out}: {e2}", flush=True)
+    finally:
+        local.unlink(missing_ok=True)
+        (work / "framed.tmp.mp4").unlink(missing_ok=True)
+        (work / "framing.json").unlink(missing_ok=True)
+
+
+def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: dict) -> bool:
+    """Bắt đầu ghép khung chạy nền. Dự án đang ghép dở → không chạy chồng (2 lần cùng ghi 1 file → hỏng), trả False."""
+    key = str(d.resolve())
+    with _FRAMING_LOCK:
+        t = _FRAMING.get(key)
+        if t and t.is_alive():
+            return False
+        _write_json(d / "framing.json", {"out": str(out), "frame": str(frame), "title": title, "at": time.time()})
+        t = threading.Thread(target=_framed_copy, args=(src, frame, out, d, title, env), daemon=True)
+        _FRAMING[key] = t
+        t.start()
+    return True
+
+
+def resume_framing(jobs: Path, env: dict) -> int:
+    """Mở app: dự án còn framing.json = lần ghép khung trước bị ngắt (tắt app / máy tắt) → dọn file tạm, ghép lại."""
+    n = 0
+    for f in sorted(jobs.glob("*/framing.json")):
+        d = f.parent
+        info = _read(f, {}) or {}
+        out, frame = Path(info.get("out") or ""), Path(info.get("frame") or "")
+        if not info.get("out") or not out.is_dir() or not (d / "output.mp4").exists():
+            f.unlink(missing_ok=True)
+            continue
+        if not frame.is_file():
+            frame = frame_path(env)
+        for p in (d / "framed.mp4", d / "framed.tmp.mp4", out / "video.tmp.mp4"):
+            p.unlink(missing_ok=True)
+        if frame is None:                         # ảnh khung không còn → để video không khung
+            shutil.copy2(d / "output.mp4", out / "video.mp4")
+            (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
+            f.unlink(missing_ok=True)
+            continue
+        print(f"↻ Ghép khung bị ngắt lần trước → ghép lại: {d.name}", flush=True)
+        if _start_framing(d, d / "output.mp4", frame, out, info.get("title") or "", env):
+            n += 1
+    return n
 
 
 def drive_folders() -> list[str]:
@@ -579,6 +649,9 @@ def publish(d: Path, env: dict) -> str:
     st = _read(d / "state.json", {})
     if st.get("review") != "approved":                  # chốt chặn: chưa duyệt thì không bao giờ đăng
         raise NotApproved("Dự án chưa được duyệt, không đăng.")
+    if framing_busy(d):                                 # lần trước còn đang ghép khung → không chạy chồng
+        return ("Video này đang được ghép khung (lần xuất trước chưa xong). Chờ 1-3 phút, xong video.mp4 sẽ có "
+                "trong thư mục đăng — không cần bấm lại.")
     pkg = _read(d / "package.json", {}) or {}
     title = pkg.get("title") or st.get("name", d.name)
     desc = (pkg.get("description") or "").strip()
@@ -603,7 +676,7 @@ def publish(d: Path, env: dict) -> str:
         out.mkdir(parents=True, exist_ok=True)
         put(out)
     if frame:                                  # ghép khung mất 1-3 phút → chạy nền, không bắt nút Duyệt chờ
-        threading.Thread(target=_framed_copy, args=(d / "output.mp4", frame, out, d, title, env), daemon=True).start()
+        _start_framing(d, d / "output.mp4", frame, out, title, env)
     if (d / "vi.srt").exists():
         shutil.copy2(d / "vi.srt", out / "phu_de.srt")
     (out / "noi_dung.txt").write_text(f"{title}\n\n{desc}\n\n{tags}\n", encoding="utf-8")

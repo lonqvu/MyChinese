@@ -42,6 +42,30 @@ def duration(path: Path) -> float:
     return float(out.strip())
 
 
+def video_ok(path: Path) -> bool:
+    """File video đọc được trọn vẹn (có luồng hình, có độ dài). File ffmpeg ghi dở (tắt app / treo giữa chừng)
+    thiếu phần chỉ mục cuối file → ffprobe không đọc được → False."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=codec_type:format=duration", "-of", "default=nw=1", str(path)],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    out = r.stdout
+    dur = [ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("duration=")]
+    try:
+        if not (r.returncode == 0 and "codec_type=video" in out and bool(dur) and float(dur[0]) > 0):
+            return False
+    except ValueError:
+        return False
+    try:                                         # đọc lướt hết file (không giải mã, nhanh): file bị cắt cụt báo "partial file"
+        t = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0", "-c", "copy",
+                            "-f", "null", "-"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return t.returncode == 0 and not t.stderr.strip()
+
+
 def done(wd: Path, *files: str, force=False) -> bool:
     ok = all((wd / f).exists() for f in files)
     if ok and not force:
