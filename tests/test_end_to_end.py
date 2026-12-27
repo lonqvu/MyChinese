@@ -58,10 +58,10 @@ def test_framing_outside_drive_once_and_resume(media, tmp_path, monkeypatch):
     seen, gate = [], threading.Event()
     real = publish.apply_frame
 
-    def spy(src, png, dst):
+    def spy(src, png, dst, *a):
         seen.append(dst)
         gate.wait(30)
-        real(src, png, dst)
+        real(src, png, dst, *a)
     monkeypatch.setattr(publish, "apply_frame", spy)
     monkeypatch.setattr(publish, "title_frame_for", lambda d_, png, title, env: png)
     (out / "video.tmp.mp4").write_bytes(b"do dang")                    # file tạm kiểu cũ còn sót trong Drive
@@ -81,6 +81,32 @@ def test_framing_outside_drive_once_and_resume(media, tmp_path, monkeypatch):
     assert publish.resume_framing(tmp_path / "jobs", {}) == 1
     publish._FRAMING[str(d.resolve())].join(120)
     assert video_ok(out / "video.mp4") and not (out / "video.tmp.mp4").exists() and not (d / "framing.json").exists()
+
+
+def test_frame_full_size_video_over_frame(media, tmp_path):
+    """FRAME_FIT=full (mặc định): video giữ cỡ (đầy bề ngang), nằm trên khung; fit: thu nhỏ vừa ô như cũ."""
+    import subprocess
+    import numpy as np
+    from douyin_dub import publish
+    src = tmp_path / "ngang.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=854x480:d=1",
+                    "-pix_fmt", "yuv420p", str(src)], check=True)
+    hole = publish.frame_hole(media["frame"])
+    for fit in ("full", "fit"):
+        out = tmp_path / f"{fit}.mp4"
+        publish.apply_frame(src, media["frame"], out, fit)
+        png = tmp_path / f"{fit}.png"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(out), "-frames:v", "1", str(png)], check=True)
+        a = np.array(Image.open(png).convert("RGB")).astype(int)
+        red = (a[:, :, 0] > 180) & (a[:, :, 1] < 80) & (a[:, :, 2] < 80)
+        ys, xs = np.where(red)
+        cy = hole["y"] + hole["h"] // 2
+        if fit == "full":
+            assert xs.min() <= 2 and xs.max() >= 1077                     # đầy bề ngang, đè lên viền khung
+            assert abs((ys.min() + ys.max()) / 2 - cy) < 6                # giữa chỗ ô video
+            assert not red[:hole["y"] - 40].any()                         # tiêu đề trên khung vẫn thấy
+        else:
+            assert xs.min() >= hole["x"] - 2 and xs.max() <= hole["x"] + hole["w"] + 2
 
 
 def test_meme(app_root, app_env, media):
