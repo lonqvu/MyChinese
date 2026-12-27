@@ -37,6 +37,7 @@ async def no_stale_ui(request, call_next):
 for group in (jobs, voices, system, settings, publishing, watch):
     app.include_router(group.router)
 app.on_event("startup")(system.start_background_checks)   # kiểm tra AI / GPU, theo dõi kênh: chạy nền khi mở app
+app.on_event("startup")(publishing.resume_framing)        # ghép khung bị ngắt lần trước (tắt app giữa chừng) → làm lại
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")      # giao diện: sau API để không che đường dẫn /api
 
 

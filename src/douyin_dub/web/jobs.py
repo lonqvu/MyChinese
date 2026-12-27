@@ -412,7 +412,7 @@ def save_speakers(job_id: str, body: dict):
 ALLOWED = re.compile(r"^(input\.mp4|output\.mp4|thumb\.jpg|voices/spk\d+\.wav|tts/[\w\-]+\.wav)$")
 
 
-@router.get("/api/jobs/{job_id}/file/{path:path}")
+@router.api_route("/api/jobs/{job_id}/file/{path:path}", methods=["GET", "HEAD"])
 def job_file(job_id: str, path: str):
     d = job_dir(job_id)
     if not ALLOWED.match(path) or not (d / path).exists():

@@ -11,7 +11,7 @@ from douyin_dub.pipeline import config as cfg
 from douyin_dub.pipeline.config import DEVICE, FONT_FILE, RENDER_STALL_SEC, RENDER_START_SEC, SUB_FONT, SUB_SCALE
 from douyin_dub.pipeline.mode import meme_mode
 from douyin_dub.pipeline.overlay import cover_filter
-from douyin_dub.pipeline.util import done, duration, progress, video_size
+from douyin_dub.pipeline.util import done, duration, progress, video_ok, video_size
 
 
 def video_encoder() -> list[str]:
@@ -99,6 +99,10 @@ def render_vf(wd: Path, w: int, h: int) -> str:
 
 def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False):
     print("[8] Xuất video" + (" (chỉ phụ đề, giữ nguyên tiếng gốc)" if subs_only else ""))
+    (wd / "output.tmp.mp4").unlink(missing_ok=True)          # file tạm của lần trước bị ngắt giữa chừng
+    if (wd / "output.mp4").exists() and not force and not video_ok(wd / "output.mp4"):
+        print("  ! output.mp4 có sẵn nhưng hỏng (lần xuất trước bị ngắt giữa chừng?) → xuất lại")
+        (wd / "output.mp4").unlink()
     if done(wd, "output.mp4", force=force):
         return
     if subs_only:                               # không lồng tiếng: tiếng gốc giữ nguyên, phụ đề Việt in vào hình
@@ -115,7 +119,8 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         cmd += ["-vf", render_vf(wd, w, h), *video_encoder()]
     else:
         cmd += ["-c:v", "copy"]
-    cmd += ["-movflags", "+faststart", "output.mp4"]          # xem online / đăng lên mạng phát được ngay
+    cmd += ["-movflags", "+faststart", "output.tmp.mp4"]      # xem online / đăng lên mạng phát được ngay
+    # ghi ra file tạm, xong hẳn mới đổi tên → tắt app / treo giữa chừng không để lại output.mp4 dở (không xem được)
     # chạy trong thư mục job để filter subtitles đọc đường dẫn tương đối, tránh lỗi escape
     cmd = [c if not isinstance(c, Path) else c.relative_to(wd) for c in cmd]
     print("  $", " ".join(map(str, cmd))[:160])
@@ -145,7 +150,9 @@ def step_render(wd: Path, burn_subs: bool, force=False, subs_only: bool = False)
         if ok:
             print("  ✓ Xuất được với cách làm mờ cũ — máy này nên đặt BLUR_MODE=geq trong .env")
     if not ok:
+        (wd / "output.tmp.mp4").unlink(missing_ok=True)
         raise RuntimeError(f"ffmpeg (xuất video) lỗi: {err}")
+    (wd / "output.tmp.mp4").replace(wd / "output.mp4")
 
 
 def run_ffmpeg_progress(cmd: list, wd: Path, total: float) -> tuple[bool, str]:

@@ -35,6 +35,52 @@ def test_subtitles_only_from_screen(app_root, app_env, media):
     assert segs[0]["vi"] == "Ông chủ"
     assert "Ông chủ" in (job / "vi.srt").read_text()
     assert (job / "output.mp4").stat().st_size > 10_000
+    # lần xuất trước bị ngắt giữa chừng (tắt app): output.mp4 dở → Chạy tiếp phải xuất lại, không báo xong với file hỏng
+    from douyin_dub.pipeline.util import video_ok
+    assert video_ok(job / "output.mp4")
+    data = (job / "output.mp4").read_bytes()
+    (job / "output.mp4").write_bytes(data[: len(data) // 2])
+    assert not video_ok(job / "output.mp4")
+    out = run_pipeline(app_root, app_env, media["shop"], job, "--subs-only", "--text-from", "screen", "--burn-subs")
+    assert "hỏng" in out and video_ok(job / "output.mp4") and not (job / "output.tmp.mp4").exists()
+
+
+def test_framing_outside_drive_once_and_resume(media, tmp_path, monkeypatch):
+    """Ghép khung: ghi trong thư mục dự án (Drive không thấy file đang ghi dở), xong mới chép video.mp4 vào thư mục
+    đăng; đang ghép thì không chạy chồng; tắt app giữa chừng → mở lại ghép tiếp."""
+    import shutil
+    import threading
+    from douyin_dub import publish
+    from douyin_dub.pipeline.util import video_ok
+    d, out = tmp_path / "jobs" / "j1", tmp_path / "Drive" / "j1"
+    d.mkdir(parents=True), out.mkdir(parents=True)
+    shutil.copy(media["shop"], d / "output.mp4")
+    seen, gate = [], threading.Event()
+    real = publish.apply_frame
+
+    def spy(src, png, dst):
+        seen.append(dst)
+        gate.wait(30)
+        real(src, png, dst)
+    monkeypatch.setattr(publish, "apply_frame", spy)
+    monkeypatch.setattr(publish, "title_frame_for", lambda d_, png, title, env: png)
+    (out / "video.tmp.mp4").write_bytes(b"do dang")                    # file tạm kiểu cũ còn sót trong Drive
+    assert publish._start_framing(d, d / "output.mp4", media["frame"], out, "T", {})
+    assert (d / "framing.json").exists()
+    assert not publish._start_framing(d, d / "output.mp4", media["frame"], out, "T", {})   # đang ghép → không chồng
+    assert publish.framing_busy(d)
+    gate.set()
+    publish._FRAMING[str(d.resolve())].join(120)
+    assert seen and seen[0].parent == d                                  # ghép trong thư mục dự án, không trong Drive
+    assert video_ok(out / "video.mp4") and Image.open(media["frame"]).size == (1080, 1920)
+    assert not (out / "video.tmp.mp4").exists() and not (d / "framing.json").exists() and not (d / "framed.mp4").exists()
+    # tắt app giữa chừng: còn framing.json + file dở → mở app ghép lại
+    (out / "video.mp4").unlink()
+    (out / "video.tmp.mp4").write_bytes(b"do dang")
+    (d / "framing.json").write_text(json.dumps({"out": str(out), "frame": str(media["frame"]), "title": "T"}))
+    assert publish.resume_framing(tmp_path / "jobs", {}) == 1
+    publish._FRAMING[str(d.resolve())].join(120)
+    assert video_ok(out / "video.mp4") and not (out / "video.tmp.mp4").exists() and not (d / "framing.json").exists()
 
 
 def test_meme(app_root, app_env, media):
