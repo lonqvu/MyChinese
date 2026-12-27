@@ -99,6 +99,81 @@ def test_frame_title_replaced(media, tmp_path):
     assert b.getpixel((540, 900))[3] == 0                                                     # lỗ đặt video vẫn trong suốt
 
 
+def test_frame_bottom_episode_and_channel(media, tmp_path):
+    """Khung thật của người dùng: bỏ ô "TẬP 01" (cả đường kẻ hai bên), thay "@kenhcuaban" bằng tên kênh mới;
+    dòng "THEO DÕI…", đường cong góc và lỗ đặt video giữ nguyên."""
+    import numpy as np
+    from douyin_dub import publish
+    png, out = media["channel_frame"], tmp_path / "bottom.png"
+    assert publish.frame_bottom(png, out, episode="bo", channel="meofmeosmeo")
+    hole = publish.frame_hole(out)
+    texts = [l["text"] for l in publish._lines_below(np.array(Image.open(out).convert("RGBA")), hole)]
+    joined = " ".join(texts).replace(" ", "").lower()
+    assert "tập" not in joined and "kenhcuaban" not in joined
+    assert "@meofmeosmeo" in joined and "theod" in joined
+    a, b = np.array(Image.open(png).convert("RGB")).astype(int), np.array(Image.open(out).convert("RGB")).astype(int)
+    gold = lambda im, box: int(((im[box[1]:box[3], box[0]:box[2], 0] > 200) & (im[box[1]:box[3], box[0]:box[2], 2] < 120)).sum())  # noqa: E731
+    assert gold(b, (395, 1495, 685, 1565)) < 50 and gold(b, (150, 1520, 360, 1540)) < 20 and gold(b, (720, 1520, 930, 1540)) < 20
+    assert gold(b, (900, 1700, 1045, 1860)) > 0.9 * gold(a, (900, 1700, 1045, 1860))       # đường cong góc còn nguyên
+    assert np.abs(a[1680:1720] - b[1680:1720]).max() < 10                                   # dòng THEO DÕI không đổi
+    assert Image.open(out).convert("RGBA").getpixel((540, 900))[3] == 0
+    assert not publish.frame_bottom(png, tmp_path / "x.png")                                # không sửa gì → False
+
+
+def test_frame_title_in_light_panel(media, tmp_path):
+    """Khung có ô tiêu đề màu kem, chữ nâu: chữ mới màu nâu (không trắng), nằm gọn trong ô — không đè biểu tượng
+    bên phải, hình trang trí bên trái, viền vàng của ô; chỗ xoá lấp màu kem, không lem màu nền tối."""
+    import numpy as np
+    from douyin_dub import publish
+    png, out = media["panel_frame"], tmp_path / "panel.png"
+    assert publish.frame_with_title(png, "Cụ ông liều mạng tặng khăn len cho người mình thương", out)
+    a, b = np.array(Image.open(png).convert("RGB")).astype(int), np.array(Image.open(out).convert("RGB")).astype(int)
+    changed = np.abs(a - b).max(2) > 30
+    ys, xs = np.where(changed[:250])
+    assert xs.min() > 235 and xs.max() < 945 and ys.min() >= 106 and ys.max() < 224    # chỉ đổi bên trong ô
+    assert np.abs(a[95:106, 300:900] - b[95:106, 300:900]).max() < 10                   # viền trên của ô còn nguyên
+    new_ink = (b.mean(2) < 120) & (a.mean(2) > 200)                                       # nét tối vẽ lên chỗ từng là nền kem
+    assert new_ink[110:225, 235:945].sum() > 2000                                         # chữ mới màu nâu, không phải trắng
+    cream = b[110:225, 235:945][~changed[110:225, 235:945]]
+    assert np.median(cream.mean(1)) > 200                                                # nền ô vẫn màu kem
+
+
+def test_opaque_frame_gets_transparent_hole(media, tmp_path):
+    """Khung do AI vẽ thường không có vùng trong suốt (giữa trắng đặc, ảnh nhỏ hơn 1080) → app tự làm vùng giữa
+    trong suốt, phóng lên 1080 bề ngang."""
+    from douyin_dub import publish
+    src = Image.open(media["panel_frame"]).convert("RGBA")
+    white = Image.new("RGB", src.size, (254, 254, 254))
+    white.paste(src, mask=src.getchannel("A"))
+    jpg_like = tmp_path / "khung_trang.png"
+    white.resize((941, 1672)).save(jpg_like)
+    out = tmp_path / "khung_trong.png"
+    assert publish.make_transparent_hole(jpg_like, out)
+    hole = publish.frame_hole(out)
+    assert hole["W"] == 1080 and abs(hole["x"] - 40) <= 6 and abs(hole["y"] - 260) <= 8 and hole["h"] > 1380
+    assert Image.open(out).getpixel((540, 1000))[3] == 0 and Image.open(out).getpixel((540, 160))[3] == 255
+    assert Image.open(out).size == (1080, 1920)                        # 941x1672 phóng đúng 1080x1920, không ra 1919
+
+
+def test_opaque_frame_hole_same_color_as_background(tmp_path):
+    """Khung 3:4, trong ô đặt video cùng màu nền khung; hình trang trí viền đen đè lên viền vàng của ô (nối thông
+    trong/ngoài ô qua nét đen) → vẫn tách đúng ô, không lan ra cả nền."""
+    from PIL import ImageDraw
+    from douyin_dub import publish
+    im = Image.new("RGB", (1086, 1448), (9, 15, 26))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((15, 465, 1070, 1005), radius=50, outline=(254, 206, 52), width=16)
+    for cx, cy in ((80, 480), (1005, 985)):                  # bàn chân: viền đen dày nối trong/ngoài ô
+        d.ellipse((cx - 40, cy - 40, cx + 40, cy + 40), fill=(255, 255, 255), outline=(0, 0, 8), width=8)
+        d.line((cx - 60, cy, cx + 60, cy), fill=(0, 0, 8), width=6)
+    src, out = tmp_path / "k.png", tmp_path / "k_trong.png"
+    im.save(src)
+    assert publish.make_transparent_hole(src, out)
+    h = publish.frame_hole(out)
+    assert 25 <= h["x"] <= 45 and 470 <= h["y"] <= 495 and 990 <= h["w"] <= 1040 and 490 <= h["h"] <= 535
+    assert Image.open(out).getpixel((300, 1200))[3] == 255     # nền ngoài ô không bị làm trong suốt
+
+
 def _piper_model():
     m = Path(os.environ.get("PIPER_MODEL", "models/vi_VN-vais1000-medium.onnx"))
     return m if importlib.util.find_spec("piper") and m.exists() else None

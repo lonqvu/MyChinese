@@ -38,9 +38,20 @@ def test_fix_with_speech_screen_first(tmp_path, monkeypatch):
     assert '"heard"' in seen["prompt"]
 
 
-def test_fix_with_speech_needs_speech(tmp_path, monkeypatch):
-    monkeypatch.setattr(clean, "ask_json_array", lambda p: (_ for _ in ()).throw(AssertionError("không được gọi AI")))
-    assert clean.fix_with_speech(tmp_path, [_seg(0, 1, 2, "我送入")], []) == 0
+def test_fix_obvious_misread_without_speech(tmp_path, monkeypatch):
+    """Video thật 1:09: OCR đọc 也不一定 thành 也不兴定. Không có lời nghe được vẫn sửa được chữ đọc nhầm hiển nhiên,
+    nhưng chỉ nhận thay tại chỗ 1 chữ — AI viết lại / thêm chữ thì bỏ."""
+    segs = [_seg(0, 69.0, 70.0, "也不兴定"), _seg(1, 71.0, 72.0, "我真的服了"), _seg(2, 73.0, 74.0, "你才瞎呢")]
+    rows = [{"id": 0, "zh": "也不一定", "why": "一 đọc nhầm thành 兴"},
+            {"id": 1, "zh": "我真的服了你", "why": "thêm chữ"},
+            {"id": 2, "zh": "你真瞎呢", "why": "đổi chữ trong câu có nghĩa"}]
+    monkeypatch.setattr(clean, "ask_json_array", lambda p: rows)
+    n = clean.fix_with_speech(tmp_path, segs, [])
+    assert [s["zh"] for s in segs][:2] == ["也不一定", "我真的服了"]
+    assert segs[0]["zh_screen"] == "也不兴定"
+    # câu 4 chữ: luật chỉ chặn được theo số chữ thay (1 chữ) — phần "câu có nghĩa thì không sửa" do prompt
+    assert n == 2 and segs[2]["zh"] == "你真瞎呢"
+    assert clean.fix_with_speech(tmp_path, [_seg(0, 1, 2, "好吧")], []) == 0   # câu < 3 chữ: không sửa
 
 
 # ---------------------------------------------------------------- lớp 2

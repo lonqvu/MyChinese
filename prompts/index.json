@@ -1,5 +1,5 @@
 {
-  "fix_zh":       {"title": "Sửa chữ Trung đọc sai (trước khi dịch)", "desc": "Video có phụ đề Trung in sẵn: chữ trên hình là chính, lời nghe được chỉ để so; chỉ sửa dòng đọc sai khác hẳn nghĩa.", "vars": ["items"], "ai": "chính"},
+  "fix_zh":       {"title": "Sửa chữ Trung đọc sai (trước khi dịch)", "desc": "Video có phụ đề Trung in sẵn: chữ trên hình là chính, lời nghe được chỉ để so; chỉ sửa chữ đọc nhầm hiển nhiên (也不兴定 → 也不一定) hoặc khác hẳn nghĩa lời nghe được.", "vars": ["items"], "ai": "chính"},
   "translate":    {"title": "Dịch (lượt 1)", "desc": "Dịch cả bài (video dài thì từng đoạn nối tiếp), theo bộ quy ước xưng hô, chia vế để khớp thời gian.", "vars": ["style", "notes", "sheet", "rules", "van_noi", "terms", "context", "items"], "ai": "chính"},
   "review":       {"title": "Soát bản dịch (lượt 2)", "desc": "Đọc lại toàn bộ kịch bản như hội thoại liền, chỉ sửa câu sai nghĩa, lệch xưng hô, giọng máy, độ dài.", "vars": ["style", "notes", "sheet", "rules", "van_noi", "terms", "context", "items"], "ai": "chính"},
   "terms":        {"title": "Bộ quy ước & tên riêng", "desc": "Đọc toàn bộ lời thoại: tóm tắt, ai là ai, xưng hô từng cặp người nói, tên riêng — để cả bài dịch nhất quán.", "vars": ["style", "notes", "transcript"], "ai": "chính"},

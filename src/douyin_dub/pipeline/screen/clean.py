@@ -3,7 +3,8 @@
 Lớp 1 — sửa chữ đọc thiếu / sai:
   merge_fragments   ghép mẩu 1 chữ tách khỏi câu ngay trước (多少 + 个 → 多少个).
   fix_with_speech   chữ trên hình là CHÍNH, lời nghe được chỉ để so: AI chỉ sửa dòng đọc sai khác hẳn nghĩa lời nghe
-                    được (我送入 → 我送人). Chỉ nhận chỗ thay chữ dùng chữ CÓ trong lời nghe được, không bổ sung câu.
+                    được (我送入 → 我送人), hoặc chữ đọc nhầm hiển nhiên thành cụm vô nghĩa dù không có lời nghe được
+                    (也不兴定 → 也不一定: chỉ thay tại chỗ 1-2 chữ). Không bổ sung, không viết lại câu.
 Lớp 3 — bỏ chữ thừa không phải lời thoại:
   drop_outro        thẻ / logo kênh ở cuối video, sau câu phụ đề cuối cùng.
   drop_repeated     cùng 1 dòng chữ hiện lại ≥ 3 lần mà không lần nào có người nói → logo, watermark.
@@ -60,6 +61,11 @@ def merge_fragments(segs: list[dict]) -> int:
     return n
 
 
+def _swapped(old: str, new: str) -> int:
+    """Số chữ bị thay tại chỗ (cùng độ dài); khác độ dài → rất lớn."""
+    return sum(a != b for a, b in zip(old, new)) if len(old) == len(new) else 99
+
+
 def _accept(old: str, new: str, heard: str) -> bool:
     """Nhận 1 chỗ AI sửa chỉ khi: giữ phần lớn chữ cũ, dài thêm nhiều nhất 1 chữ (chỉ thay chữ đọc sai, không bổ
     sung / viết lại câu), và mọi chữ MỚI đều có trong lời nghe được (không bịa)."""
@@ -67,13 +73,20 @@ def _accept(old: str, new: str, heard: str) -> bool:
         return False
     if len(HAN.findall(new)) > len(HAN.findall(old)) + 1 or not _similar(old, new, 0.5):
         return False                                     # chữ trên hình là chính: chỉ thay chữ đọc sai, không viết lại
-    return all(c in heard for c in HAN.findall(new) if c not in old)
+    if heard and all(c in heard for c in HAN.findall(new) if c not in old):
+        return True                                      # chữ mới đều có trong lời nghe được
+    # không có (hoặc không khớp) lời nghe được: chỉ nhận thay tại chỗ 1 chữ (câu ≥ 6 chữ: 2 chữ) — chữ đọc nhầm
+    # hiển nhiên thành cụm vô nghĩa (也不兴定 → 也不一定), giữ nguyên độ dài
+    return len(old) >= 3 and _swapped(old, new) <= (2 if len(old) >= 6 else 1)
 
 
 def fix_with_speech(wd: Path, segs: list[dict], asr: list[dict]) -> int:
-    """AI sửa dòng chữ đọc sai khác hẳn nghĩa lời nghe được. Dòng đã sửa giữ chữ cũ ở "zh_screen", lý do ở "zh_fix"."""
-    if not ZH_FIX or not enough_speech(asr):
+    """AI sửa dòng chữ đọc sai: khác hẳn nghĩa lời nghe được, hoặc (không cần nghe) chữ đọc nhầm hiển nhiên thành
+    cụm vô nghĩa. Dòng đã sửa giữ chữ cũ ở "zh_screen", lý do ở "zh_fix". 1 lượt AI cho cả video."""
+    if not ZH_FIX:
         return 0
+    if not enough_speech(asr):
+        asr = []
     items, heard_by = [], {}
     for s in segs:
         if not s.get("band"):
@@ -84,7 +97,7 @@ def fix_with_speech(wd: Path, segs: list[dict], asr: list[dict]) -> int:
             it["heard"] = h
             heard_by[s["id"]] = h
         items.append(it)
-    if not heard_by:
+    if not items:
         return 0
     try:
         rows = ask_json_array(prompts.render("fix_zh", wd, items=items))
@@ -98,7 +111,7 @@ def fix_with_speech(wd: Path, segs: list[dict], asr: list[dict]) -> int:
         except (KeyError, TypeError, ValueError):
             continue
         s = by_id.get(sid)
-        if s is None or sid not in heard_by or not _accept(s["zh"], new, heard_by[sid]):
+        if s is None or not _accept(s["zh"], new, heard_by.get(sid, "")):
             continue
         print(f"  Sửa chữ Trung {s['start']:.1f}s: {s['zh']} → {new}" + (f" ({r['why']})" if r.get("why") else ""),
               flush=True)
