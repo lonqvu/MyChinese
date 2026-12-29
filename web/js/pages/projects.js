@@ -27,7 +27,7 @@ async function viewProjects(main) {
       <div><input type="file" id="pick" accept="video/*" hidden><button class="btn dark" id="pickBtn">Chọn video</button></div>
       <form class="or" id="urlForm">
         <span>hoặc</span>
-        <input type="url" id="url" placeholder="Dán link Douyin, Bilibili hoặc YouTube" aria-label="Link video">
+        <input type="text" inputmode="url" autocomplete="off" id="url" placeholder="Dán link Douyin, Bilibili, YouTube (dán cả đoạn chia sẻ cũng được)" aria-label="Link video">
         <button class="btn" type="submit">Dùng link này</button>
       </form>
     </section>
@@ -82,8 +82,11 @@ async function viewProjects(main) {
   });
   $("#urlForm", page).onsubmit = (e) => {
     e.preventDefault();
-    const u = $("#url", page).value.trim();
-    if (!/^https?:\/\//.test(u)) return toast("Link phải bắt đầu bằng http:// hoặc https://", true);
+    const raw = $("#url", page).value.trim();
+    // dán cả đoạn chia sẻ Douyin ("7.43 复制打开抖音… https://v.douyin.com/xxx/ …") → lấy riêng link
+    const m = raw.match(/https?:\/\/[^\s，,。【】\u3000-\u9fff\uff00-\uffef]+/) || raw.match(/(?:[\w-]+\.)+(?:douyin|iesdouyin|bilibili|b23|youtube|youtu)\.(?:com|tv|be)\/[^\s，,。【】\u3000-\u9fff\uff00-\uffef]*/i);
+    if (!m) return toast("Không thấy link trong chữ vừa dán. Dán link Douyin / Bilibili / YouTube.", true);
+    const u = /^https?:\/\//.test(m[0]) ? m[0] : "https://" + m[0];
     openNewSheet({ url: u });
   };
 
