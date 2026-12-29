@@ -38,7 +38,32 @@ def republish_job(job_id: str):
         raise HTTPException(400, "Chưa có video thành phẩm")
     if read_json(d / "state.json", {}).get("review") != "approved":
         raise HTTPException(400, "Video chưa được duyệt")
+    refresh_source_title(d)
     return {"ok": True, "where": publish.publish(d, env_values())}
+
+
+def refresh_source_title(d: Path) -> None:
+    """Dự án làm trước khi app lưu tiêu đề gốc: trước khi ghép lại khung, lấy tiêu đề trên link gốc + dịch
+    (chạy bước Lấy video + Đóng gói KHÔNG ép: giữ video, tiêu đề sửa tay giữ nguyên). Lỗi → giữ tiêu đề cũ."""
+    import subprocess
+    import sys
+    from douyin_dub import addons as ins
+    from douyin_dub.web.common import HERE
+    from douyin_dub.web.jobs import build_args
+    st = read_json(d / "state.json", {}) or {}
+    src = str(st.get("source", ""))
+    pkg = read_json(d / "package.json", {}) or {}
+    if not src.startswith(("http://", "https://")) or pkg.get("source_title_vi"):
+        return
+    args = build_args(str(d / "input.mp4"), d, st.get("options", {}), ["--steps", "ingest,package"])
+    try:
+        r = subprocess.run([sys.executable, "-m", "douyin_dub.pipeline", *args], cwd=HERE, env=ins.env_with_dotenv(),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+        for line in (r.stdout + r.stderr).splitlines():
+            if "tiêu đề" in line:
+                print(f"[lưu lại] {line.strip()}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[lưu lại] không lấy được tiêu đề gốc: {type(e).__name__}: {e}", flush=True)
 
 
 @router.post("/api/jobs/{job_id}/open_published")

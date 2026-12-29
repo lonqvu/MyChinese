@@ -113,6 +113,7 @@ async function viewProject(main, id) {
       const rp = $("[data-act=republish]", more);
       if (rp) rp.onclick = async () => {
         more.open = false;
+        toast("Đang lấy tiêu đề gốc và lưu lại… (có thể mất 1 phút)");
         try {
           const r = await api(`/jobs/${id}/publish`, { method: "POST" });
           alert(r.where || "Đã lưu");

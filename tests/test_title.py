@@ -79,3 +79,20 @@ def test_old_project_gets_source_title_on_rerun(tmp_path, monkeypatch):
     (wd / "package.json").write_text(json.dumps({"title": "Tôi tự sửa", "titles": ["AI cũ"]}), encoding="utf-8")
     package.step_package(wd)
     assert json.loads((wd / "package.json").read_text(encoding="utf-8"))["title"] == "Tôi tự sửa"
+
+
+def test_republish_cli_retitles_without_force(app_root, app_env, tmp_path):
+    """Nút Lưu lại (ghép khung) chạy `--steps ingest,package` không ép: giữ video, đổi tiêu đề AI cũ sang tiêu đề gốc."""
+    import subprocess
+    import sys
+    wd = _job(tmp_path, "相亲还没结束，女孩就被邀请签合同 #短剧")
+    (wd / "state.json").write_text(json.dumps({"name": "x", "source": "https://v.douyin.com/abc/"}), encoding="utf-8")
+    (wd / "input.mp4").write_bytes(b"video")
+    (wd / "package.json").write_text(json.dumps({"title": "AI cũ", "titles": ["AI cũ"], "description": "mô tả"}),
+                                     encoding="utf-8")
+    r = subprocess.run([sys.executable, "-m", "douyin_dub.pipeline", str(wd / "input.mp4"), "--out", str(wd),
+                        "--steps", "ingest,package"], cwd=app_root, env=app_env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
+    assert pkg["title"] == "VI:相亲还没结束，女孩就被邀请签合同" and pkg["description"] == "mô tả"
+    assert (wd / "input.mp4").read_bytes() == b"video"
