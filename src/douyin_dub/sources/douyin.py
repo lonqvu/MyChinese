@@ -34,8 +34,11 @@ def is_douyin(url: str) -> bool:
 
 def find_url(text: str) -> str:
     """Người dùng hay dán cả đoạn chia sẻ ("7.43 复制打开抖音... https://v.douyin.com/xxx/ ...") → lấy riêng link."""
-    m = re.search(r"https?://[^\s，,。]+", text)
-    return m.group(0) if m else text.strip()
+    m = re.search(r"https?://[^\s，,。【】\u3000-\u9fff\uff00-\uffef]+", text)
+    if m:
+        return m.group(0)
+    m = re.search(r"(?:[\w-]+\.)+(?:douyin|iesdouyin|bilibili|b23|youtube|youtu)\.(?:com|tv|be)/[^\s，,。【】\u3000-\u9fff\uff00-\uffef]*", text, re.I)
+    return "https://" + m.group(0) if m else text.strip()   # link không có https:// (vd v.douyin.com/xxx)
 
 
 # ---------------------------------------------------------------- cookie
