@@ -56,6 +56,7 @@ MEME_FPS = float(os.getenv("MEME_FPS") or "4")      # meme: số khung/giây đ�
 OCR_SKIP_SAME = os.getenv("OCR_SKIP_SAME", "1") != "0"   # khung có nét chữ y hệt khung vừa đọc → không đọc lại
 SCREEN_VOICES = os.getenv("SCREEN_VOICES", "1") != "0"    # lời từ chữ: vẫn tách + nghe giọng để biết ai nói câu nào
 MISSED_FROM_OCR = os.getenv("MISSED_FROM_OCR", "1") != "0"   # bổ sung câu bị nhận dạng giọng nói bỏ sót từ phụ đề in sẵn
+TITLE_FROM = (os.getenv("TITLE_FROM") or "goc").strip().lower()   # goc = dịch sát tiêu đề trên link gốc; ai = AI tự viết
 ZH_FIX = os.getenv("ZH_FIX", "1") != "0"                       # AI sửa dòng chữ trên hình đọc sai khác hẳn nghĩa lời nghe được
 
 # Chỉ phụ đề + video có phụ đề Trung in sẵn → lời và mốc hiện/tắt lấy theo đúng từng dòng chữ Trung (không mất ý,

@@ -4,7 +4,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from douyin_dub.pipeline.util import done, duration, progress, sh
+from douyin_dub.pipeline.util import done, duration, progress, sh, write_json
+
+
+def save_source_info(wd: Path, title: str, author: str = "") -> None:
+    """Tiêu đề gốc trên Douyin / YouTube… → source_info.json (bước đóng gói dịch làm tiêu đề in trên khung)."""
+    if (title or "").strip():
+        write_json(wd / "source_info.json", {"title": title.strip(), "author": (author or "").strip()})
 
 
 def _valid_video(p: Path) -> bool:
@@ -26,6 +32,7 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
             try:
                 info = douyin.douyin(src, out, cookies_file, on_progress=lambda f: progress(0.9 * f))
                 if _valid_video(out):
+                    save_source_info(wd, info.get("title", ""), info.get("author", ""))
                     if info.get("title"):
                         print(f"  tiêu đề: {info['title'][:80]}" + (f" — {info['author']}" if info.get("author") else ""))
                     return
@@ -36,7 +43,7 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
             except Exception as e:  # noqa: BLE001
                 print(f"  ! tự tải Douyin lỗi lạ: {type(e).__name__}: {str(e)[:160]} → thử yt-dlp")
         cmd = ["yt-dlp", "-f", "mp4/bestvideo+bestaudio/best", "--merge-output-format", "mp4",
-               "-o", out, src]
+               "--write-info-json", "-o", out, src]
         ck = douyin.netscape_file(cookies_file, wd / "cookies.yt.txt") if cookies_file else None
         if ck:                                    # yt-dlp ghi đè file cookie → đưa bản sao, không đưa file gốc
             cmd[1:1] = ["--cookies", ck]
@@ -50,5 +57,15 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
         except subprocess.CalledProcessError:
             raise RuntimeError("Không tải được video từ link (cả tự tải lẫn yt-dlp đều hỏng) — "
                                "xem các dòng ! và ERROR: ở trên") from None
+        info_json = wd / "input.info.json"              # yt-dlp ghi thông tin video cạnh file (input.info.json)
+        if info_json.exists():
+            try:
+                import json
+                meta = json.loads(info_json.read_text(encoding="utf-8"))
+                save_source_info(wd, meta.get("title") or meta.get("description") or "",
+                                 meta.get("uploader") or meta.get("channel") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            info_json.unlink(missing_ok=True)
     else:
         shutil.copy(src, wd / "input.mp4")
