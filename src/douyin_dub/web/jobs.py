@@ -177,6 +177,11 @@ def rerun(d: Path, mode: str = "continue", options: dict | None = None, extra: l
     save_job_state(d, options=o, error="")
     write_ai_style(d, options or {})
     src = str(d / "input.mp4") if (d / "input.mp4").exists() else st.get("source", "")
+    if src == str(d / "input.mp4") and str(st.get("source", "")).startswith(("http://", "https://")):
+        from douyin_dub.pipeline.util import video_ok
+        if not video_ok(d / "input.mp4"):          # video tải dở / hỏng → tải lại từ link gốc
+            (d / "input.mp4").unlink(missing_ok=True)
+            src = st["source"]
     extra = {"rebuild": ["--rebuild"], "voices": ["--only", "voices", "--force"],
              "restart": ["--force"]}.get(mode, list(extra))
     task = Task("job", st.get("name", d.name), d.name)
