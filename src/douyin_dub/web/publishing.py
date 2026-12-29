@@ -41,6 +41,22 @@ def republish_job(job_id: str):
     return {"ok": True, "where": publish.publish(d, env_values())}
 
 
+@router.post("/api/jobs/{job_id}/open_published")
+def open_published(job_id: str):
+    """Mở thư mục chứa video đã duyệt (Explorer trên Windows) — đúng thư mục đã ghi lúc duyệt."""
+    import os
+    import subprocess
+    import sys
+    p = Path(read_json(job_dir(job_id) / "state.json", {}).get("publish_dir") or "")
+    if not str(p) or not p.is_dir():
+        raise HTTPException(404, "Không thấy thư mục đã lưu (Google Drive chưa mở, hoặc thư mục đã bị xoá / đổi tên).")
+    if os.name == "nt":
+        os.startfile(str(p))  # noqa: S606
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(p)])
+    return {"ok": True}
+
+
 @router.get("/api/frame_info")
 def frame_info(path: str = ""):
     """Cài đặt → khung video: kiểm tra ảnh PNG khung, trả chỗ đặt video (vùng trong suốt)."""

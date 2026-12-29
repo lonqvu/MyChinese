@@ -103,12 +103,27 @@ async function viewProjects(main) {
       <a class="job-row" href="#/p/${encodeURIComponent(j.id)}">
         ${j.has_thumb ? `<img class="thumb" src="/api/jobs/${j.id}/file/thumb.jpg" alt="">` : `<span class="thumb"></span>`}
         <span class="job-title"><span class="job-name">${esc(j.name)}</span>
-          <span class="job-meta">${[j.duration ? fmtTime(j.duration) : "", j.lines ? `${j.lines} câu` : "", j.speakers > 1 ? `${j.speakers} người nói` : ""].filter(Boolean).join(", ") || "&nbsp;"}</span></span>
+          <span class="job-meta">${[j.duration ? fmtTime(j.duration) : "", j.lines ? `${j.lines} câu` : "", j.speakers > 1 ? `${j.speakers} người nói` : ""].filter(Boolean).join(", ") || "&nbsp;"}</span>
+          ${j.publish_dir ? `<span class="job-src job-pub" role="link" tabindex="0" data-job="${esc(j.id)}" title="${esc(j.publish_dir)} — bấm để mở thư mục">📁 Đã lưu: ${esc(j.publish_dir.split(/[\\/]/).filter(Boolean).pop())}</span>` : ""}
+          ${j.source_url ? `<span class="job-src" role="link" tabindex="0" data-href="${esc(j.source_url)}" title="Mở video gốc">🔗 ${esc(j.source_url.replace(/^https?:\/\/(www\.)?/, ""))}</span>` : ""}</span>
         <span class="job-status">${(STATUS_BADGE[j.status] || STATUS_BADGE.idle)(j)}
           ${j.status === "failed" && j.error ? `<span class="job-err" title="${esc(j.error)}">${esc(j.error)}</span>` : ""}</span>
         <span class="job-meta">${j.sync ? (j.sync.review ? `${j.sync.review} chỗ cần xem` : "Khớp hết") : "—"}</span>
         <span class="job-meta">${ago(j.created)}</span>
       </a>`).join("")}</div>`;
+    $$(".job-pub", box).forEach((s) => {
+      const go = async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        try { await api(`/jobs/${s.dataset.job}/open_published`, { method: "POST" }); } catch (err) { toast(err.message, true); }
+      };
+      s.onclick = go;
+      s.onkeydown = (e) => { if (e.key === "Enter") go(e); };
+    });
+    $$(".job-src:not(.job-pub)", box).forEach((s) => {
+      const go = (e) => { e.preventDefault(); e.stopPropagation(); window.open(s.dataset.href, "_blank", "noopener"); };
+      s.onclick = go;
+      s.onkeydown = (e) => { if (e.key === "Enter") go(e); };
+    });
     return jobs.some((j) => j.status === "running" || j.status === "queued");
   }
   const busy = await renderJobs();

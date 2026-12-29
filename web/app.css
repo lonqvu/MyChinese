@@ -174,6 +174,9 @@ details.more > summary::-webkit-details-marker { display: none; }
 .job-title { min-width: 0; display: grid; gap: 2px; }
 .job-name { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-meta { font-size: 13px; color: var(--ink-3); }
+.job-src { display: block; font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.job-src:hover { text-decoration: underline; color: var(--ink-2, var(--ink-3)); }
+.job-src-line { font-size: 13px; margin: 2px 0 0; overflow-wrap: anywhere; }
 .empty { padding: 36px; text-align: center; color: var(--ink-3); border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); }
 
 /* ---------------------------------------------------------------- bảng tuỳ chọn (sheet) */

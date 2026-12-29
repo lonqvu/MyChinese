@@ -724,6 +724,9 @@ def publish(d: Path, env: dict) -> str:
         out = (QUEUE / prof if prof else QUEUE) / name
         out.mkdir(parents=True, exist_ok=True)
         put(out)
+    st3 = _read(d / "state.json", {}) or {}            # nhớ chỗ đã lưu → danh sách dự án / Telegram hiện + mở được
+    st3.update(publish_dir=str(out), publish_video=str(out / video), published_at=time.time())
+    _write_json(d / "state.json", st3)
     if frame:                                  # ghép khung mất 1-3 phút → chạy nền, không bắt nút Duyệt chờ
         _start_framing(d, d / "output.mp4", frame, out, title, env, video)
     if (d / "vi.srt").exists():

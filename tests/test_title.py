@@ -55,3 +55,5 @@ def test_publish_named_by_approval_time(tmp_path):
     assert (drive / dirs[0] / f"{dirs[0]}.mp4").read_bytes() == b"video"
     publish.publish(d, env)
     assert [p.name for p in drive.iterdir()] == dirs
+    st = json.loads((d / "state.json").read_text(encoding="utf-8"))          # nhớ chỗ đã lưu (hiện trong danh sách / Telegram)
+    assert st["publish_dir"] == str(drive / dirs[0]) and st["publish_video"] == str(drive / dirs[0] / f"{dirs[0]}.mp4")
