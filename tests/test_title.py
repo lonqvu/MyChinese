@@ -2,7 +2,6 @@
 import json
 
 import fake_llm
-from douyin_dub.pipeline import config as cfg
 from douyin_dub.pipeline import package
 from douyin_dub.pipeline.ingest import save_source_info
 
@@ -24,7 +23,6 @@ def test_clean_source_title():
 
 def test_title_from_source_link(tmp_path, monkeypatch):
     monkeypatch.setattr(package, "llm", lambda prompt, kind="": fake_llm.answer(prompt))
-    monkeypatch.setattr(cfg, "TITLE_FROM", "goc")
     wd = _job(tmp_path, "别墅被暴风雪困住，凶手竟是厨师？ #悬疑 #推理")
     package.step_package(wd)
     pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
@@ -32,13 +30,28 @@ def test_title_from_source_link(tmp_path, monkeypatch):
     assert pkg["titles"][0] == pkg["title"] and "Tiêu đề thử 1" in pkg["titles"]   # tiêu đề AI viết vẫn để chọn
 
 
-def test_title_ai_when_no_source_or_setting_ai(tmp_path, monkeypatch):
+def test_title_ai_when_no_source(tmp_path, monkeypatch):
     monkeypatch.setattr(package, "llm", lambda prompt, kind="": fake_llm.answer(prompt))
-    monkeypatch.setattr(cfg, "TITLE_FROM", "goc")
     wd = _job(tmp_path)                                                   # video tải lên từ máy: không có tiêu đề gốc
     package.step_package(wd)
     assert json.loads((wd / "package.json").read_text(encoding="utf-8"))["title"] == "Tiêu đề thử 1"
-    monkeypatch.setattr(cfg, "TITLE_FROM", "ai")
-    wd2 = _job(tmp_path / "b", "别墅被暴风雪困住") if (tmp_path / "b").mkdir() is None else None
-    package.step_package(wd2)
-    assert json.loads((wd2 / "package.json").read_text(encoding="utf-8"))["title"] == "Tiêu đề thử 1"
+
+
+def test_publish_named_by_approval_time(tmp_path):
+    """Duyệt: thư mục + file video trong thư mục đăng tên Video_<ngày-tháng-năm>_<giờ-phút-giây>;
+    lưu lại lần sau dùng lại đúng tên đó (không đẻ thêm thư mục)."""
+    import re
+    from douyin_dub import publish
+    d = tmp_path / "jobs" / "j1"
+    d.mkdir(parents=True)
+    (d / "output.mp4").write_bytes(b"video")
+    (d / "state.json").write_text(json.dumps({"name": "x", "review": "approved"}), encoding="utf-8")
+    drive = tmp_path / "Drive"
+    drive.mkdir()
+    env = {"PUBLISH_DIR": str(drive)}
+    publish.publish(d, env)
+    dirs = [p.name for p in drive.iterdir()]
+    assert len(dirs) == 1 and re.fullmatch(r"Video_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}-\d{2}", dirs[0])
+    assert (drive / dirs[0] / f"{dirs[0]}.mp4").read_bytes() == b"video"
+    publish.publish(d, env)
+    assert [p.name for p in drive.iterdir()] == dirs

@@ -49,8 +49,8 @@ def step_package(wd: Path, force=False):
         print(f"  ! Không viết được tiêu đề/mô tả ({type(e).__name__}: {str(e)[:200]}). Sửa tay lúc duyệt.")
         return
     pkg["title"] = (pkg.get("titles") or [st.get("name", "")])[0]
-    src_vi = source_title_vi(wd, terms) if cfg.TITLE_FROM != "ai" else ""
-    if src_vi:                                   # tiêu đề như trên link gốc (dịch sát), tiêu đề AI viết để chọn thêm
+    src_vi = source_title_vi(wd, terms)
+    if src_vi:                                   # tiêu đề như trên link gốc (dịch sát); không có (video từ máy) → AI viết
         pkg["source_title_vi"] = src_vi
         pkg["title"] = src_vi
         pkg["titles"] = [src_vi] + [t for t in pkg.get("titles", []) if t != src_vi]

@@ -589,9 +589,10 @@ def framing_busy(d: Path) -> bool:
         return bool(t and t.is_alive())
 
 
-def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: str = "", env: dict | None = None):
+def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: str = "", env: dict | None = None,
+                 video: str = "video.mp4"):
     """Chạy nền: ghép khung ra file trong thư mục dự án (ngoài Google Drive: Drive không thấy file đang ghi dở),
-    kiểm tra xem được rồi mới chép vào thư mục đăng thành video.mp4. Lỗi → để video không khung + ghi chú lỗi.
+    kiểm tra xem được rồi mới chép vào thư mục đăng (tên file `video`, vd Video_29-12-2026_14-05-33.mp4). Lỗi → để video không khung + ghi chú lỗi.
     framing.json trong thư mục dự án đánh dấu đang ghép: tắt app giữa chừng thì lần mở sau làm lại."""
     from douyin_dub.pipeline.util import video_ok
     work = d if d is not None else src.parent
@@ -603,14 +604,14 @@ def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: 
         apply_frame(src, png, local, (env or {}).get("FRAME_FIT") or "full")
         if not video_ok(local):
             raise RuntimeError("video ghép khung ra không đọc được")
-        shutil.copy2(local, out / "video.mp4")
+        shutil.copy2(local, out / video)
         (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
         (out / "loi_ghep_khung.txt").unlink(missing_ok=True)
-        print(f"✓ Đã ghép khung: {out / 'video.mp4'}", flush=True)
+        print(f"✓ Đã ghép khung: {out / video}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"! Ghép khung lỗi ({out.name}): {e}", flush=True)
         try:
-            shutil.copy2(src, out / "video.mp4")
+            shutil.copy2(src, out / video)
             (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
             (out / "loi_ghep_khung.txt").write_text(f"Không ghép được khung: {e}\nĐã để video không khung.\n",
                                                     encoding="utf-8")
@@ -622,15 +623,16 @@ def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: 
         (work / "framing.json").unlink(missing_ok=True)
 
 
-def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: dict) -> bool:
+def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: dict, video: str = "video.mp4") -> bool:
     """Bắt đầu ghép khung chạy nền. Dự án đang ghép dở → không chạy chồng (2 lần cùng ghi 1 file → hỏng), trả False."""
     key = str(d.resolve())
     with _FRAMING_LOCK:
         t = _FRAMING.get(key)
         if t and t.is_alive():
             return False
-        _write_json(d / "framing.json", {"out": str(out), "frame": str(frame), "title": title, "at": time.time()})
-        t = threading.Thread(target=_framed_copy, args=(src, frame, out, d, title, env), daemon=True)
+        _write_json(d / "framing.json", {"out": str(out), "frame": str(frame), "title": title, "video": video,
+                                         "at": time.time()})
+        t = threading.Thread(target=_framed_copy, args=(src, frame, out, d, title, env, video), daemon=True)
         _FRAMING[key] = t
         t.start()
     return True
@@ -650,13 +652,14 @@ def resume_framing(jobs: Path, env: dict) -> int:
             frame = frame_path(env)
         for p in (d / "framed.mp4", d / "framed.tmp.mp4", out / "video.tmp.mp4"):
             p.unlink(missing_ok=True)
+        video = info.get("video") or "video.mp4"
         if frame is None:                         # ảnh khung không còn → để video không khung
-            shutil.copy2(d / "output.mp4", out / "video.mp4")
+            shutil.copy2(d / "output.mp4", out / video)
             (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
             f.unlink(missing_ok=True)
             continue
         print(f"↻ Ghép khung bị ngắt lần trước → ghép lại: {d.name}", flush=True)
-        if _start_framing(d, d / "output.mp4", frame, out, info.get("title") or "", env):
+        if _start_framing(d, d / "output.mp4", frame, out, info.get("title") or "", env, video):
             n += 1
     return n
 
@@ -689,7 +692,7 @@ def publish(d: Path, env: dict) -> str:
     if st.get("review") != "approved":                  # chốt chặn: chưa duyệt thì không bao giờ đăng
         raise NotApproved("Dự án chưa được duyệt, không đăng.")
     if framing_busy(d):                                 # lần trước còn đang ghép khung → không chạy chồng
-        return ("Video này đang được ghép khung (lần xuất trước chưa xong). Chờ 1-3 phút, xong video.mp4 sẽ có "
+        return ("Video này đang được ghép khung (lần xuất trước chưa xong). Chờ 1-3 phút, xong video sẽ có "
                 "trong thư mục đăng — không cần bấm lại.")
     pkg = _read(d / "package.json", {}) or {}
     title = pkg.get("title") or st.get("name", d.name)
@@ -698,12 +701,19 @@ def publish(d: Path, env: dict) -> str:
 
     prof = re.sub(r'[<>:"/\\|?*]+', "_", (st.get("options") or {}).get("profile") or "").strip(" .")
     base, note = target_dir(env)
-    out = (base / prof if prof else base) / f"{time.strftime('%Y%m%d')}_{d.name}"   # mỗi hồ sơ (kênh đăng) 1 thư mục
+    # tên dễ nhận ra: Video_<ngày-tháng-năm>_<giờ-phút-giây> lúc duyệt lần đầu; lưu lại (ghép lại khung) dùng lại tên cũ
+    name = st.get("publish_name") or f"Video_{time.strftime('%d-%m-%Y_%H-%M-%S')}"
+    if not st.get("publish_name"):
+        st2 = _read(d / "state.json", {}) or {}
+        st2["publish_name"] = name
+        _write_json(d / "state.json", st2)
+    video = f"{name}.mp4"
+    out = (base / prof if prof else base) / name     # mỗi hồ sơ (kênh đăng) 1 thư mục
     frame = frame_path(env)
     if (env.get("FRAME_IMAGE") or "").strip() and not frame:
         note = (note + " " if note else "") + "Không thấy ảnh khung (FRAME_IMAGE) → để video không khung."
-    put = (lambda o: (o / "dang_ghep_khung.txt").write_text("Đang ghép khung, xong sẽ có video.mp4\n", encoding="utf-8")) \
-        if frame else (lambda o: shutil.copy2(d / "output.mp4", o / "video.mp4"))
+    put = (lambda o: (o / "dang_ghep_khung.txt").write_text(f"Đang ghép khung, xong sẽ có {video}\n", encoding="utf-8")) \
+        if frame else (lambda o: shutil.copy2(d / "output.mp4", o / video))
     try:
         out.mkdir(parents=True, exist_ok=True)
         put(out)
@@ -711,11 +721,11 @@ def publish(d: Path, env: dict) -> str:
         if base == QUEUE:
             raise
         note = f"Không chép được vào {base} ({e}) → tạm để trong {QUEUE}."
-        out = (QUEUE / prof if prof else QUEUE) / f"{time.strftime('%Y%m%d')}_{d.name}"
+        out = (QUEUE / prof if prof else QUEUE) / name
         out.mkdir(parents=True, exist_ok=True)
         put(out)
     if frame:                                  # ghép khung mất 1-3 phút → chạy nền, không bắt nút Duyệt chờ
-        _start_framing(d, d / "output.mp4", frame, out, title, env)
+        _start_framing(d, d / "output.mp4", frame, out, title, env, video)
     if (d / "vi.srt").exists():
         shutil.copy2(d / "vi.srt", out / "phu_de.srt")
     (out / "noi_dung.txt").write_text(f"{title}\n\n{desc}\n\n{tags}\n", encoding="utf-8")
@@ -727,5 +737,5 @@ def publish(d: Path, env: dict) -> str:
             links.append(f"{name}: {fn(d, pkg)}")
     msg = "\n".join(links) if links else f"Đã để sẵn trong {out} (video, tiêu đề, mô tả, phụ đề)."
     if frame:
-        msg += "\nĐang ghép khung vào video (1-3 phút), xong video.mp4 sẽ có trong thư mục đó."
+        msg += f"\nĐang ghép khung vào video (1-3 phút), xong {video} sẽ có trong thư mục đó."
     return msg + (f"\n⚠ {note}" if note else "")
