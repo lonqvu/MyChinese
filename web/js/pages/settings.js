@@ -148,7 +148,7 @@ async function viewSettings(main) {
             <option value="full" ${(s.FRAME_FIT || "full") !== "fit" ? "selected" : ""}>Giữ cỡ gốc, video đè lên khung</option>
             <option value="fit" ${s.FRAME_FIT === "fit" ? "selected" : ""}>Thu nhỏ cho vừa ô trong khung</option></select></label>
         <label class="field">Tiêu đề in trên khung<span class="help">Khung có sẵn chữ tiêu đề mẫu phía trên video → app xoá chữ đó và
-          viết <b>tiêu đề của từng video</b> vào đúng chỗ (giữ màu từng dòng, tự co chữ).</span>
+          viết <b>tiêu đề của từng video</b> (dịch sát tiêu đề trên link Douyin gốc) vào đúng chỗ (giữ màu từng dòng, tự co chữ).</span>
           <select name="FRAME_TITLE">
             <option value="1" ${(s.FRAME_TITLE || "1") !== "0" ? "selected" : ""}>Thay bằng tiêu đề của video</option>
             <option value="0" ${s.FRAME_TITLE === "0" ? "selected" : ""}>Giữ nguyên chữ trên khung</option></select></label>

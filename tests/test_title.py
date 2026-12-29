@@ -1,0 +1,57 @@
+"""Tiêu đề video lấy theo tiêu đề trên link gốc (Douyin…), dịch sát; không có thì AI tự viết."""
+import json
+
+import fake_llm
+from douyin_dub.pipeline import package
+from douyin_dub.pipeline.ingest import save_source_info
+
+
+def _job(tmp_path, title=None):
+    wd = tmp_path / "job"
+    wd.mkdir()
+    (wd / "segments.vi.json").write_text(json.dumps([{"vi": "Ông chủ, bán thế nào?"}]), encoding="utf-8")
+    (wd / "state.json").write_text(json.dumps({"name": "v.douyin.com/abc"}), encoding="utf-8")
+    if title is not None:
+        save_source_info(wd, title, "tác giả")
+    return wd
+
+
+def test_clean_source_title():
+    assert package.clean_source_title("别墅被暴风雪困住，凶手竟是厨师？ #悬疑 #推理 @某某") == "别墅被暴风雪困住，凶手竟是厨师？"
+    assert package.clean_source_title("  #话题 ") == ""
+
+
+def test_title_from_source_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(package, "llm", lambda prompt, kind="": fake_llm.answer(prompt))
+    wd = _job(tmp_path, "别墅被暴风雪困住，凶手竟是厨师？ #悬疑 #推理")
+    package.step_package(wd)
+    pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
+    assert pkg["title"] == "VI:别墅被暴风雪困住，凶手竟是厨师？"         # dịch đúng tiêu đề gốc, đã bỏ hashtag
+    assert pkg["titles"][0] == pkg["title"] and "Tiêu đề thử 1" in pkg["titles"]   # tiêu đề AI viết vẫn để chọn
+
+
+def test_title_ai_when_no_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(package, "llm", lambda prompt, kind="": fake_llm.answer(prompt))
+    wd = _job(tmp_path)                                                   # video tải lên từ máy: không có tiêu đề gốc
+    package.step_package(wd)
+    assert json.loads((wd / "package.json").read_text(encoding="utf-8"))["title"] == "Tiêu đề thử 1"
+
+
+def test_publish_named_by_approval_time(tmp_path):
+    """Duyệt: thư mục + file video trong thư mục đăng tên Video_<ngày-tháng-năm>_<giờ-phút-giây>;
+    lưu lại lần sau dùng lại đúng tên đó (không đẻ thêm thư mục)."""
+    import re
+    from douyin_dub import publish
+    d = tmp_path / "jobs" / "j1"
+    d.mkdir(parents=True)
+    (d / "output.mp4").write_bytes(b"video")
+    (d / "state.json").write_text(json.dumps({"name": "x", "review": "approved"}), encoding="utf-8")
+    drive = tmp_path / "Drive"
+    drive.mkdir()
+    env = {"PUBLISH_DIR": str(drive)}
+    publish.publish(d, env)
+    dirs = [p.name for p in drive.iterdir()]
+    assert len(dirs) == 1 and re.fullmatch(r"Video_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}-\d{2}", dirs[0])
+    assert (drive / dirs[0] / f"{dirs[0]}.mp4").read_bytes() == b"video"
+    publish.publish(d, env)
+    assert [p.name for p in drive.iterdir()] == dirs
