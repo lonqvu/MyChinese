@@ -57,3 +57,25 @@ def test_publish_named_by_approval_time(tmp_path):
     assert [p.name for p in drive.iterdir()] == dirs
     st = json.loads((d / "state.json").read_text(encoding="utf-8"))          # nhớ chỗ đã lưu (hiện trong danh sách / Telegram)
     assert st["publish_dir"] == str(drive / dirs[0]) and st["publish_video"] == str(drive / dirs[0] / f"{dirs[0]}.mp4")
+
+
+def test_old_project_gets_source_title_on_rerun(tmp_path, monkeypatch):
+    """Dự án tải từ link trước khi app lưu tiêu đề gốc: chạy lại → lấy tiêu đề từ link (không tải lại video),
+    đổi tiêu đề AI cũ sang bản dịch tiêu đề gốc. Tiêu đề đã sửa tay thì giữ nguyên."""
+    from douyin_dub.pipeline import ingest
+    from douyin_dub.sources import douyin
+    monkeypatch.setattr(package, "llm", lambda prompt, kind="": fake_llm.answer(prompt))
+    monkeypatch.setattr(douyin, "douyin_info", lambda url, cookies=None: {"title": "别墅被困 #悬疑 @某人", "author": "x"})
+    wd = _job(tmp_path)
+    (wd / "state.json").write_text(json.dumps({"name": "v.douyin.com/abc", "source": "https://v.douyin.com/abc/"}), encoding="utf-8")
+    (wd / "input.mp4").write_bytes(b"video")
+    (wd / "package.json").write_text(json.dumps({"title": "AI cũ", "titles": ["AI cũ", "AI 2"]}), encoding="utf-8")
+    ingest.step_ingest(str(wd / "input.mp4"), wd, None, force=True)       # Chạy lại: giữ video, lấy tiêu đề gốc
+    assert (wd / "input.mp4").read_bytes() == b"video"
+    package.step_package(wd)
+    pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
+    assert pkg["title"] == "VI:别墅被困" and "AI 2" in pkg["titles"]
+
+    (wd / "package.json").write_text(json.dumps({"title": "Tôi tự sửa", "titles": ["AI cũ"]}), encoding="utf-8")
+    package.step_package(wd)
+    assert json.loads((wd / "package.json").read_text(encoding="utf-8"))["title"] == "Tôi tự sửa"

@@ -220,6 +220,14 @@ def download(url: str, out: Path, s: requests.Session, on_progress=None) -> None
         tmp.unlink(missing_ok=True)
 
 
+def douyin_info(url: str, cookies: Path | str | None = None) -> dict:
+    """Chỉ lấy thông tin (tiêu đề, tác giả), không tải video — cho dự án đã tải từ trước khi app biết lưu tiêu đề gốc."""
+    s = session(cookies)
+    vid = video_id(find_url(url), s)
+    item = item_info(vid, s)
+    return {"id": vid, "title": item.get("desc", ""), "author": (item.get("author") or {}).get("nickname", "")}
+
+
 def douyin(url: str, out: Path, cookies: Path | str | None = None, on_progress=None, log=print) -> dict:
     """Tải video Douyin về `out`. Trả thông tin ngắn (id, tiêu đề, tác giả). Lỗi → FetchError (câu tiếng Việt)."""
     s = session(cookies)

@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from douyin_dub.pipeline.util import done, duration, progress, sh, write_json
+from douyin_dub.pipeline.util import done, duration, progress, read_json, sh, write_json
 
 
 def save_source_info(wd: Path, title: str, author: str = "") -> None:
@@ -20,9 +20,48 @@ def _valid_video(p: Path) -> bool:
         return False
 
 
+def fill_source_info(wd: Path, cookies_browser: str | None = None, cookies_file: str | None = None) -> None:
+    """Dự án tải từ link trước khi app biết lưu tiêu đề gốc (chưa có source_info.json) → chỉ lấy lại tiêu đề
+    từ link gốc (không tải lại video). Lỗi → bỏ qua (AI tự viết tiêu đề như cũ)."""
+    if (wd / "source_info.json").exists():
+        return
+    st = read_json(wd / "state.json") if (wd / "state.json").exists() else {}
+    url = str(st.get("source", ""))
+    if not re.match(r"https?://", url):
+        return
+    from douyin_dub.sources import douyin
+    url = douyin.find_url(url)
+    try:
+        if douyin.is_douyin(url):
+            try:
+                info = douyin.douyin_info(url, cookies_file)
+                if info.get("title"):
+                    save_source_info(wd, info["title"], info.get("author", ""))
+                    print(f"  tiêu đề gốc: {info['title'][:80]}")
+                    return
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! chưa lấy được tiêu đề gốc trực tiếp ({type(e).__name__}) → thử yt-dlp")
+        cmd = ["yt-dlp", "--dump-json", "--skip-download", "--no-playlist", url]
+        if cookies_browser:
+            cmd[1:1] = ["--cookies-from-browser", cookies_browser]
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        if r.returncode == 0 and r.stdout.strip():
+            import json
+            meta = json.loads(r.stdout.strip().splitlines()[0])
+            t = meta.get("title") or meta.get("description") or ""
+            save_source_info(wd, t, meta.get("uploader") or meta.get("channel") or "")
+            if t.strip():
+                print(f"  tiêu đề gốc: {t[:80]}")
+                return
+        print("  ! không lấy được tiêu đề gốc → AI tự viết tiêu đề")
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! không lấy được tiêu đề gốc ({type(e).__name__}) → AI tự viết tiêu đề")
+
+
 def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, cookies_file: str | None = None):
     print("[1] Lấy video")
     if done(wd, "input.mp4", force=force):
+        fill_source_info(wd, cookies_browser, cookies_file)
         return
     from douyin_dub.sources import douyin
     if re.match(r"https?://", src) or re.search(r"https?://\S*douyin\.com", src):
@@ -71,5 +110,6 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
         dst = wd / "input.mp4"
         if dst.exists() and Path(src).resolve() == dst.resolve():   # chạy lại: nguồn chính là input.mp4 → giữ nguyên
             print("  (giữ video đã có: input.mp4)")
+            fill_source_info(wd, cookies_browser, cookies_file)
             return
         shutil.copy(src, dst)
