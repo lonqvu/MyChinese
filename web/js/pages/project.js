@@ -58,6 +58,25 @@ async function viewProject(main, id) {
     const o = j.options || {};
     $("#sub", page).textContent = [j.duration ? fmtTime(j.duration) : "", o.mode === "subs" ? "" : o.voice ? voiceName(o.voice) : (TTS_NAME[o.tts] || ""), MODE_NAME[o.mode] || "Thuyết minh"]
       .filter(Boolean).join(", ");
+    let src = $("#srcLink", page);
+    if (j.source_url && !src) {
+      src = el(`<p class="job-src-line" id="srcLink"></p>`);
+      $("#sub", page).after(src);
+    }
+    if (src) src.innerHTML = j.source_url ? `Link gốc: <a href="${esc(j.source_url)}" target="_blank" rel="noopener">${esc(j.source_url)}</a>`
+      + (j.source_title ? ` <span class="muted">— ${esc(j.source_title)}</span>` : "") : "";
+    let pub = $("#pubLink", page);
+    if (j.publish_dir && !pub) {
+      pub = el(`<p class="job-src-line" id="pubLink"></p>`);
+      ($("#srcLink", page) || $("#sub", page)).after(pub);
+    }
+    if (pub) {
+      pub.innerHTML = j.publish_dir ? `Đã lưu: <code>${esc(j.publish_video || j.publish_dir)}</code>
+        <button class="btn ghost sm" id="openPub">Mở thư mục</button>
+        ${j.publish_web ? `<a class="btn ghost sm" href="${esc(j.publish_web)}" target="_blank" rel="noopener">Mở trên Google Drive</a>` : ""}` : "";
+      const b = $("#openPub", pub);
+      if (b) b.onclick = async () => { try { await api(`/jobs/${id}/open_published`, { method: "POST" }); } catch (e) { toast(e.message, true); } };
+    }
     const running = j.status === "running" || j.status === "queued";
     const a = $("#actions", page);
     a.innerHTML = "";

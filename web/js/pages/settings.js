@@ -137,6 +137,10 @@ async function viewSettings(main) {
           Google Drive (thường là <code>G:\\My Drive\\…</code>). Drive tự tải lên, điện thoại mở app Google Drive là thấy video bản gốc.</p>
         <label class="field">Thư mục<span class="help">Để trống = thư mục <code>publish_queue</code> trong thư mục app.</span>
           <input type="text" name="PUBLISH_DIR" value="${esc(s.PUBLISH_DIR || "")}" placeholder="G:\\My Drive\\Video da duyet"></label>
+        <label class="field">Link Google Drive của thư mục này (không bắt buộc)<span class="help">Mở thư mục trên trang Google Drive,
+          chép link trên thanh địa chỉ (dạng <code>https://drive.google.com/drive/folders/…</code>) dán vào đây → dự án đã duyệt có nút
+          <b>Mở trên Google Drive</b> (cả trên điện thoại qua Telegram). Video nằm trong thư mục con tên <code>Video_ngày_giờ</code>.</span>
+          <input type="text" name="PUBLISH_DIR_URL" value="${esc(s.PUBLISH_DIR_URL || "")}" placeholder="https://drive.google.com/drive/folders/…"></label>
         <div class="form-foot" style="flex-wrap:wrap"><button type="button" class="btn" id="pdFind">Tìm Google Drive trên máy</button>
           <button type="button" class="btn" id="pdTest">Kiểm tra thư mục</button><span class="muted" id="pdOut"></span></div>
         <label class="field">Khung video (ảnh PNG)<span class="help">Khi bấm <b>Duyệt</b>, video được đặt vào chỗ <b>trong suốt</b> của ảnh khung

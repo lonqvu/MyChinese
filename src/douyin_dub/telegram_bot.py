@@ -159,7 +159,14 @@ def parse_steps(words: list[str]) -> list[str] | None:
 def job_card(d: Path) -> tuple[str, list]:
     j = S.job_summary(d)
     st = j["status"]
-    lines = [f"<b>{esc(j['name'])}</b>", STATUS_VI.get(st, st)]
+    lines = [f"<b>{esc(j['name'])}</b>"]
+    if j.get("source_url"):
+        lines.append(f"🔗 {esc(j['source_url'])}")
+    if j.get("publish_dir"):
+        name = Path(j["publish_video"] or j["publish_dir"]).name
+        lines.append(f"📁 Đã lưu: <code>{esc(name)}</code>"
+                     + (f' — <a href="{esc(j["publish_web"])}">mở Google Drive</a>' if j.get("publish_web") else ""))
+    lines.append(STATUS_VI.get(st, st))
     t = j.get("task")
     if t and st == "running":
         pct = int(t.get("percent") or 0)
