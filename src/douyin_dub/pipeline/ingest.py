@@ -68,4 +68,8 @@ def step_ingest(src: str, wd: Path, cookies_browser: str | None, force=False, co
                 pass
             info_json.unlink(missing_ok=True)
     else:
-        shutil.copy(src, wd / "input.mp4")
+        dst = wd / "input.mp4"
+        if dst.exists() and Path(src).resolve() == dst.resolve():   # chạy lại: nguồn chính là input.mp4 → giữ nguyên
+            print("  (giữ video đã có: input.mp4)")
+            return
+        shutil.copy(src, dst)
