@@ -176,6 +176,14 @@ details.more > summary::-webkit-details-marker { display: none; }
 .job-meta { font-size: 13px; color: var(--ink-3); }
 .job-src { display: block; font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .job-src:hover { text-decoration: underline; color: var(--ink-2, var(--ink-3)); }
+.framing-bar { position: relative; margin: 4px 0 6px; padding: 6px 10px; border-radius: 8px; background: #FFF6DB;
+  font-size: 13px; overflow: hidden; }
+.framing-bar span { position: relative; z-index: 1; }
+.framing-bar i { position: absolute; left: 0; top: 0; bottom: 0; background: #FFE08A; transition: width .5s; }
+.framing-ok { margin: 4px 0 6px; font-size: 13px; color: #1B7F3B; }
+.framing-err { margin: 4px 0 6px; font-size: 13px; color: #B42318; }
+.framing-mini { color: #9A6700; cursor: default; }
+.framing-mini.err { color: #B42318; }
 .job-src-line { font-size: 13px; margin: 2px 0 0; overflow-wrap: anywhere; }
 .empty { padding: 36px; text-align: center; color: var(--ink-3); border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); }
 

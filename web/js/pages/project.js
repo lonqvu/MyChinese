@@ -51,6 +51,7 @@ async function viewProject(main, id) {
   }));
 
   const S = { job, segs: [], edits: {}, video: null, view: job.has_output ? "vi" : "orig", follow: true, logLines: [] };
+  onCleanup(() => clearTimeout(S.framingTimer));
 
   // ---------------- đầu trang
   function renderHead() {
@@ -71,11 +72,23 @@ async function viewProject(main, id) {
       ($("#srcLink", page) || $("#sub", page)).after(pub);
     }
     if (pub) {
-      pub.innerHTML = j.publish_dir ? `Đã lưu: <code>${esc(j.publish_video || j.publish_dir)}</code>
+      const fr = j.framing;
+      const PH = { cho: "Chuẩn bị ghép khung…", ghep: "Đang ghép khung", chep: "Đang chép vào thư mục đăng…",
+        cho_drive: "Chờ Google Drive (chưa thấy thư mục đăng) — mở Drive rồi mở lại app" };
+      const frLine = !fr ? "" : fr.busy
+        ? `<div class="framing-bar"><span>⏳ ${PH[fr.phase] || "Đang ghép khung"}${fr.phase === "ghep" ? ` ${fr.pct || 0}%` : ""}
+            ${fr.resumed ? " (lần trước bị ngắt, đang làm lại)" : ""}</span><i style="width:${fr.phase === "chep" ? 100 : fr.pct || 0}%"></i></div>`
+        : fr.ok ? `<div class="framing-ok">✓ Đã ghép khung và lưu xong</div>`
+          : `<div class="framing-err">⚠ Ghép khung lỗi, đã để video không khung: ${esc(fr.error || "")}</div>`;
+      pub.innerHTML = j.publish_dir ? frLine + `Đã lưu: <code>${esc(j.publish_video || j.publish_dir)}</code>
         <button class="btn ghost sm" id="openPub">Mở thư mục</button>
         ${j.publish_web ? `<a class="btn ghost sm" href="${esc(j.publish_web)}" target="_blank" rel="noopener">Mở trên Google Drive</a>` : ""}` : "";
       const b = $("#openPub", pub);
       if (b) b.onclick = async () => { try { await api(`/jobs/${id}/open_published`, { method: "POST" }); } catch (e) { toast(e.message, true); } };
+      clearTimeout(S.framingTimer);
+      if (fr && fr.busy) S.framingTimer = setTimeout(async () => {   // theo dõi tiến trình ghép khung
+        try { S.job = await api(`/jobs/${id}`); renderHead(); } catch (e) { /* thử lại lần sau */ }
+      }, 2000);
     }
     const running = j.status === "running" || j.status === "queued";
     const a = $("#actions", page);
@@ -94,7 +107,7 @@ async function viewProject(main, id) {
           if (!confirm(`Duyệt video này để đăng?\n\nTiêu đề: ${j.package?.title || j.name}`)) return;
           const r = await api(`/jobs/${id}/approve`, { method: "POST" });
           toast(r.where || "Đã duyệt");
-          location.reload();
+          S.job = await api(`/jobs/${id}`); renderHead();
         };
         a.append(ap);
       }
@@ -116,7 +129,8 @@ async function viewProject(main, id) {
         toast("Đang lấy tiêu đề gốc và lưu lại… (có thể mất 1 phút)");
         try {
           const r = await api(`/jobs/${id}/publish`, { method: "POST" });
-          alert(r.where || "Đã lưu");
+          toast(r.where || "Đã lưu");
+          S.job = await api(`/jobs/${id}`); renderHead();
         } catch (e) { toast(e.message, true); }
       };
       $("[data-act=rerender]", more).onclick = async () => {

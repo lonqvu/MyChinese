@@ -22,7 +22,10 @@
 Cài đặt → **Video đã duyệt** → **Khung video (ảnh PNG)**: dán đường dẫn ảnh PNG có **vùng trong suốt** ở chỗ đặt video
 (vd khung 1080×1920 tự thiết kế), bấm **Kiểm tra khung** để xem app đặt video vào đâu, rồi **Lưu cài đặt**. Từ đó mỗi lần
 bấm **Duyệt**, app ghép video vào khung (chạy nền 1-3 phút) rồi mới để video vào thư mục đăng. Thư mục và file video đặt tên theo lúc duyệt, vd `Video_29-12-2026_14-05-33`
-(lưu lại / ghép lại khung thì dùng lại tên cũ). Video khác tỷ lệ
+(lưu lại / ghép lại khung thì dùng lại tên cũ).
+Trang dự án và danh sách hiện tiến trình (`⏳ Đang ghép khung 45%` → `✓ Đã ghép khung và lưu xong`); Telegram nhắn khi
+xong hoặc lỗi. Máy tắt / app tắt giữa chừng: mở lại app là tự ghép lại (video trong Drive chỉ xuất hiện khi đã chép
+xong, không có file dở). Google Drive chưa mở lúc khởi động → hiện "Chờ Google Drive", lần mở app sau làm tiếp. Video khác tỷ lệ
 chỗ trống thì phần dư lấp bằng chính video làm mờ. Để trống = không khung (`FRAME_IMAGE` trong `.env`).
 
 Khung có in sẵn **chữ tiêu đề mẫu** phía trên chỗ đặt video: app tự dò chữ đó, xoá đi rồi viết **tiêu đề của từng video**

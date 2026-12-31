@@ -587,7 +587,35 @@ def frame_filter(hole: dict, vw: int, vh: int, logo: dict | None = None) -> str:
                       f"[p][f]overlay=0:0:format=auto,format=yuv420p[out]", (x, y, w, h), logo)
 
 
-def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict | None = None) -> None:
+def _duration(mp4: Path) -> float:
+    try:
+        return float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                     str(mp4)], capture_output=True, text=True).stdout.strip() or 0)
+    except ValueError:
+        return 0.0
+
+
+def _run_ffmpeg(cmd: list[str], total: float, on_progress=None) -> tuple[int, str]:
+    """Chạy ffmpeg, đọc `-progress pipe:1` để báo phần đã xong (0..1). → (mã thoát, dòng lỗi cuối)."""
+    if not on_progress or total <= 0:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stderr or ""
+    import tempfile
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errf:
+        p = subprocess.Popen(cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE,
+                             stderr=errf, text=True, encoding="utf-8", errors="replace")
+        for line in p.stdout:
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                try:
+                    on_progress(min(int(line.split("=", 1)[1]) / 1e6 / total, 0.99))
+                except (ValueError, ZeroDivisionError):
+                    pass
+        p.wait()
+        errf.seek(0)
+        return p.returncode, errf.read()
+
+
+def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict | None = None, on_progress=None) -> None:
     """Ghép khung: GPU NVIDIA nếu có, không được thì CPU. Ghi ra file tạm rồi đổi tên (không để file dở).
     fit="full" (mặc định): video giữ cỡ, đè lên khung; fit="fit": thu nhỏ video cho vừa ô trong suốt.
     logo (logo_settings): logo bản quyền ở 1 góc video."""
@@ -599,12 +627,13 @@ def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict |
             *(["-i", logo["path"]] if logo else []),
             "-filter_complex", filt, "-map", "[out]", "-map", "0:a?", "-c:a", "copy"]
     err = ""
+    total = _duration(src) if on_progress else 0.0
     for enc in (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "21"], ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]):
-        r = subprocess.run(base + enc + ["-movflags", "+faststart", str(tmp)], capture_output=True, text=True)
-        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+        code, stderr = _run_ffmpeg(base + enc + ["-movflags", "+faststart", str(tmp)], total, on_progress)
+        if code == 0 and tmp.exists() and tmp.stat().st_size > 0:
             tmp.replace(dst)
             return
-        err = (r.stderr or "").strip().splitlines()[-1:] or ["?"]
+        err = (stderr or "").strip().splitlines()[-1:] or ["?"]
         err = err[0]
     tmp.unlink(missing_ok=True)
     raise RuntimeError(f"ffmpeg ghép khung lỗi: {err}")
@@ -628,30 +657,79 @@ def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: 
     from douyin_dub.pipeline.util import video_ok
     work = d if d is not None else src.parent
     local = work / "framed.mp4"
+    marker = work / "framing.json"
     (out / "video.tmp.mp4").unlink(missing_ok=True)         # file tạm kiểu cũ (từng ghi thẳng trong thư mục Drive)
+    last = [0.0]
+
+    def step(phase: str, pct: float) -> None:               # tiến trình cho web / Telegram (ghi ≤ 1 lần / 2 giây)
+        now = time.time()
+        if phase == "ghep" and now - last[0] < 2 and pct < 0.99:
+            return
+        last[0] = now
+        info = _read(marker, {}) or {}
+        if info:
+            info.update(phase=phase, pct=round(pct * 100), updated=now)
+            _write_json(marker, info)
+
+    ok, err = False, ""
     try:
+        step("ghep", 0)
         if d is not None:
             png = title_frame_for(d, png, title, env or {})
-        apply_frame(src, png, local, (env or {}).get("FRAME_FIT") or "full", logo_settings(env or {}))
+        apply_frame(src, png, local, (env or {}).get("FRAME_FIT") or "full", logo_settings(env or {}),
+                    on_progress=lambda f: step("ghep", f))
         if not video_ok(local):
             raise RuntimeError("video ghép khung ra không đọc được")
-        shutil.copy2(local, out / video)
+        step("chep", 1)
+        _copy_atomic(local, out / video)
         (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
         (out / "loi_ghep_khung.txt").unlink(missing_ok=True)
+        ok = True
         print(f"✓ Đã ghép khung: {out / video}", flush=True)
     except Exception as e:  # noqa: BLE001
+        err = str(e)[:300]
         print(f"! Ghép khung lỗi ({out.name}): {e}", flush=True)
         try:
-            shutil.copy2(src, out / video)
+            _copy_atomic(src, out / video)
             (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
             (out / "loi_ghep_khung.txt").write_text(f"Không ghép được khung: {e}\nĐã để video không khung.\n",
                                                     encoding="utf-8")
         except OSError as e2:
+            err += f" — không chép được video vào {out}: {e2}"
             print(f"! Không chép được video vào {out}: {e2}", flush=True)
     finally:
         local.unlink(missing_ok=True)
         (work / "framed.tmp.mp4").unlink(missing_ok=True)
-        (work / "framing.json").unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+    if d is not None:
+        _framing_done(d, out / video, ok, err, env or {})
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    """Chép vào thư mục Drive dưới tên tạm rồi mới đổi tên: máy tắt giữa lúc chép thì không để lại file video
+    dở dang mang tên thật (Drive sẽ tải lên file hỏng). Lần mở app sau dọn file tạm và làm lại."""
+    tmp = dst.with_name(dst.name + ".dang_chep")
+    shutil.copy2(src, tmp)
+    tmp.replace(dst)
+
+
+def _framing_done(d: Path, video: Path, ok: bool, err: str, env: dict) -> None:
+    """Ghi kết quả vào state.json (web hiện ✓ / ⚠) và nhắn Telegram (nếu đã cài)."""
+    st = _read(d / "state.json", {}) or {}
+    st["framing_result"] = {"ok": ok, "error": err, "video": str(video), "at": time.time()}
+    _write_json(d / "state.json", st)
+    token, chat = env.get("TELEGRAM_BOT_TOKEN", ""), env.get("TELEGRAM_CHAT_ID", "")
+    if not (token and chat):
+        return
+    from html import escape
+    from douyin_dub import notify
+    name = escape(st.get("name", d.name)[:80])
+    text = (f"✅ Đã ghép khung và lưu xong: <b>{name}</b>\n📁 <code>{escape(video.name)}</code>" if ok else
+            f"⚠ Ghép khung lỗi: <b>{name}</b>\n{escape(err[:300])}\nĐã để video không khung trong thư mục đăng.")
+    try:
+        notify.send_message(token, chat, text, env.get("TELEGRAM_PROXY") or None)
+    except Exception as e:  # noqa: BLE001
+        print(f"! Không nhắn được Telegram: {e}", flush=True)
 
 
 def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: dict, video: str = "video.mp4") -> bool:
@@ -662,7 +740,10 @@ def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: 
         if t and t.is_alive():
             return False
         _write_json(d / "framing.json", {"out": str(out), "frame": str(frame), "title": title, "video": video,
-                                         "at": time.time()})
+                                         "at": time.time(), "phase": "cho", "pct": 0})
+        st = _read(d / "state.json", {}) or {}
+        if st.pop("framing_result", None) is not None:
+            _write_json(d / "state.json", st)
         t = threading.Thread(target=_framed_copy, args=(src, frame, out, d, title, env, video), daemon=True)
         _FRAMING[key] = t
         t.start()
@@ -676,20 +757,28 @@ def resume_framing(jobs: Path, env: dict) -> int:
         d = f.parent
         info = _read(f, {}) or {}
         out, frame = Path(info.get("out") or ""), Path(info.get("frame") or "")
-        if not info.get("out") or not out.is_dir() or not (d / "output.mp4").exists():
+        if not info.get("out") or not (d / "output.mp4").exists():
             f.unlink(missing_ok=True)
+            continue
+        if not out.is_dir():                      # Drive chưa mở / chưa đăng nhập → giữ dấu, lần mở app sau làm tiếp
+            info.update(phase="cho_drive", updated=time.time())
+            _write_json(f, info)
+            print(f"⏸ Chưa thấy thư mục đăng {out} (Google Drive chưa mở?) → để lần sau ghép tiếp: {d.name}", flush=True)
             continue
         if not frame.is_file():
             frame = frame_path(env)
-        for p in (d / "framed.mp4", d / "framed.tmp.mp4", out / "video.tmp.mp4"):
-            p.unlink(missing_ok=True)
         video = info.get("video") or "video.mp4"
+        for p in (d / "framed.mp4", d / "framed.tmp.mp4", out / "video.tmp.mp4", out / (video + ".dang_chep")):
+            p.unlink(missing_ok=True)
         if frame is None:                         # ảnh khung không còn → để video không khung
-            shutil.copy2(d / "output.mp4", out / video)
+            _copy_atomic(d / "output.mp4", out / video)
             (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
             f.unlink(missing_ok=True)
             continue
         print(f"↻ Ghép khung bị ngắt lần trước → ghép lại: {d.name}", flush=True)
+        st = _read(d / "state.json", {}) or {}
+        st["framing_resumed"] = time.time()
+        _write_json(d / "state.json", st)
         if _start_framing(d, d / "output.mp4", frame, out, info.get("title") or "", env, video):
             n += 1
     return n
@@ -744,7 +833,7 @@ def publish(d: Path, env: dict) -> str:
     if (env.get("FRAME_IMAGE") or "").strip() and not frame:
         note = (note + " " if note else "") + "Không thấy ảnh khung (FRAME_IMAGE) → để video không khung."
     put = (lambda o: (o / "dang_ghep_khung.txt").write_text(f"Đang ghép khung, xong sẽ có {video}\n", encoding="utf-8")) \
-        if frame else (lambda o: shutil.copy2(d / "output.mp4", o / video))
+        if frame else (lambda o: _copy_atomic(d / "output.mp4", o / video))
     try:
         out.mkdir(parents=True, exist_ok=True)
         put(out)
