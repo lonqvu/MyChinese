@@ -335,3 +335,34 @@ def test_logo_in_video_corner(media, tmp_path):
         else:
             assert abs(gx.min() - (rx.min() + 22)) <= 3 and abs(gy.max() - (ry.max() - 22)) <= 3
     assert publish.logo_settings({"LOGO_IMAGE": str(tmp_path / "khong_co.png")}) is None
+    dflt = publish.logo_settings({})                                       # trống = logo mèo có sẵn trong app
+    assert dflt and Path(dflt["path"]).name == "logo.png" and Path(dflt["path"]).is_file() and dflt["size"] == 0.10
+    assert publish.logo_settings({"LOGO_IMAGE": "0"}) is None             # 0 = tắt
+
+
+def test_resume_kills_orphan_ffmpeg_and_skips_other_app(media, tmp_path, monkeypatch):
+    """Mở app lại: ffmpeg của lần trước còn chạy (giữ khoá file) → dừng nó rồi ghép lại;
+    1 cửa sổ app khác còn đang ghép → không đụng vào; 1 dự án lỗi không chặn dự án khác."""
+    import shutil
+    import subprocess
+    import sys
+    from douyin_dub import publish
+    jobs = tmp_path / "jobs"
+    out = tmp_path / "Drive"
+    out.mkdir()
+    started = []
+    monkeypatch.setattr(publish, "_start_framing", lambda d, *a, **k: started.append(d.name) or True)
+    # dự án 1: ffmpeg mồ côi (giả bằng 1 tiến trình ngủ), app cũ đã tắt
+    orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    killed = []
+    monkeypatch.setattr(publish, "_proc_name", lambda pid: {orphan.pid: "ffmpeg", 4242: "python"}.get(int(pid), ""))
+    monkeypatch.setattr(publish, "_kill", lambda pid: killed.append(pid) or orphan.kill())
+    for name, info in [("a", {"ffmpeg_pid": orphan.pid, "app_pid": 1}), ("b", {"app_pid": 4242}), ("c", {"out": 5})]:   # c: thư mục đăng hỏng
+        d = jobs / name
+        d.mkdir(parents=True)
+        shutil.copy(media["shop"], d / "output.mp4")
+        (d / "framing.json").write_text(json.dumps({"out": str(out), "frame": str(media["frame"]), "title": "T", **info}))
+    assert publish.resume_framing(jobs, {}) == 1
+    assert started == ["a"] and killed == [orphan.pid]                    # b: app khác đang ghép; c: không ghép, không chặn a
+    assert (jobs / "b" / "framing.json").exists()
+    orphan.wait(10)

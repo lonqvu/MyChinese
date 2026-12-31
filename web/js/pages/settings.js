@@ -151,9 +151,9 @@ async function viewSettings(main) {
         <label class="field">Cỡ video trong khung<select name="FRAME_FIT">
             <option value="full" ${(s.FRAME_FIT || "full") !== "fit" ? "selected" : ""}>Giữ cỡ gốc, video đè lên khung</option>
             <option value="fit" ${s.FRAME_FIT === "fit" ? "selected" : ""}>Thu nhỏ cho vừa ô trong khung</option></select></label>
-        <label class="field">Logo bản quyền (ảnh PNG nền trong suốt)<span class="help">Gắn vào 1 góc <b>video</b> cùng lúc ghép khung
-          (cần có ảnh khung ở trên). Để trống = không logo.</span>
-          <input type="text" name="LOGO_IMAGE" value="${esc(s.LOGO_IMAGE || "")}" placeholder="D:\\MyChinese\\logo.png"></label>
+        <label class="field">Logo bản quyền<span class="help">Gắn vào 1 góc <b>video</b> cùng lúc ghép khung (cần có ảnh khung ở trên).
+          Để trống = <b>logo mèo "Trung Của Film" có sẵn</b>. Gõ <code>0</code> = không gắn logo. Muốn logo khác: dán đường dẫn ảnh PNG nền trong suốt.</span>
+          <input type="text" name="LOGO_IMAGE" value="${esc(s.LOGO_IMAGE || "")}" placeholder="Trống = logo mèo có sẵn · 0 = tắt"></label>
         <label class="field">Góc đặt logo<select name="LOGO_POS">
             ${[["tr", "Trên phải"], ["tl", "Trên trái"], ["br", "Dưới phải (dễ đè phụ đề)"], ["bl", "Dưới trái (dễ đè phụ đề)"]]
               .map(([v, t]) => `<option value="${v}" ${(s.LOGO_POS || "tr") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>

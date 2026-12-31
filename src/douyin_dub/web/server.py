@@ -37,7 +37,22 @@ async def no_stale_ui(request, call_next):
 for group in (jobs, voices, system, settings, publishing, watch):
     app.include_router(group.router)
 app.on_event("startup")(system.start_background_checks)   # kiểm tra AI / GPU, theo dõi kênh: chạy nền khi mở app
-app.on_event("startup")(publishing.resume_framing)        # ghép khung bị ngắt lần trước (tắt app giữa chừng) → làm lại
+app.on_event("startup")(publishing.resume_framing)
+
+
+@app.on_event("startup")
+async def _quiet_connection_reset() -> None:
+    """Windows: trình duyệt đóng kết nối (tắt tab, tải lại trang) làm asyncio in cả đoạn lỗi
+    "ConnectionResetError: [WinError 10054]" — vô hại, chỉ làm rối cửa sổ app → bỏ qua đúng lỗi đó."""
+    import asyncio
+    loop = asyncio.get_running_loop()
+    prev = loop.get_exception_handler()
+
+    def handler(lp, ctx):
+        if isinstance(ctx.get("exception"), (ConnectionResetError, ConnectionAbortedError)):
+            return
+        (prev or (lambda l, c: l.default_exception_handler(c)))(lp, ctx)
+    loop.set_exception_handler(handler)        # ghép khung bị ngắt lần trước (tắt app giữa chừng) → làm lại
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")      # giao diện: sau API để không che đường dẫn /api
 
 
