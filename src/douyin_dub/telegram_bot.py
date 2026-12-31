@@ -162,6 +162,12 @@ def job_card(d: Path) -> tuple[str, list]:
     lines = [f"<b>{esc(j['name'])}</b>"]
     if j.get("source_url"):
         lines.append(f"🔗 {esc(j['source_url'])}")
+    fr = j.get("framing")
+    if fr and fr.get("busy"):
+        lines.append("⏳ " + {"cho_drive": "Chờ Google Drive (chưa thấy thư mục đăng)",
+                             "chep": "Đang chép vào thư mục đăng"}.get(fr.get("phase"), f"Đang ghép khung {fr.get('pct') or 0}%"))
+    elif fr and fr.get("ok") is False:
+        lines.append(f"⚠ Ghép khung lỗi: {esc((fr.get('error') or '')[:150])}")
     if j.get("publish_dir"):
         name = Path(j["publish_video"] or j["publish_dir"]).name
         lines.append(f"📁 Đã lưu: <code>{esc(name)}</code>"

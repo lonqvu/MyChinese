@@ -410,6 +410,17 @@ def active_task(job_id: str) -> Task | None:
     return None
 
 
+def _framing_state(d: Path, st: dict) -> dict | None:
+    """Đang ghép khung (framing.json) → {phase, pct, resumed}; xong → kết quả lần cuối; chưa từng → None."""
+    f = d / "framing.json"
+    if f.exists():
+        info = read_json(f, {}) or {}
+        return {"busy": True, "phase": info.get("phase", "cho"), "pct": info.get("pct", 0),
+                "resumed": bool(st.get("framing_resumed") and st["framing_resumed"] >= info.get("at", 0) - 5)}
+    r = st.get("framing_result")
+    return {"busy": False, **r} if r else None
+
+
 def job_summary(d: Path) -> dict:
     st = read_json(d / "state.json", {})
     t = active_task(d.name)
@@ -430,6 +441,7 @@ def job_summary(d: Path) -> dict:
         "edited": st.get("edited", 0),
         "source_url": st.get("source", "") if str(st.get("source", "")).startswith(("http://", "https://")) else "",
         "source_title": (read_json(d / "source_info.json") or {}).get("title", ""),
+        "framing": _framing_state(d, st),
         "publish_dir": st.get("publish_dir", ""), "publish_video": st.get("publish_video", ""),
         "publish_web": (env_values().get("PUBLISH_DIR_URL") or "").strip() if st.get("publish_dir") else "",
         "review": st.get("review"), "package": read_json(d / "package.json"),

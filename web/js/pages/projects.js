@@ -104,6 +104,8 @@ async function viewProjects(main) {
         ${j.has_thumb ? `<img class="thumb" src="/api/jobs/${j.id}/file/thumb.jpg" alt="">` : `<span class="thumb"></span>`}
         <span class="job-title"><span class="job-name">${esc(j.name)}</span>
           <span class="job-meta">${[j.duration ? fmtTime(j.duration) : "", j.lines ? `${j.lines} câu` : "", j.speakers > 1 ? `${j.speakers} người nói` : ""].filter(Boolean).join(", ") || "&nbsp;"}</span>
+          ${j.framing && j.framing.busy ? `<span class="job-src framing-mini">⏳ ${j.framing.phase === "cho_drive" ? "Chờ Google Drive" : j.framing.phase === "chep" ? "Đang chép vào thư mục đăng" : `Đang ghép khung ${j.framing.pct || 0}%`}</span>`
+            : j.framing && j.framing.ok === false ? `<span class="job-src framing-mini err">⚠ Ghép khung lỗi</span>` : ""}
           ${j.publish_dir ? `<span class="job-src job-pub" role="link" tabindex="0" data-job="${esc(j.id)}" title="${esc(j.publish_dir)} — bấm để mở thư mục">📁 Đã lưu: ${esc(j.publish_dir.split(/[\\/]/).filter(Boolean).pop())}</span>` : ""}
           ${j.source_url ? `<span class="job-src" role="link" tabindex="0" data-href="${esc(j.source_url)}" title="Mở video gốc">🔗 ${esc(j.source_url.replace(/^https?:\/\/(www\.)?/, ""))}</span>` : ""}</span>
         <span class="job-status">${(STATUS_BADGE[j.status] || STATUS_BADGE.idle)(j)}
@@ -124,7 +126,7 @@ async function viewProjects(main) {
       s.onclick = go;
       s.onkeydown = (e) => { if (e.key === "Enter") go(e); };
     });
-    return jobs.some((j) => j.status === "running" || j.status === "queued");
+    return jobs.some((j) => j.status === "running" || j.status === "queued" || (j.framing && j.framing.busy));
   }
   const busy = await renderJobs();
   const timer = setInterval(async () => { if (await renderJobs() === false) {} }, busy ? 2500 : 8000);

@@ -58,10 +58,14 @@ def test_framing_outside_drive_once_and_resume(media, tmp_path, monkeypatch):
     seen, gate = [], threading.Event()
     real = publish.apply_frame
 
-    def spy(src, png, dst, *a):
+    pcts = []
+
+    def spy(src, png, dst, *a, **k):
         seen.append(dst)
         gate.wait(30)
-        real(src, png, dst, *a)
+        prog = k.get("on_progress")
+        k["on_progress"] = (lambda f: (pcts.append(f), prog(f))) if prog else None
+        real(src, png, dst, *a, **k)
     monkeypatch.setattr(publish, "apply_frame", spy)
     monkeypatch.setattr(publish, "title_frame_for", lambda d_, png, title, env: png)
     (out / "video.tmp.mp4").write_bytes(b"do dang")                    # file tạm kiểu cũ còn sót trong Drive
@@ -74,13 +78,23 @@ def test_framing_outside_drive_once_and_resume(media, tmp_path, monkeypatch):
     assert seen and seen[0].parent == d                                  # ghép trong thư mục dự án, không trong Drive
     assert video_ok(out / "video.mp4") and Image.open(media["frame"]).size == (1080, 1920)
     assert not (out / "video.tmp.mp4").exists() and not (d / "framing.json").exists() and not (d / "framed.mp4").exists()
+    assert pcts and max(pcts) > 0.5                                       # có báo % ghép khung
+    assert json.loads((d / "state.json").read_text(encoding="utf-8"))["framing_result"]["ok"] is True
     # tắt app giữa chừng: còn framing.json + file dở → mở app ghép lại
     (out / "video.mp4").unlink()
     (out / "video.tmp.mp4").write_bytes(b"do dang")
+    (out / "video.mp4.dang_chep").write_bytes(b"chep do")                # máy tắt giữa lúc chép vào Drive
+    (d / "framing.json").write_text(json.dumps({"out": str(out), "frame": str(media["frame"]), "title": "T"}))
+    # Drive chưa mở lúc khởi động → giữ dấu, không ghép, không xoá
+    gone = tmp_path / "Drive_chua_mo" / "j1"
+    (d / "framing.json").write_text(json.dumps({"out": str(gone), "frame": str(media["frame"]), "title": "T"}))
+    assert publish.resume_framing(tmp_path / "jobs", {}) == 0
+    assert json.loads((d / "framing.json").read_text())["phase"] == "cho_drive"
     (d / "framing.json").write_text(json.dumps({"out": str(out), "frame": str(media["frame"]), "title": "T"}))
     assert publish.resume_framing(tmp_path / "jobs", {}) == 1
     publish._FRAMING[str(d.resolve())].join(120)
     assert video_ok(out / "video.mp4") and not (out / "video.tmp.mp4").exists() and not (d / "framing.json").exists()
+    assert not (out / "video.mp4.dang_chep").exists()
 
 
 def test_frame_full_size_video_over_frame(media, tmp_path):
