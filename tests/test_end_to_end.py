@@ -287,3 +287,37 @@ def test_dub_with_piper(app_root, app_env, media):
     manifest = json.loads((job / "tts" / "manifest.json").read_text())
     assert len(manifest) == len(SHOP_SUBS)
     assert (job / "output.mp4").stat().st_size > 10_000
+
+
+def test_logo_in_video_corner(media, tmp_path):
+    """LOGO_IMAGE: logo nằm ở góc video (mặc định trên phải, cách mép 3%), cỡ theo % bề ngang video."""
+    import subprocess
+    import numpy as np
+    from douyin_dub import publish
+    src = tmp_path / "ngang.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=854x480:d=1",
+                    "-pix_fmt", "yuv420p", str(src)], check=True)
+    logo_png = tmp_path / "logo.png"
+    Image.new("RGBA", (200, 100), (0, 255, 0, 255)).save(logo_png)
+    env = {"LOGO_IMAGE": str(logo_png), "LOGO_SIZE": "20"}
+    for pos in ("tr", "bl"):
+        logo = publish.logo_settings(dict(env, LOGO_POS=pos))
+        out = tmp_path / f"{pos}.mp4"
+        publish.apply_frame(src, media["frame"], out, "full", logo)
+        png = tmp_path / f"{pos}.png"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(out), "-frames:v", "1", str(png)], check=True)
+        a = np.array(Image.open(png).convert("RGB")).astype(int)
+        red = (a[:, :, 0] > 180) & (a[:, :, 1] < 80) & (a[:, :, 2] < 80)
+        green = (a[:, :, 1] > 180) & (a[:, :, 0] < 80) & (a[:, :, 2] < 80)
+        hole = publish.frame_hole(media["frame"])        # video đầy bề ngang, giữa chỗ ô video (như frame_filter_full)
+        sh = round(480 * 1080 / 854 / 2) * 2
+        top = min(max(round(hole["y"] + hole["h"] / 2 - sh / 2), 0), 1920 - sh)
+        ry, rx = np.array([top, top + sh - 1]), np.array([0, 1079])
+        assert red[top + 5, 5] and red[top + sh - 5, 5]
+        gy, gx = np.where(green)
+        assert abs((gx.max() - gx.min() + 1) - 216) <= 4                  # 20% của 1080
+        if pos == "tr":
+            assert abs(gx.max() - (rx.max() - 32)) <= 3 and abs(gy.min() - (ry.min() + 32)) <= 3
+        else:
+            assert abs(gx.min() - (rx.min() + 32)) <= 3 and abs(gy.max() - (ry.max() - 32)) <= 3
+    assert publish.logo_settings({"LOGO_IMAGE": str(tmp_path / "khong_co.png")}) is None
