@@ -529,25 +529,25 @@ def _probe_size(mp4: Path) -> tuple[int, int]:
 
 def logo_settings(env: dict) -> dict | None:
     """LOGO_IMAGE (PNG nền trong suốt) → logo đánh dấu bản quyền ở 1 góc video khi ghép khung.
-    LOGO_POS: tr (trên phải, mặc định) | tl | br | bl; LOGO_SIZE: % bề ngang video (mặc định 18)."""
+    LOGO_POS: tr (trên phải, mặc định) | tl | br | bl; LOGO_SIZE: % bề ngang video (mặc định 10: nhỏ, ít che hình)."""
     p = (env.get("LOGO_IMAGE") or "").strip().strip('"').strip("'")
     if not p or not Path(p).expanduser().is_file():
         return None
     pos = (env.get("LOGO_POS") or "tr").strip().lower()
     try:
-        size = min(max(float(env.get("LOGO_SIZE") or 18), 5), 50) / 100
+        size = min(max(float(env.get("LOGO_SIZE") or 10), 5), 50) / 100
     except ValueError:
-        size = 0.18
+        size = 0.10
     return {"path": str(Path(p).expanduser()), "pos": pos if pos in ("tl", "tr", "bl", "br") else "tr", "size": size}
 
 
 def _with_logo(filt: str, rect: tuple[int, int, int, int], logo: dict | None) -> str:
-    """Thêm logo (đầu vào số 2) vào góc khung hình video `rect` = (x, y, rộng, cao), cách mép 3% bề ngang."""
+    """Thêm logo (đầu vào số 2) vào góc khung hình video `rect` = (x, y, rộng, cao), cách mép 2% bề ngang."""
     if not logo:
         return filt
     X, Y, w, h = rect
     lw = max(round(w * logo["size"] / 2) * 2, 16)
-    m = max(round(w * 0.03), 8)
+    m = max(round(w * 0.02), 6)
     ox = f"{X + m}" if logo["pos"][1] == "l" else f"{X + w - m}-w"
     oy = f"{Y + m}" if logo["pos"][0] == "t" else f"{Y + h - m}-h"
     assert filt.endswith(",format=yuv420p[out]")

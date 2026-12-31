@@ -157,8 +157,8 @@ async function viewSettings(main) {
         <label class="field">Góc đặt logo<select name="LOGO_POS">
             ${[["tr", "Trên phải"], ["tl", "Trên trái"], ["br", "Dưới phải (dễ đè phụ đề)"], ["bl", "Dưới trái (dễ đè phụ đề)"]]
               .map(([v, t]) => `<option value="${v}" ${(s.LOGO_POS || "tr") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
-        <label class="field">Cỡ logo<span class="help">% bề ngang video.</span><select name="LOGO_SIZE">
-            ${["12", "15", "18", "22", "26"].map((v) => `<option value="${v}" ${(s.LOGO_SIZE || "18") === v ? "selected" : ""}>${v}%</option>`).join("")}</select></label>
+        <label class="field">Cỡ logo<span class="help">% bề ngang video. Nhỏ (7–10%) thì ít che hình.</span><select name="LOGO_SIZE">
+            ${["7", "8", "10", "12", "15", "18"].map((v) => `<option value="${v}" ${(s.LOGO_SIZE || "10") === v ? "selected" : ""}>${v}%</option>`).join("")}</select></label>
         <label class="field">Tiêu đề in trên khung<span class="help">Khung có sẵn chữ tiêu đề mẫu phía trên video → app xoá chữ đó và
           viết <b>tiêu đề của từng video</b> (dịch sát tiêu đề trên link Douyin gốc) vào đúng chỗ (giữ màu từng dòng, tự co chữ).</span>
           <select name="FRAME_TITLE">

@@ -290,7 +290,7 @@ def test_dub_with_piper(app_root, app_env, media):
 
 
 def test_logo_in_video_corner(media, tmp_path):
-    """LOGO_IMAGE: logo nằm ở góc video (mặc định trên phải, cách mép 3%), cỡ theo % bề ngang video."""
+    """LOGO_IMAGE: logo nằm ở góc video (mặc định trên phải, cách mép 2%), cỡ theo % bề ngang video."""
     import subprocess
     import numpy as np
     from douyin_dub import publish
@@ -317,7 +317,7 @@ def test_logo_in_video_corner(media, tmp_path):
         gy, gx = np.where(green)
         assert abs((gx.max() - gx.min() + 1) - 216) <= 4                  # 20% của 1080
         if pos == "tr":
-            assert abs(gx.max() - (rx.max() - 32)) <= 3 and abs(gy.min() - (ry.min() + 32)) <= 3
+            assert abs(gx.max() - (rx.max() - 22)) <= 3 and abs(gy.min() - (ry.min() + 22)) <= 3
         else:
-            assert abs(gx.min() - (rx.min() + 32)) <= 3 and abs(gy.max() - (ry.max() - 32)) <= 3
+            assert abs(gx.min() - (rx.min() + 22)) <= 3 and abs(gy.max() - (ry.max() - 22)) <= 3
     assert publish.logo_settings({"LOGO_IMAGE": str(tmp_path / "khong_co.png")}) is None
