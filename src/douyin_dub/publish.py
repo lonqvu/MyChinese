@@ -527,7 +527,35 @@ def _probe_size(mp4: Path) -> tuple[int, int]:
     return w, h
 
 
-def frame_filter_full(hole: dict, vw: int, vh: int) -> str:
+def logo_settings(env: dict) -> dict | None:
+    """LOGO_IMAGE (PNG nền trong suốt) → logo đánh dấu bản quyền ở 1 góc video khi ghép khung.
+    LOGO_POS: tr (trên phải, mặc định) | tl | br | bl; LOGO_SIZE: % bề ngang video (mặc định 10: nhỏ, ít che hình)."""
+    p = (env.get("LOGO_IMAGE") or "").strip().strip('"').strip("'")
+    if not p or not Path(p).expanduser().is_file():
+        return None
+    pos = (env.get("LOGO_POS") or "tr").strip().lower()
+    try:
+        size = min(max(float(env.get("LOGO_SIZE") or 10), 5), 50) / 100
+    except ValueError:
+        size = 0.10
+    return {"path": str(Path(p).expanduser()), "pos": pos if pos in ("tl", "tr", "bl", "br") else "tr", "size": size}
+
+
+def _with_logo(filt: str, rect: tuple[int, int, int, int], logo: dict | None) -> str:
+    """Thêm logo (đầu vào số 2) vào góc khung hình video `rect` = (x, y, rộng, cao), cách mép 2% bề ngang."""
+    if not logo:
+        return filt
+    X, Y, w, h = rect
+    lw = max(round(w * logo["size"] / 2) * 2, 16)
+    m = max(round(w * 0.02), 6)
+    ox = f"{X + m}" if logo["pos"][1] == "l" else f"{X + w - m}-w"
+    oy = f"{Y + m}" if logo["pos"][0] == "t" else f"{Y + h - m}-h"
+    assert filt.endswith(",format=yuv420p[out]")
+    return (filt[:-len(",format=yuv420p[out]")] + f"[nl];[2:v]scale={lw}:-1,format=rgba[lg];"
+            f"[nl][lg]overlay={ox}:{oy}:format=auto,format=yuv420p[out]")
+
+
+def frame_filter_full(hole: dict, vw: int, vh: int, logo: dict | None = None) -> str:
     """Video giữ cỡ như bản xuất (đầy bề ngang khung; cao quá khung thì đầy chiều cao), đặt giữa chỗ ô video và
     nằm TRÊN khung: phần khung bị video che thì không thấy. Phần ô video còn hở (vd video ngang) lấp bằng video
     làm mờ như cũ."""
@@ -537,13 +565,14 @@ def frame_filter_full(hole: dict, vw: int, vh: int) -> str:
         sw, sh = round(vw * H / vh / 2) * 2, H
     X = (W - sw) // 2
     Y = min(max(round(y + h / 2 - sh / 2), 0), H - sh)
-    return (f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
-            f"gblur=sigma=28,eq=brightness=-0.12,setsar=1[bg];[bg]pad={W}:{H}:{x}:{y}:black[p];"
-            f"[1:v]scale={W}:{H},format=rgba[f];[p][f]overlay=0:0:format=auto[pf];"
-            f"[b]scale={sw}:{sh},setsar=1[v];[pf][v]overlay={X}:{Y}:format=auto,format=yuv420p[out]")
+    return _with_logo(f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+                      f"gblur=sigma=28,eq=brightness=-0.12,setsar=1[bg];[bg]pad={W}:{H}:{x}:{y}:black[p];"
+                      f"[1:v]scale={W}:{H},format=rgba[f];[p][f]overlay=0:0:format=auto[pf];"
+                      f"[b]scale={sw}:{sh},setsar=1[v];[pf][v]overlay={X}:{Y}:format=auto,format=yuv420p[out]",
+                      (X, Y, sw, sh), logo)
 
 
-def frame_filter(hole: dict, vw: int, vh: int) -> str:
+def frame_filter(hole: dict, vw: int, vh: int, logo: dict | None = None) -> str:
     """Video vào chỗ trống của khung: cùng tỷ lệ (lệch < ~8%) → phủ kín, cắt chút mép; lệch nhiều (video ngang
     trong khung dọc) → video nguyên khung ở giữa, phần dư lấp bằng chính video làm mờ. Rồi phủ ảnh khung lên trên."""
     W, H, x, y, w, h = (hole[k] for k in ("W", "H", "x", "y", "w", "h"))
@@ -554,18 +583,20 @@ def frame_filter(hole: dict, vw: int, vh: int) -> str:
              f"gblur=sigma=28,eq=brightness=-0.12,setsar=1[bg];"
              f"[b]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fg];"
              f"[bg][fg]overlay=(W-w)/2:(H-h)/2[v]")
-    return (v + f";[v]pad={W}:{H}:{x}:{y}:black[p];[1:v]scale={W}:{H},format=rgba[f];"
-            f"[p][f]overlay=0:0:format=auto,format=yuv420p[out]")
+    return _with_logo(v + f";[v]pad={W}:{H}:{x}:{y}:black[p];[1:v]scale={W}:{H},format=rgba[f];"
+                      f"[p][f]overlay=0:0:format=auto,format=yuv420p[out]", (x, y, w, h), logo)
 
 
-def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full") -> None:
+def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict | None = None) -> None:
     """Ghép khung: GPU NVIDIA nếu có, không được thì CPU. Ghi ra file tạm rồi đổi tên (không để file dở).
-    fit="full" (mặc định): video giữ cỡ, đè lên khung; fit="fit": thu nhỏ video cho vừa ô trong suốt."""
+    fit="full" (mặc định): video giữ cỡ, đè lên khung; fit="fit": thu nhỏ video cho vừa ô trong suốt.
+    logo (logo_settings): logo bản quyền ở 1 góc video."""
     hole = frame_hole(png)
     vw, vh = _probe_size(src)
     tmp = dst.with_name(dst.stem + ".tmp.mp4")
-    filt = frame_filter(hole, vw, vh) if fit == "fit" else frame_filter_full(hole, vw, vh)
+    filt = frame_filter(hole, vw, vh, logo) if fit == "fit" else frame_filter_full(hole, vw, vh, logo)
     base = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-i", str(png),
+            *(["-i", logo["path"]] if logo else []),
             "-filter_complex", filt, "-map", "[out]", "-map", "0:a?", "-c:a", "copy"]
     err = ""
     for enc in (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "21"], ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]):
@@ -601,7 +632,7 @@ def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: 
     try:
         if d is not None:
             png = title_frame_for(d, png, title, env or {})
-        apply_frame(src, png, local, (env or {}).get("FRAME_FIT") or "full")
+        apply_frame(src, png, local, (env or {}).get("FRAME_FIT") or "full", logo_settings(env or {}))
         if not video_ok(local):
             raise RuntimeError("video ghép khung ra không đọc được")
         shutil.copy2(local, out / video)

@@ -151,6 +151,14 @@ async function viewSettings(main) {
         <label class="field">Cỡ video trong khung<select name="FRAME_FIT">
             <option value="full" ${(s.FRAME_FIT || "full") !== "fit" ? "selected" : ""}>Giữ cỡ gốc, video đè lên khung</option>
             <option value="fit" ${s.FRAME_FIT === "fit" ? "selected" : ""}>Thu nhỏ cho vừa ô trong khung</option></select></label>
+        <label class="field">Logo bản quyền (ảnh PNG nền trong suốt)<span class="help">Gắn vào 1 góc <b>video</b> cùng lúc ghép khung
+          (cần có ảnh khung ở trên). Để trống = không logo.</span>
+          <input type="text" name="LOGO_IMAGE" value="${esc(s.LOGO_IMAGE || "")}" placeholder="D:\\MyChinese\\logo.png"></label>
+        <label class="field">Góc đặt logo<select name="LOGO_POS">
+            ${[["tr", "Trên phải"], ["tl", "Trên trái"], ["br", "Dưới phải (dễ đè phụ đề)"], ["bl", "Dưới trái (dễ đè phụ đề)"]]
+              .map(([v, t]) => `<option value="${v}" ${(s.LOGO_POS || "tr") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+        <label class="field">Cỡ logo<span class="help">% bề ngang video. Nhỏ (7–10%) thì ít che hình.</span><select name="LOGO_SIZE">
+            ${["7", "8", "10", "12", "15", "18"].map((v) => `<option value="${v}" ${(s.LOGO_SIZE || "10") === v ? "selected" : ""}>${v}%</option>`).join("")}</select></label>
         <label class="field">Tiêu đề in trên khung<span class="help">Khung có sẵn chữ tiêu đề mẫu phía trên video → app xoá chữ đó và
           viết <b>tiêu đề của từng video</b> (dịch sát tiêu đề trên link Douyin gốc) vào đúng chỗ (giữ màu từng dòng, tự co chữ).</span>
           <select name="FRAME_TITLE">
