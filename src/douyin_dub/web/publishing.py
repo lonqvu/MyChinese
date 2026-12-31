@@ -14,10 +14,14 @@ router = APIRouter()
 
 def resume_framing() -> None:
     """Mở app: ghép khung lần trước bị ngắt (tắt app giữa chừng) → ghép lại, chạy nền."""
-    try:
-        publish.resume_framing(JOBS, env_values())
-    except Exception as e:  # noqa: BLE001
-        print(f"! Không ghép lại được khung còn dở: {e}", flush=True)
+    import threading
+
+    def run():
+        try:
+            publish.resume_framing(JOBS, env_values())
+        except Exception as e:  # noqa: BLE001
+            print(f"! Không ghép lại được khung còn dở: {e}", flush=True)
+    threading.Thread(target=run, daemon=True).start()
 
 
 @router.post("/api/jobs/{job_id}/approve")

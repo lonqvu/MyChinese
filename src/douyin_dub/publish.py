@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -595,8 +596,12 @@ def _duration(mp4: Path) -> float:
         return 0.0
 
 
-def _run_ffmpeg(cmd: list[str], total: float, on_progress=None) -> tuple[int, str]:
-    """Chạy ffmpeg, đọc `-progress pipe:1` để báo phần đã xong (0..1). → (mã thoát, dòng lỗi cuối)."""
+def _run_ffmpeg(cmd: list[str], total: float, on_progress=None, on_start=None) -> tuple[int, str]:
+    """Chạy ffmpeg, đọc `-progress pipe:1` để báo phần đã xong (0..1). → (mã thoát, dòng lỗi cuối).
+    on_start(pid): biết số tiến trình ffmpeg (ghi vào framing.json: app tắt mà ffmpeg còn chạy → lần sau dừng nó)."""
+    if on_start:
+        total = total if total > 0 else 1e9
+        on_progress = on_progress or (lambda f: None)
     if not on_progress or total <= 0:
         r = subprocess.run(cmd, capture_output=True, text=True)
         return r.returncode, r.stderr or ""
@@ -604,6 +609,8 @@ def _run_ffmpeg(cmd: list[str], total: float, on_progress=None) -> tuple[int, st
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errf:
         p = subprocess.Popen(cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE,
                              stderr=errf, text=True, encoding="utf-8", errors="replace")
+        if on_start:
+            on_start(p.pid)
         for line in p.stdout:
             if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                 try:
@@ -615,7 +622,8 @@ def _run_ffmpeg(cmd: list[str], total: float, on_progress=None) -> tuple[int, st
         return p.returncode, errf.read()
 
 
-def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict | None = None, on_progress=None) -> None:
+def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict | None = None, on_progress=None,
+                on_start=None) -> None:
     """Ghép khung: GPU NVIDIA nếu có, không được thì CPU. Ghi ra file tạm rồi đổi tên (không để file dở).
     fit="full" (mặc định): video giữ cỡ, đè lên khung; fit="fit": thu nhỏ video cho vừa ô trong suốt.
     logo (logo_settings): logo bản quyền ở 1 góc video."""
@@ -629,7 +637,7 @@ def apply_frame(src: Path, png: Path, dst: Path, fit: str = "full", logo: dict |
     err = ""
     total = _duration(src) if on_progress else 0.0
     for enc in (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "21"], ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]):
-        code, stderr = _run_ffmpeg(base + enc + ["-movflags", "+faststart", str(tmp)], total, on_progress)
+        code, stderr = _run_ffmpeg(base + enc + ["-movflags", "+faststart", str(tmp)], total, on_progress, on_start)
         if code == 0 and tmp.exists() and tmp.stat().st_size > 0:
             tmp.replace(dst)
             return
@@ -671,13 +679,19 @@ def _framed_copy(src: Path, png: Path, out: Path, d: Path | None = None, title: 
             info.update(phase=phase, pct=round(pct * 100), updated=now)
             _write_json(marker, info)
 
+    def _remember_pid(pid: int) -> None:
+        info = _read(marker, {}) or {}
+        if info:
+            info["ffmpeg_pid"] = pid
+            _write_json(marker, info)
+
     ok, err = False, ""
     try:
         step("ghep", 0)
         if d is not None:
             png = title_frame_for(d, png, title, env or {})
         apply_frame(src, png, local, (env or {}).get("FRAME_FIT") or "full", logo_settings(env or {}),
-                    on_progress=lambda f: step("ghep", f))
+                    on_progress=lambda f: step("ghep", f), on_start=_remember_pid)
         if not video_ok(local):
             raise RuntimeError("video ghép khung ra không đọc được")
         step("chep", 1)
@@ -740,7 +754,7 @@ def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: 
         if t and t.is_alive():
             return False
         _write_json(d / "framing.json", {"out": str(out), "frame": str(frame), "title": title, "video": video,
-                                         "at": time.time(), "phase": "cho", "pct": 0})
+                                         "at": time.time(), "phase": "cho", "pct": 0, "app_pid": os.getpid()})
         st = _read(d / "state.json", {}) or {}
         if st.pop("framing_result", None) is not None:
             _write_json(d / "state.json", st)
@@ -750,38 +764,117 @@ def _start_framing(d: Path, src: Path, frame: Path, out: Path, title: str, env: 
     return True
 
 
-def resume_framing(jobs: Path, env: dict) -> int:
-    """Mở app: dự án còn framing.json = lần ghép khung trước bị ngắt (tắt app / máy tắt) → dọn file tạm, ghép lại."""
-    n = 0
-    for f in sorted(jobs.glob("*/framing.json")):
-        d = f.parent
-        info = _read(f, {}) or {}
-        out, frame = Path(info.get("out") or ""), Path(info.get("frame") or "")
-        if not info.get("out") or not (d / "output.mp4").exists():
-            f.unlink(missing_ok=True)
-            continue
-        if not out.is_dir():                      # Drive chưa mở / chưa đăng nhập → giữ dấu, lần mở app sau làm tiếp
-            info.update(phase="cho_drive", updated=time.time())
-            _write_json(f, info)
-            print(f"⏸ Chưa thấy thư mục đăng {out} (Google Drive chưa mở?) → để lần sau ghép tiếp: {d.name}", flush=True)
-            continue
-        if not frame.is_file():
-            frame = frame_path(env)
-        video = info.get("video") or "video.mp4"
-        for p in (d / "framed.mp4", d / "framed.tmp.mp4", out / "video.tmp.mp4", out / (video + ".dang_chep")):
+def _proc_name(pid) -> str:
+    """Tên chương trình đang chạy với số `pid` ("" = không còn chạy)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if pid <= 0:
+        return ""
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True,
+                                 text=True, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        except Exception:  # noqa: BLE001
+            return ""
+        first = out.strip().splitlines()[:1]
+        return first[0].split(",")[0].strip('"').lower() if first and first[0].startswith('"') else ""
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip().lower()
+    except OSError:
+        try:
+            os.kill(pid, 0)
+            return "?"
+        except OSError:
+            return ""
+
+
+def _kill(pid: int) -> None:
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.kill(pid, 9)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _unlink_retry(p: Path, tries: int = 5) -> bool:
+    """Xoá file; bị khoá (Windows: chương trình khác đang mở) → chờ chút thử lại. → False nếu vẫn không xoá được."""
+    for i in range(tries):
+        try:
             p.unlink(missing_ok=True)
-        if frame is None:                         # ảnh khung không còn → để video không khung
-            _copy_atomic(d / "output.mp4", out / video)
-            (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
-            f.unlink(missing_ok=True)
-            continue
-        print(f"↻ Ghép khung bị ngắt lần trước → ghép lại: {d.name}", flush=True)
-        st = _read(d / "state.json", {}) or {}
-        st["framing_resumed"] = time.time()
-        _write_json(d / "state.json", st)
-        if _start_framing(d, d / "output.mp4", frame, out, info.get("title") or "", env, video):
+            return True
+        except PermissionError:
+            time.sleep(1 + i)
+    return False
+
+
+def resume_framing(jobs: Path, env: dict, retry: int = 0) -> int:
+    """Mở app: dự án còn framing.json = lần ghép khung trước bị ngắt (tắt app / máy tắt) → dọn file tạm, ghép lại.
+    Mỗi dự án xử lý riêng: 1 dự án lỗi không chặn các dự án khác."""
+    n = 0
+    later = False
+    for f in sorted(jobs.glob("*/framing.json")):
+        try:
+            r = _resume_one(f, env)
+        except Exception as e:  # noqa: BLE001
+            print(f"! Không ghép lại được khung còn dở ({f.parent.name}): {e}", flush=True)
+            r = None
+        if r is True:
             n += 1
+        elif r == "later":
+            later = True
+    if later and retry < 3:                       # file còn bị khoá → 1 phút sau thử lại (tối đa 3 lần)
+        t = threading.Timer(60, resume_framing, args=(jobs, env, retry + 1))
+        t.daemon = True
+        t.start()
     return n
+
+
+def _resume_one(f: Path, env: dict):
+    """→ True: đã bắt đầu ghép lại; "later": file đang bị khoá, thử lại sau; None: không cần / bỏ qua."""
+    d = f.parent
+    info = _read(f, {}) or {}
+    out, frame = Path(info.get("out") or ""), Path(info.get("frame") or "")
+    if not info.get("out") or not (d / "output.mp4").exists():
+        f.unlink(missing_ok=True)
+        return None
+    if framing_busy(d):                       # chính app này đang ghép dự án đó
+        return None
+    app = info.get("app_pid")
+    if app and int(app) != os.getpid() and "python" in _proc_name(app):
+        print(f"⏸ Một cửa sổ app khác đang ghép khung {d.name} → để nó làm (đừng mở 2 cửa sổ app cùng lúc)", flush=True)
+        return None
+    ff = info.get("ffmpeg_pid")
+    if ff and "ffmpeg" in _proc_name(ff):     # app tắt nhưng ffmpeg lần trước còn chạy, giữ khoá file → dừng nó
+        print(f"  dừng ffmpeg còn sót của lần ghép trước ({d.name}, tiến trình {ff})", flush=True)
+        _kill(int(ff))
+        time.sleep(1)
+    if not out.is_dir():                      # Drive chưa mở / chưa đăng nhập → giữ dấu, lần mở app sau làm tiếp
+        info.update(phase="cho_drive", updated=time.time())
+        _write_json(f, info)
+        print(f"⏸ Chưa thấy thư mục đăng {out} (Google Drive chưa mở?) → để lần sau ghép tiếp: {d.name}", flush=True)
+        return None
+    if not frame.is_file():
+        frame = frame_path(env)
+    video = info.get("video") or "video.mp4"
+    for p in (d / "framed.mp4", d / "framed.tmp.mp4", out / "video.tmp.mp4", out / (video + ".dang_chep")):
+        if not _unlink_retry(p):
+            print(f"⏸ {p.name} đang bị chương trình khác mở → 1 phút sau thử ghép lại: {d.name}", flush=True)
+            return "later"
+    if frame is None:                         # ảnh khung không còn → để video không khung
+        _copy_atomic(d / "output.mp4", out / video)
+        (out / "dang_ghep_khung.txt").unlink(missing_ok=True)
+        f.unlink(missing_ok=True)
+        return None
+    print(f"↻ Ghép khung bị ngắt lần trước → ghép lại: {d.name}", flush=True)
+    st = _read(d / "state.json", {}) or {}
+    st["framing_resumed"] = time.time()
+    _write_json(d / "state.json", st)
+    return True if _start_framing(d, d / "output.mp4", frame, out, info.get("title") or "", env, video) else None
 
 
 def drive_folders() -> list[str]:
