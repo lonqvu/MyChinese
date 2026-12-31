@@ -335,6 +335,9 @@ def test_logo_in_video_corner(media, tmp_path):
         else:
             assert abs(gx.min() - (rx.min() + 22)) <= 3 and abs(gy.max() - (ry.max() - 22)) <= 3
     assert publish.logo_settings({"LOGO_IMAGE": str(tmp_path / "khong_co.png")}) is None
+    dflt = publish.logo_settings({})                                       # trống = logo mèo có sẵn trong app
+    assert dflt and Path(dflt["path"]).name == "logo.png" and Path(dflt["path"]).is_file() and dflt["size"] == 0.10
+    assert publish.logo_settings({"LOGO_IMAGE": "0"}) is None             # 0 = tắt
 
 
 def test_resume_kills_orphan_ffmpeg_and_skips_other_app(media, tmp_path, monkeypatch):

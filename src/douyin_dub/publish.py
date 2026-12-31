@@ -530,9 +530,14 @@ def _probe_size(mp4: Path) -> tuple[int, int]:
 
 def logo_settings(env: dict) -> dict | None:
     """LOGO_IMAGE (PNG nền trong suốt) → logo đánh dấu bản quyền ở 1 góc video khi ghép khung.
+    Trống = logo có sẵn của app (assets/logo.png); 0 / tat / khong = không gắn logo.
     LOGO_POS: tr (trên phải, mặc định) | tl | br | bl; LOGO_SIZE: % bề ngang video (mặc định 10: nhỏ, ít che hình)."""
     p = (env.get("LOGO_IMAGE") or "").strip().strip('"').strip("'")
-    if not p or not Path(p).expanduser().is_file():
+    if p.lower() in ("0", "tat", "tắt", "khong", "không", "off", "no"):
+        return None
+    if not p:
+        p = str(HERE / "assets" / "logo.png")
+    if not Path(p).expanduser().is_file():
         return None
     pos = (env.get("LOGO_POS") or "tr").strip().lower()
     try:
