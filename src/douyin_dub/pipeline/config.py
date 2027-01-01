@@ -94,6 +94,7 @@ FONT_FILE = paths.ROOT / "web" / "fonts" / "BeVietnamPro-SemiBold.ttf"
 
 
 # ---------------- [6] Lồng tiếng
+POST_HASHTAGS = os.getenv("POST_HASHTAGS") or ""   # hashtag kênh luôn thêm vào cuối, vd "#trungcuafilm"
 TTS_BASE = (os.getenv("TTS_BASE") or "auto").lower()   # giọng đọc thường / bản đọc trước cho Seed-VC: auto | vieneu | edge
 PIPER_MODEL = os.getenv("PIPER_MODEL", str(paths.ROOT / "models" / "vi_VN-vais1000-medium.onnx"))
 ELEVEN_MODEL = os.getenv("ELEVEN_MODEL", "eleven_v3")      # eleven_multilingual_v2 KHÔNG hỗ trợ tiếng Việt

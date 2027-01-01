@@ -151,6 +151,9 @@ async function viewSettings(main) {
         <label class="field">Cỡ video trong khung<select name="FRAME_FIT">
             <option value="full" ${(s.FRAME_FIT || "full") !== "fit" ? "selected" : ""}>Giữ cỡ gốc, video đè lên khung</option>
             <option value="fit" ${s.FRAME_FIT === "fit" ? "selected" : ""}>Thu nhỏ cho vừa ô trong khung</option></select></label>
+        <label class="field">Hashtag của kênh<span class="help">Luôn thêm vào cuối hashtag của mọi video (các kênh lớn đều có
+          1 hashtag riêng để người xem bấm vào xem hết video của kênh). Vd <code>#trungcuafilm</code>. Áp dụng cho video làm sau khi đổi.</span>
+          <input type="text" name="POST_HASHTAGS" value="${esc(s.POST_HASHTAGS || "")}" placeholder="#trungcuafilm"></label>
         <label class="field">Logo bản quyền<span class="help">Gắn vào 1 góc <b>video</b> cùng lúc ghép khung (cần có ảnh khung ở trên).
           Để trống = <b>logo mèo "Trung Của Film" có sẵn</b>. Gõ <code>0</code> = không gắn logo. Muốn logo khác: dán đường dẫn ảnh PNG nền trong suốt.</span>
           <input type="text" name="LOGO_IMAGE" value="${esc(s.LOGO_IMAGE || "")}" placeholder="Trống = logo mèo có sẵn · 0 = tắt"></label>

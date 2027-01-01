@@ -23,14 +23,15 @@ def clean_seo_title(t: str) -> str:
 
 
 def clean_hashtags(tags) -> list[str]:
-    """Hashtag chuẩn: bỏ dấu tiếng Việt và khoảng trắng, bắt đầu bằng #, không trùng, ≤ 25 ký tự, tối đa 10."""
+    """Hashtag chuẩn: bỏ dấu tiếng Việt và khoảng trắng, bắt đầu bằng #, không trùng, ≤ 24 ký tự, không có năm
+    (vd #phimhot2025: nhanh cũ), tối đa 10."""
     import unicodedata
     out, seen = [], set()
     for h in tags if isinstance(tags, list) else re.split(r"[\s,]+", str(tags)):
         h = unicodedata.normalize("NFD", str(h).replace("đ", "d").replace("Đ", "D"))
         h = "".join(c for c in h if unicodedata.category(c) != "Mn")
         h = re.sub(r"[^0-9A-Za-z_]", "", h)
-        if not h or len(h) > 24 or h.lower() in seen:
+        if not h or len(h) > 24 or h.lower() in seen or re.search(r"20\d\d", h):
             continue
         seen.add(h.lower())
         out.append("#" + h)
@@ -84,8 +85,9 @@ def step_package(wd: Path, force=False):
     st = read_json(wd / "state.json") if (wd / "state.json").exists() else {}
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
     src_vi = source_title_vi(wd, terms)          # trước: prompt SEO dựa vào tiêu đề gốc
+    mode = {"dub": "lồng tiếng", "subs": "vietsub"}.get((st.get("options") or {}).get("mode"), "thuyết minh")
     prompt = prompts.render("package", cfg.WD, name=st.get("name", ""), terms=terms, script=script,
-                            source_title=src_vi or "(không có)")
+                            source_title=src_vi or "(không có)", mode=mode)
     try:
         text = llm(prompt, kind="light")
         pkg = parse_json_object(text)
@@ -102,7 +104,9 @@ def step_package(wd: Path, force=False):
         pkg["source_title_vi"] = src_vi
         pkg["title"] = src_vi
         pkg["titles"] = [src_vi] + [t for t in pkg.get("titles", []) if t != src_vi]
-    pkg["hashtags"] = clean_hashtags(pkg.get("hashtags", []))
+    fixed = clean_hashtags(cfg.POST_HASHTAGS)        # hashtag luôn có của kênh (vd #trungcuafilm) → cuối danh sách
+    ai_tags = [h for h in clean_hashtags(pkg.get("hashtags", [])) if h.lower() not in {f.lower() for f in fixed}]
+    pkg["hashtags"] = ai_tags[:max(10 - len(fixed), 0)] + fixed
     pkg["keywords"] = [str(k).strip() for k in (pkg.get("keywords") or []) if str(k).strip()][:5]
     write_json(wd / "package.json", pkg)
     print(f"  → {pkg['title']}" + (f"\n  → tiêu đề đăng: {pkg['seo_title']}" if pkg.get("seo_title") else "")
