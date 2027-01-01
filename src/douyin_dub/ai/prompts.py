@@ -36,7 +36,8 @@ FORMAT = {
     "shorten": 'Chỉ trả JSON array: [{"id": <id>, "parts": [...]}]',
     "fix_address": 'Chỉ trả JSON array các câu đã sửa: [{"id": <id>, "parts": [...]}] (không sửa câu nào thì trả [])',
     "sync_rewrite": 'Chỉ trả JSON array: [{"key": <key>, "vi": "..."}]',
-    "package": 'Chỉ trả về JSON object: {"titles": [...], "description": "...", "hashtags": [...]}',
+    "package": ('Chỉ trả về JSON object: {"seo_title": "...", "titles": [...], "description": "...", '
+                '"hashtags": [...], "keywords": [...]}'),
     "title_vi": 'Chỉ trả về JSON object: {"title": "..."}',
     "rules": "",
     "van_noi": "",

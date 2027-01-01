@@ -15,6 +15,28 @@ def clean_source_title(t: str) -> str:
     return t
 
 
+def clean_seo_title(t: str) -> str:
+    """Tiêu đề đăng: bỏ hashtag lẫn vào, ngoặc kép bao ngoài, khoảng trắng thừa; tối đa 100 ký tự."""
+    t = re.sub(r"[#＃]\S+", "", str(t))
+    t = re.sub(r"\s+", " ", t).strip().strip('"“”\'')
+    return t[:100].rstrip()
+
+
+def clean_hashtags(tags) -> list[str]:
+    """Hashtag chuẩn: bỏ dấu tiếng Việt và khoảng trắng, bắt đầu bằng #, không trùng, ≤ 25 ký tự, tối đa 10."""
+    import unicodedata
+    out, seen = [], set()
+    for h in tags if isinstance(tags, list) else re.split(r"[\s,]+", str(tags)):
+        h = unicodedata.normalize("NFD", str(h).replace("đ", "d").replace("Đ", "D"))
+        h = "".join(c for c in h if unicodedata.category(c) != "Mn")
+        h = re.sub(r"[^0-9A-Za-z_]", "", h)
+        if not h or len(h) > 24 or h.lower() in seen:
+            continue
+        seen.add(h.lower())
+        out.append("#" + h)
+    return out[:10]
+
+
 def source_title_vi(wd: Path, terms: dict) -> str:
     """Dịch sát tiêu đề gốc của video (source_info.json) sang tiếng Việt. Không có / lỗi → "" (dùng tiêu đề AI viết)."""
     info = read_json(wd / "source_info.json") if (wd / "source_info.json").exists() else {}
@@ -61,7 +83,9 @@ def step_package(wd: Path, force=False):
     script = "\n".join(s.get("vi", "") for s in segs)[:6000]
     st = read_json(wd / "state.json") if (wd / "state.json").exists() else {}
     terms = read_json(wd / "terms.json") if (wd / "terms.json").exists() else {}
-    prompt = prompts.render("package", cfg.WD, name=st.get("name", ""), terms=terms, script=script)
+    src_vi = source_title_vi(wd, terms)          # trước: prompt SEO dựa vào tiêu đề gốc
+    prompt = prompts.render("package", cfg.WD, name=st.get("name", ""), terms=terms, script=script,
+                            source_title=src_vi or "(không có)")
     try:
         text = llm(prompt, kind="light")
         pkg = parse_json_object(text)
@@ -69,11 +93,17 @@ def step_package(wd: Path, force=False):
         print(f"  ! Không viết được tiêu đề/mô tả ({type(e).__name__}: {str(e)[:200]}). Sửa tay lúc duyệt.")
         return
     pkg["title"] = (pkg.get("titles") or [st.get("name", "")])[0]
-    src_vi = source_title_vi(wd, terms)
+    seo = clean_seo_title(pkg.get("seo_title") or "")
+    if seo:                                      # tiêu đề đăng (chuẩn SEO); chữ trên khung vẫn là "title"
+        pkg["seo_title"] = seo
+    else:
+        pkg.pop("seo_title", None)
     if src_vi:                                   # tiêu đề như trên link gốc (dịch sát); không có (video từ máy) → AI viết
         pkg["source_title_vi"] = src_vi
         pkg["title"] = src_vi
         pkg["titles"] = [src_vi] + [t for t in pkg.get("titles", []) if t != src_vi]
-    pkg["hashtags"] = [h if h.startswith("#") else "#" + h for h in pkg.get("hashtags", [])]
+    pkg["hashtags"] = clean_hashtags(pkg.get("hashtags", []))
+    pkg["keywords"] = [str(k).strip() for k in (pkg.get("keywords") or []) if str(k).strip()][:5]
     write_json(wd / "package.json", pkg)
-    print(f"  → {pkg['title']}")
+    print(f"  → {pkg['title']}" + (f"\n  → tiêu đề đăng: {pkg['seo_title']}" if pkg.get("seo_title") else "")
+          + (f"\n  → {' '.join(pkg['hashtags'])}" if pkg["hashtags"] else ""))

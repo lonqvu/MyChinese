@@ -184,6 +184,11 @@ details.more > summary::-webkit-details-marker { display: none; }
 .framing-err { margin: 4px 0 6px; font-size: 13px; color: #B42318; }
 .framing-mini { color: #9A6700; cursor: default; }
 .framing-mini.err { color: #B42318; }
+.seo-box { margin: 6px 0; font-size: 13px; max-width: 760px; }
+.seo-box summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seo-body { display: grid; gap: 4px; padding: 6px 0 2px 14px; }
+.seo-tags { color: #175CD3; }
+.seo-body .btn { justify-self: start; margin-top: 2px; }
 .job-src-line { font-size: 13px; margin: 2px 0 0; overflow-wrap: anywhere; }
 .empty { padding: 36px; text-align: center; color: var(--ink-3); border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); }
 

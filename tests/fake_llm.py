@@ -32,7 +32,8 @@ def answer(prompt: str) -> str:
         return json.dumps({"title": "VI:" + prompt.split("TIÊU ĐỀ GỐC:", 1)[1].split("Chỉ trả về", 1)[0].strip()},
                           ensure_ascii=False)
     if '"titles"' in prompt:
-        return json.dumps({"titles": ["Tiêu đề thử 1", "Tiêu đề thử 2", "Tiêu đề thử 3"],
+        return json.dumps({"seo_title": "Phim ngắn: tiêu đề SEO thử #hashtag", "keywords": ["phim ngắn", "thử"],
+                           "titles": ["Tiêu đề thử 1", "Tiêu đề thử 2", "Tiêu đề thử 3"],
                            "description": "Mô tả thử. Nguồn: video gốc tiếng Trung, đã dịch và thuyết minh tiếng Việt",
                            "hashtags": ["#thu", "#video"]}, ensure_ascii=False)
     if '"characters"' in prompt:
