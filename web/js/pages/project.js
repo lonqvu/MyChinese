@@ -66,6 +66,30 @@ async function viewProject(main, id) {
     }
     if (src) src.innerHTML = j.source_url ? `Link gốc: <a href="${esc(j.source_url)}" target="_blank" rel="noopener">${esc(j.source_url)}</a>`
       + (j.source_title ? ` <span class="muted">— ${esc(j.source_title)}</span>` : "") : "";
+    const pk = j.package;                                  // nội dung đăng chuẩn SEO (bước Viết tiêu đề, mô tả, hashtag)
+    let seo = $("#seoBox", page);
+    if (pk && !seo) {
+      seo = el(`<details class="seo-box" id="seoBox"></details>`);
+      ($("#srcLink", page) || $("#sub", page)).after(seo);
+    }
+    if (seo && pk) {
+      const postTitle = pk.seo_title || pk.title || "";
+      const text = [postTitle, "", pk.description || "", "", (pk.hashtags || []).join(" ")].join("\n").trim();
+      const open = seo.open;
+      seo.innerHTML = `<summary>Nội dung đăng (SEO): <b>${esc(postTitle)}</b></summary>
+        <div class="seo-body">
+          ${pk.title && pk.title !== postTitle ? `<div><span class="muted">Chữ trên khung:</span> ${esc(pk.title)}</div>` : ""}
+          <div><span class="muted">Mô tả:</span> ${esc(pk.description || "")}</div>
+          <div class="seo-tags">${esc((pk.hashtags || []).join(" "))}</div>
+          ${(pk.keywords || []).length ? `<div><span class="muted">Từ khoá:</span> ${esc(pk.keywords.join(", "))}</div>` : ""}
+          <button class="btn ghost sm" id="copySeo">Chép tiêu đề + mô tả + hashtag</button>
+        </div>`;
+      seo.open = open;
+      $("#copySeo", seo).onclick = async () => {
+        try { await navigator.clipboard.writeText(text); toast("Đã chép, dán vào ô đăng video"); }
+        catch (e) { prompt("Chép đoạn này:", text); }
+      };
+    }
     let pub = $("#pubLink", page);
     if (j.publish_dir && !pub) {
       pub = el(`<p class="job-src-line" id="pubLink"></p>`);
@@ -104,7 +128,7 @@ async function viewProject(main, id) {
       if (j.has_output && j.review === "pending") {
         const ap = el(`<button class="btn primary">Duyệt đăng</button>`);
         ap.onclick = async () => {
-          if (!confirm(`Duyệt video này để đăng?\n\nTiêu đề: ${j.package?.title || j.name}`)) return;
+          if (!confirm(`Duyệt video này để đăng?\n\nTiêu đề trên khung: ${j.package?.title || j.name}${j.package?.seo_title ? `\nTiêu đề đăng: ${j.package.seo_title}` : ""}`)) return;
           const r = await api(`/jobs/${id}/approve`, { method: "POST" });
           toast(r.where || "Đã duyệt");
           S.job = await api(`/jobs/${id}`); renderHead();

@@ -949,7 +949,10 @@ def publish(d: Path, env: dict) -> str:
         _start_framing(d, d / "output.mp4", frame, out, title, env, video)
     if (d / "vi.srt").exists():
         shutil.copy2(d / "vi.srt", out / "phu_de.srt")
-    (out / "noi_dung.txt").write_text(f"{title}\n\n{desc}\n\n{tags}\n", encoding="utf-8")
+    post_title = pkg.get("seo_title") or title          # tiêu đề đăng chuẩn SEO (chữ trên khung vẫn là title)
+    kw = ", ".join(pkg.get("keywords") or [])
+    (out / "noi_dung.txt").write_text(f"{post_title}\n\n{desc}\n\n{tags}\n" + (f"\nTừ khoá: {kw}\n" if kw else ""),
+                                      encoding="utf-8")
 
     links = []
     for name in [t.strip() for t in env.get("PUBLISH_TARGETS", "").split(",") if t.strip()]:

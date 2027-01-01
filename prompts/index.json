@@ -112,13 +112,15 @@
     "ai": "chính"
   },
   "package": {
-    "title": "Tiêu đề, mô tả, hashtag",
-    "desc": "Viết 3 tiêu đề, mô tả và hashtag để đăng video.",
+    "title": "Tiêu đề, mô tả, hashtag chuẩn SEO",
+    "desc": "Viết tiêu đề đăng chuẩn SEO theo cách các kênh phim ngắn lớn (công thức tình huống + cái kết, thể loại, câu hỏi), mô tả, hashtag, từ khoá.",
     "vars": [
       "style",
       "notes",
       "name",
+      "source_title",
       "terms",
+      "mode",
       "script"
     ],
     "ai": "phụ"

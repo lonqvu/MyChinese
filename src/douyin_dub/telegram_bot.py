@@ -463,7 +463,9 @@ def package_text(d: Path) -> str:
     pkg = S.read_json(d / "package.json", {}) or {}
     name = S.read_json(d / "state.json", {}).get("name", d.name)
     title = pkg.get("title") or name
-    out = [f"<b>Tiêu đề:</b> {esc(title)}"]
+    out = [f"<b>Tiêu đề trên khung:</b> {esc(title)}"]
+    if pkg.get("seo_title"):
+        out.append(f"<b>Tiêu đề đăng (SEO):</b> {esc(pkg['seo_title'])}")
     others = [t for t in pkg.get("titles", []) if t != title]
     for i, t in enumerate(pkg.get("titles", []), 1):
         if t in others:
@@ -471,6 +473,8 @@ def package_text(d: Path) -> str:
     out.append(f"\n<b>Mô tả:</b> {esc(pkg.get('description') or '(chưa có)')}")
     if pkg.get("hashtags"):
         out.append(esc(" ".join(pkg["hashtags"])))
+    if pkg.get("keywords"):
+        out.append(f"<b>Từ khoá:</b> {esc(', '.join(pkg['keywords']))}")
     return "\n".join(out)
 
 
@@ -524,6 +528,7 @@ def set_title(d: Path, title: str = None, desc: str = None):
     pkg = S.read_json(f, {}) or {}
     if title:
         pkg["title"] = title.strip()
+        pkg.pop("seo_title", None)               # tự sửa tiêu đề → dùng đúng tiêu đề đó để đăng
     if desc:
         pkg["description"] = desc.strip()
     S.write_json(f, pkg)

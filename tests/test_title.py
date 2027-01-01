@@ -96,3 +96,59 @@ def test_republish_cli_retitles_without_force(app_root, app_env, tmp_path):
     pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
     assert pkg["title"] == "VI:相亲还没结束，女孩就被邀请签合同" and pkg["description"] == "mô tả"
     assert (wd / "input.mp4").read_bytes() == b"video"
+
+
+def test_seo_package_and_post_text(tmp_path, monkeypatch):
+    """Prompt SEO nhận tiêu đề gốc; tiêu đề đăng (seo_title) riêng, chữ trên khung vẫn là tiêu đề gốc đã dịch;
+    hashtag được chuẩn hoá (bỏ dấu, không trùng); noi_dung.txt dùng tiêu đề SEO + từ khoá."""
+    seen = []
+
+    def fake(prompt, kind=""):
+        seen.append(prompt)
+        if "Tiêu đề trên video gốc" in prompt:
+            return json.dumps({"seo_title": "  Phim ngắn: cô gái ký hợp đồng và cái kết bất ngờ #phim ",
+                               "titles": ["A", "B", "C"], "description": "Mô tả.",
+                               "hashtags": ["#phimngắn", "tổng tài", "#PhimNgan", "#fyp"], "keywords": ["phim ngắn"]},
+                              ensure_ascii=False)
+        return fake_llm.answer(prompt)
+    monkeypatch.setattr(package, "llm", fake)
+    wd = _job(tmp_path, "相亲还没结束，女孩就被邀请签合同")
+    package.step_package(wd)
+    pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
+    assert any("VI:相亲还没结束" in p and "Tiêu đề trên video gốc" in p for p in seen)   # prompt SEO có tiêu đề gốc
+    assert pkg["title"] == "VI:相亲还没结束，女孩就被邀请签合同"                           # chữ trên khung
+    assert pkg["seo_title"] == "Phim ngắn: cô gái ký hợp đồng và cái kết bất ngờ"
+    assert pkg["hashtags"] == ["#phimngan", "#tongtai", "#fyp"]
+    assert any("thuyết minh" in p and "Tiêu đề trên video gốc" in p for p in seen)      # kiểu dịch của dự án
+    from douyin_dub import publish
+    d = wd
+    st = json.loads((d / "state.json").read_text(encoding="utf-8"))
+    st["review"] = "approved"
+    (d / "state.json").write_text(json.dumps(st), encoding="utf-8")
+    (d / "output.mp4").write_bytes(b"v")
+    drive = tmp_path / "Drive"
+    drive.mkdir()
+    publish.publish(d, {"PUBLISH_DIR": str(drive), "LOGO_IMAGE": "0"})
+    txt = next(drive.glob("*/noi_dung.txt")).read_text(encoding="utf-8")
+    assert txt.startswith("Phim ngắn: cô gái ký hợp đồng và cái kết bất ngờ\n") and "Từ khoá: phim ngắn" in txt
+
+
+def test_channel_hashtag_and_no_year_tags(tmp_path, monkeypatch):
+    """POST_HASHTAGS (hashtag kênh) luôn ở cuối, không trùng; hashtag có năm bị bỏ; dự án lồng tiếng → prompt ghi lồng tiếng."""
+    from douyin_dub.pipeline import config as cfg
+    seen = []
+
+    def fake(prompt, kind=""):
+        seen.append(prompt)
+        if "Tiêu đề trên video gốc" in prompt:
+            return json.dumps({"seo_title": "T", "titles": ["A"], "description": "M",
+                               "hashtags": ["#phimngan", "#phimhot2025", "#TrungCuaFilm", "#tongtai"]})
+        return fake_llm.answer(prompt)
+    monkeypatch.setattr(package, "llm", fake)
+    monkeypatch.setattr(cfg, "POST_HASHTAGS", "#trungcuafilm")
+    wd = _job(tmp_path)
+    (wd / "state.json").write_text(json.dumps({"name": "x", "options": {"mode": "dub"}}), encoding="utf-8")
+    package.step_package(wd)
+    pkg = json.loads((wd / "package.json").read_text(encoding="utf-8"))
+    assert pkg["hashtags"] == ["#phimngan", "#tongtai", "#trungcuafilm"]
+    assert "lồng tiếng" in seen[-1]
